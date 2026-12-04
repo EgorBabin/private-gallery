@@ -56,56 +56,26 @@ The project already includes the pieces that usually appear after the first demo
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/home.png" alt="Home page with folder cards" />
-      <br />
-      <sub><strong>Home.</strong> Folders with covers, years and media count.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/page.png" alt="Folder page with media grid" />
-      <br />
-      <sub><strong>Folder.</strong> Fast masonry view for browsing a collection.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/box.png" alt="Photo lightbox" />
-      <br />
-      <sub><strong>Photo.</strong> Lightbox with slider navigation and original access.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/boxvideo.png" alt="Video lightbox" />
-      <br />
-      <sub><strong>Video.</strong> Private playback through signed media URLs.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/editpage.png" alt="Folder editor" />
-      <br />
-      <sub><strong>Folder editor.</strong> Upload, preview, ordering and delete controls.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/edithome.png" alt="Folder admin" />
-      <br />
-      <sub><strong>Folders.</strong> Create, order, cover and rename galleries.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/admin.png" alt="User admin" />
-      <br />
-      <sub><strong>Users.</strong> Email, Telegram ID and access roles.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/editdelpage.png" alt="Pending deletion media" />
-      <br />
-      <sub><strong>Soft delete.</strong> Files waiting for final cleanup.</sub>
-    </td>
-  </tr>
-</table>
+### Home page
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/albums-mobile-en.webp">
+  <img src="docs/images/albums-desktop-en.webp" alt="Album covers with administrator controls over the lower row">
+</picture>
+
+### Inside an album
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/album-mobile-en.webp">
+  <img src="docs/images/album-desktop-en.webp" alt="Adriatic Coast album with photos in a masonry grid">
+</picture>
+
+### Photo viewer
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/lightbox-mobile-en.webp">
+  <img src="docs/images/lightbox-desktop-en.webp" alt="A photo of a blue boat opened in the gallery">
+</picture>
 
 ## Under The Hood
 

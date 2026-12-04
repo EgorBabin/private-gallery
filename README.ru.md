@@ -1,6 +1,6 @@
 # Private Gallery
 
-[English version](README.en.md)
+[English version](README.md)
 
 **Личная медиагалерея, которую вы контролируете полностью.**
 
@@ -56,56 +56,26 @@ Private Gallery закрывает не только красивый просм
 
 ## Скриншоты
 
-<table>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/home.png" alt="Главная страница с карточками папок" />
-      <br />
-      <sub><strong>Главная.</strong> Папки с обложками, годами и счетчиком медиа.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/page.png" alt="Страница папки с медиавитриной" />
-      <br />
-      <sub><strong>Папка.</strong> Быстрая masonry-витрина для просмотра коллекции.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/box.png" alt="Лайтбокс для фото" />
-      <br />
-      <sub><strong>Фото.</strong> Лайтбокс со слайдером и открытием оригинала.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/boxvideo.png" alt="Лайтбокс для видео" />
-      <br />
-      <sub><strong>Видео.</strong> Просмотр видео через приватные signed URLs.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/editpage.png" alt="Редактирование папки" />
-      <br />
-      <sub><strong>Редактор папки.</strong> Upload, preview, сортировка и удаление.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/edithome.png" alt="Админка папок" />
-      <br />
-      <sub><strong>Папки.</strong> Создание, порядок, обложки и названия.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="frontend/img/admin.png" alt="Админка пользователей" />
-      <br />
-      <sub><strong>Пользователи.</strong> Email, Telegram ID и роли доступа.</sub>
-    </td>
-    <td width="50%">
-      <img src="frontend/img/editdelpage.png" alt="Медиа под удалением" />
-      <br />
-      <sub><strong>Soft delete.</strong> Все файлы, ожидающие финального удаления.</sub>
-    </td>
-  </tr>
-</table>
+### Главная
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/albums-mobile.webp">
+  <img src="docs/images/albums-desktop.webp" alt="Обложки альбомов с панелью администратора поверх нижнего ряда">
+</picture>
+
+### Внутри альбома
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/album-mobile.webp">
+  <img src="docs/images/album-desktop.webp" alt="Фотографии Адриатики в разноразмерной сетке">
+</picture>
+
+### Просмотр фото
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/lightbox-mobile.webp">
+  <img src="docs/images/lightbox-desktop.webp" alt="Фотография синей лодки, открытая в галерее">
+</picture>
 
 ## Под Капотом
 
