@@ -125,7 +125,43 @@ video_720/{year}/{category}/{name}.mp4
 
 Видео-воспроизведение рассчитано на уже подготовленные MP4-варианты в S3-compatible storage. Сценарий загрузки в админке может загрузить preview image и отметить его как видео.
 
-## Деплой На Ubuntu 24.04
+## Быстрый Автоматический Деплой (Ubuntu / Debian)
+
+В папке [`scripts/`](scripts/) лежат два автономных Bash-скрипта для Ubuntu (22.04 / 24.04 / 26.04) и Debian (11 / 12 / 13):
+
+- [`scripts/server-security.sh`](scripts/server-security.sh) — универсальная базовая защита любого нового VPS (обновление системы, `sudo`-пользователь с автогенерацией сильного пароля, проверка SSH-ключа до отключения `root`/паролей, UFW с портами `80/tcp`, `443/tcp`, `443/udp`, Fail2ban, автообновления безопасности, swap, лимит `journald` и итоговые самопроверки).
+- [`scripts/gallery-deploy.sh`](scripts/gallery-deploy.sh) — управление Private Gallery (`install`, `update`, `backup`, `status`): ставит Docker, клонирует репозиторий, готовит `.env` (права `600`, автогенерация `SESSION_SECRET` и `PG_PASSWORD`, затем открывает `nano` для ваших настроек), проверяет DNS, запускает Docker Compose и проверяет контейнеры + логи Caddy.
+
+### Шаг 1. Базовая защита нового VPS (под `root`)
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/EgorBabin/private-gallery/main/scripts/server-security.sh
+sudo bash server-security.sh
+```
+
+> **Важно:** сохраните сгенерированный `sudo`-пароль из итогового отчёта (на диск он не записывается) и проверьте `ssh <user>@<ip>` и `sudo whoami` в **новом** окне терминала, прежде чем закрывать `root`-сессию или перезагружать сервер.
+
+### Шаг 2. Установка Private Gallery (под новым `sudo`-пользователем)
+
+Направьте DNS A-запись домена на IP сервера, войдите под обычным `sudo`-пользователем из шага 1 (не `root`) и выполните:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/EgorBabin/private-gallery/main/scripts/gallery-deploy.sh
+bash gallery-deploy.sh install
+```
+
+### Повседневное обслуживание
+
+Можно передавать команду напрямую или запустить без аргументов (откроется меню):
+
+```bash
+bash ~/private-gallery/scripts/gallery-deploy.sh           # интерактивное меню
+bash ~/private-gallery/scripts/gallery-deploy.sh update    # бэкап БД (опц.), git pull, build --pull, up -d, prune
+bash ~/private-gallery/scripts/gallery-deploy.sh backup    # дамп PostgreSQL в ~/backups/ с проверкой gzip -t
+bash ~/private-gallery/scripts/gallery-deploy.sh status    # контейнеры, логи Caddy, права .env, диск, бэкапы
+```
+
+## Ручной Деплой На Ubuntu 24.04
 
 ### 1. Docker
 

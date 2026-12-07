@@ -125,7 +125,43 @@ video_720/{year}/{category}/{name}.mp4
 
 Video playback expects prepared MP4 variants in S3-compatible storage. The admin upload flow can upload a preview image and mark it as a video item.
 
-## Deploy On Ubuntu 24.04
+## Quick Automated Deploy (Ubuntu / Debian)
+
+Two standalone Bash scripts in [`scripts/`](scripts/) automate initial server hardening and Private Gallery deployment on any fresh Ubuntu (22.04 / 24.04 / 26.04) or Debian (11 / 12 / 13) VPS:
+
+- [`scripts/server-security.sh`](scripts/server-security.sh) — universal VPS hardening (system upgrade, sudo user with auto-generated password, SSH key validation before disabling root/password login, UFW firewall including `80/tcp`, `443/tcp`, `443/udp`, Fail2ban, unattended security upgrades, swap, journald cap, and self-checks).
+- [`scripts/gallery-deploy.sh`](scripts/gallery-deploy.sh) — Private Gallery lifecycle script (`install`, `update`, `backup`, `status`): installs Docker, clones the repo, prepares `.env` (mode `600`, auto-generates `SESSION_SECRET` and `PG_PASSWORD`, then opens `nano` for your own settings), checks DNS, starts Docker Compose, and verifies containers and Caddy logs.
+
+### Step 1. Harden a fresh VPS (as `root`)
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/EgorBabin/private-gallery/main/scripts/server-security.sh
+sudo bash server-security.sh
+```
+
+> **Important:** Save the generated `sudo` password from the final summary (it is never written to disk) and verify `ssh <user>@<ip>` plus `sudo whoami` in a **new** terminal window before closing your `root` session or rebooting.
+
+### Step 2. Deploy Private Gallery (as the new `sudo` user)
+
+Point your domain's DNS `A` record to the server IP, sign in as the regular `sudo` user created in Step 1 (not `root`), and run:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/EgorBabin/private-gallery/main/scripts/gallery-deploy.sh
+bash gallery-deploy.sh install
+```
+
+### Day-to-day maintenance
+
+Run with a subcommand or without arguments to open the interactive menu:
+
+```bash
+bash ~/private-gallery/scripts/gallery-deploy.sh           # interactive menu
+bash ~/private-gallery/scripts/gallery-deploy.sh update    # optional DB backup, git pull, build --pull, up -d, prune
+bash ~/private-gallery/scripts/gallery-deploy.sh backup    # verified PostgreSQL dump to ~/backups/
+bash ~/private-gallery/scripts/gallery-deploy.sh status    # containers, Caddy logs, .env perms, disk, backups
+```
+
+## Manual Deploy On Ubuntu 24.04
 
 ### 1. Docker
 
