@@ -1,98 +1,157 @@
-import { useEffect } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { invalidateSessionCache } from '@/hooks/useCheckSession';
+import { invalidateCsrfToken } from '@/hooks/useCsrfFetch';
+import { invalidateAllGalleryCaches } from '@/utils/galleryCache';
+import { clearAllOfflineCachesBounded } from '@/utils/offlinePreviewCache';
+import { resolveSafeRedirect } from '@/utils/safeRedirect';
+
+const UNAUTHORIZED_COOLDOWN_MS = 1000;
+
+let activeUnauthorizedHandler = null;
+let inflightUnauthorizedPromise = null;
+let lastUnauthorizedAt = 0;
+
+function isSameOriginUrl(input) {
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return false;
+  }
+  let rawUrl = '';
+  if (typeof input === 'string') {
+    rawUrl = input;
+  } else if (input instanceof URL) {
+    rawUrl = input.href;
+  } else if (input && typeof input.url === 'string') {
+    rawUrl = input.url;
+  } else {
+    return false;
+  }
+  try {
+    const resolved = new URL(rawUrl, window.location.origin);
+    return resolved.origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function isPublicSharePath(pathname) {
+  const lower = String(pathname || '').toLowerCase();
+  return lower === '/share' || lower.startsWith('/share/');
+}
+
+async function tryParseJson(response) {
+  const contentType = String(
+    response?.headers?.get?.('content-type') || '',
+  ).toLowerCase();
+  if (!contentType.includes('application/json')) {
+    return null;
+  }
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
 
 export default function useHttpInterceptor({
   redirectTo = '/login',
   replace = true,
 } = {}) {
   const navigate = useNavigate();
+  const navConfigRef = useRef({ navigate, redirectTo, replace });
+  navConfigRef.current = { navigate, redirectTo, replace };
 
-  useEffect(() => {
-    if (!globalThis.__httpInterceptorFetchInstalled) {
-      const _fetch = window.fetch.bind(window);
+  useLayoutEffect(() => {
+    const handleUnauthorized = async (rawDest) => {
+      if (inflightUnauthorizedPromise) {
+        return inflightUnauthorizedPromise;
+      }
+      const now = Date.now();
+      if (now - lastUnauthorizedAt < UNAUTHORIZED_COOLDOWN_MS) {
+        return undefined;
+      }
+      lastUnauthorizedAt = now;
 
-      async function tryParseJson(response) {
+      const run = (async () => {
+        invalidateSessionCache();
+        invalidateCsrfToken();
+        invalidateAllGalleryCaches();
         try {
-          return await response.json();
-        } catch (parseErr) {
-          console.debug('tryParseJson failed:', parseErr);
-          return null;
+          window.dispatchEvent(new Event('gallery:unauthorized'));
+        } catch {
+          // ignore event dispatch failures
+        }
+        await clearAllOfflineCachesBounded(800);
+
+        const currentPath = window.location?.pathname || '';
+        if (isPublicSharePath(currentPath)) {
+          return;
+        }
+
+        const cfg = navConfigRef.current;
+        const dest = resolveSafeRedirect(rawDest, cfg.redirectTo);
+        const currentFull = `${currentPath}${window.location?.search || ''}`;
+        if (currentPath === dest || currentFull === dest) {
+          return;
+        }
+
+        try {
+          cfg.navigate(dest, { replace: cfg.replace });
+        } catch {
+          window.location.href = dest;
+        }
+      })().finally(() => {
+        if (inflightUnauthorizedPromise === run) {
+          inflightUnauthorizedPromise = null;
+        }
+      });
+
+      inflightUnauthorizedPromise = run;
+      return run;
+    };
+
+    activeUnauthorizedHandler = handleUnauthorized;
+
+    const originalFetch = window.fetch;
+    const boundFetch = originalFetch.bind(window);
+
+    const wrappedFetch = async (...args) => {
+      const [input, init, ...rest] = args;
+      const sameOrigin = isSameOriginUrl(input);
+      const isRequestObj =
+        typeof Request !== 'undefined' && input instanceof Request;
+      let nextInit = init;
+      if (sameOrigin && !isRequestObj) {
+        if (!init) {
+          nextInit = { credentials: 'include' };
+        } else if (init.credentials === undefined) {
+          nextInit = { ...init, credentials: 'include' };
+        }
+      }
+      const fetchArgs = nextInit !== init ? [input, nextInit, ...rest] : args;
+
+      const res = await boundFetch(...fetchArgs);
+
+      if (res.status === 401 && sameOrigin) {
+        const data = await tryParseJson(res.clone());
+        const rawDest = data?.redirect || res.headers.get('x-redirect');
+        if (activeUnauthorizedHandler) {
+          await activeUnauthorizedHandler(rawDest);
         }
       }
 
-      window.fetch = async (...args) => {
-        try {
-          if (!args[1]) args[1] = { credentials: 'include' };
-          else if (!args[1].credentials)
-            args[1].credentials = args[1].credentials || 'include';
+      return res;
+    };
 
-          const res = await _fetch(...args);
-
-          if (res.status === 401) {
-            const data = await tryParseJson(res.clone());
-            const dest =
-              data?.redirect || res.headers.get('x-redirect') || redirectTo;
-            try {
-              navigate(dest, { replace });
-            } catch (navErr) {
-              console.debug(
-                'navigate failed, falling back to location.href:',
-                navErr,
-              );
-              window.location.href = dest;
-            }
-          }
-
-          return res;
-        } catch (fetchErr) {
-          // если fetch упал — логируем и пробрасываем
-          console.debug('fetch wrapper error:', fetchErr);
-          throw fetchErr;
-        }
-      };
-
-      globalThis.__httpInterceptorFetchInstalled = true;
-    }
-
-    let axiosEjectId = null;
-    try {
-      const ax = globalThis.axios || window.axios;
-      if (ax && ax.interceptors && ax.interceptors.response) {
-        ax.defaults.withCredentials = true;
-        axiosEjectId = ax.interceptors.response.use(
-          (r) => r,
-          (err) => {
-            if (err.response?.status === 401) {
-              const dest =
-                err.response?.data?.redirect ||
-                err.response?.headers?.['x-redirect'] ||
-                redirectTo;
-              try {
-                navigate(dest, { replace });
-              } catch (navErr) {
-                console.debug(
-                  'axios navigate failed, fallback to location.href:',
-                  navErr,
-                );
-                window.location.href = dest;
-              }
-            }
-            return Promise.reject(err);
-          },
-        );
-      }
-    } catch (initErr) {
-      console.debug('axios interceptor init failed:', initErr);
-    }
+    window.fetch = wrappedFetch;
 
     return () => {
-      try {
-        const ax = globalThis.axios || window.axios;
-        if (ax && axiosEjectId != null)
-          ax.interceptors.response.eject(axiosEjectId);
-      } catch (cleanupErr) {
-        console.debug('axios interceptor cleanup failed:', cleanupErr);
+      if (activeUnauthorizedHandler === handleUnauthorized) {
+        activeUnauthorizedHandler = null;
+      }
+      if (window.fetch === wrappedFetch) {
+        window.fetch = originalFetch;
       }
     };
-  }, [navigate, redirectTo, replace]);
+  }, []);
 }

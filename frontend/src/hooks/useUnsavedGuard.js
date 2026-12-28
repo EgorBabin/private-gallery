@@ -1,9 +1,10 @@
 import { useEffect } from 'react';
 import { useWarnOnUnload } from '@/hooks/useWarnOnUnload';
+import { t } from '@/i18n';
 
-// Защита от потери несохранённых изменений:
-// - закрытие/обновление вкладки — стандартное предупреждение браузера;
-// - переход по ссылкам внутри сайта (шапка, вкладки админки) — confirmLeave().
+// Protects against losing unsaved changes:
+// - closing/reloading tab uses native beforeunload confirmation;
+// - in-app navigation calls confirmLeave().
 
 let unsavedCount = 0;
 
@@ -11,9 +12,11 @@ export function confirmLeave() {
   if (unsavedCount === 0) {
     return true;
   }
-  return window.confirm(
-    'Есть несохранённые изменения. Уйти со страницы без сохранения?',
-  );
+  return window.confirm(t('common.unsavedConfirm'));
+}
+
+export function hasUnsavedChanges() {
+  return unsavedCount > 0;
 }
 
 export function useUnsavedGuard(dirty) {
@@ -23,7 +26,7 @@ export function useUnsavedGuard(dirty) {
     if (!dirty) return undefined;
     unsavedCount += 1;
     return () => {
-      unsavedCount -= 1;
+      unsavedCount = Math.max(0, unsavedCount - 1);
     };
   }, [dirty]);
 }

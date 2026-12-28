@@ -1,129 +1,259 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import styles from './Header.module.css';
-import { Film, ArrowUpToLine, Users, FolderCog, LogOut } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowUp,
+  ArrowUpToLine,
+  Film,
+  FolderCog,
+  Users,
+} from 'lucide-react';
 import { useVibration } from '@/hooks/useVibration';
 import { useCheckSession } from '@/hooks/useCheckSession';
 import { confirmLeave } from '@/hooks/useUnsavedGuard';
+import { formatNumber, useI18n } from '@/i18n';
+import styles from './Header.module.css';
 
-// Выход: сессия на сервере и всё, что галерея сохранила на устройстве
-// (кэш папок со ссылками на фото), чтобы на общем телефоне ничего не осталось.
-async function logout() {
-  try {
-    const tokenRes = await fetch('/api/csrf-token', { credentials: 'include' });
-    const { csrfToken } = await tokenRes.json();
-    await fetch('/api/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'X-CSRF-Token': csrfToken },
-    });
-  } catch {
-    // локальные данные чистим в любом случае
+const PATH_ROOT = '/';
+const ALBUM_VIEW_RE = /^\/\d{1,4}\/[A-Za-z]+\/?$/;
+const EDIT_ALBUM_RE = /^\/edit\/\d{1,4}\/[A-Za-z]+\/?$/;
+
+function classifyRoute(pathname) {
+  const normalized = (
+    String(pathname || '/').replace(/\/+$/, '') || '/'
+  ).toLowerCase();
+  const isAuth = normalized === '/login' || normalized === '/auth';
+  const isShare = normalized === '/share' || normalized.startsWith('/share/');
+  const isRoot = normalized === PATH_ROOT;
+  const isAlbumView = ALBUM_VIEW_RE.test(normalized);
+  const isEditRoot = normalized === '/edit';
+  const isEditAlbum = EDIT_ALBUM_RE.test(normalized);
+  const isEdit = isEditRoot || isEditAlbum;
+  const isAdmin =
+    normalized === '/admin' ||
+    normalized === '/admin/stats' ||
+    normalized === '/admin/logs' ||
+    normalized === '/edit/admin';
+  const isKnown = isRoot || isAlbumView || isEdit || isAdmin;
+
+  return {
+    isHidden: isAuth || isShare || !isKnown,
+    isRoot,
+    isAlbumView,
+    isEdit,
+    isAdmin,
+  };
+}
+
+function prefersReducedMotion() {
+  if (typeof window === 'undefined' || !window.matchMedia) {
+    return false;
   }
-  try {
-    for (const key of Object.keys(localStorage)) {
-      if (key.startsWith('gallery_')) localStorage.removeItem(key);
-    }
-    sessionStorage.clear();
-  } catch {
-    // хранилище недоступно
-  }
-  // полная перезагрузка сбрасывает всё, что осталось в памяти страницы
-  window.location.replace('/login');
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 export default function Header() {
+  const { lang, t } = useI18n();
   const vibrate = useVibration();
   const location = useLocation();
   const navigate = useNavigate();
-  const PATH_ROOT = '/';
-  const isRootPath =
-    location.pathname === PATH_ROOT || location.pathname === '';
 
-  const isEditPath =
-    location.pathname === '/edit' || location.pathname.startsWith('/edit/');
-  const isAdminPath = location.pathname.startsWith('/admin');
-  const editPath = isEditPath
-    ? location.pathname === '/edit'
-      ? PATH_ROOT
-      : location.pathname.replace('/edit/', '/')
-    : `/edit${location.pathname}`;
-  const mainLinkClassName = isRootPath ? styles.activeLink : undefined;
-  const editLinkClassName =
-    [
-      isEditPath ? styles.activeLink : '',
-      isAdminPath ? styles.disabledEditPath : '',
-    ]
-      .filter(Boolean)
-      .join(' ') || undefined;
-  const adminLinkClassName = isAdminPath ? styles.activeLink : undefined;
+  const route = classifyRoute(location.pathname);
+  const { loading, isAdmin, canEdit } = useCheckSession({
+    enabled: !route.isHidden,
+  });
 
-  const [scrolled, setScrolled] = useState(() => window.scrollY > 10);
-  const rafRef = useRef(null);
-  const isScrollingRef = useRef(false);
-  const scrollControllerRef = useRef(null);
-  const isRoot = isRootPath;
-  // ссылки на админку видны только админу (доступ всё равно проверяет сервер)
-  const { authenticated, user } = useCheckSession();
-  const isAdmin = String(user?.role || '').toLowerCase() === 'admin';
+  const [scrolled, setScrolled] = useState(() =>
+    typeof window !== 'undefined' ? window.scrollY > 10 : false,
+  );
+  const [deepScrolled, setDeepScrolled] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.scrollY > window.innerHeight * 1.5
+      : false,
+  );
+  const [albumPillVisible, setAlbumPillVisible] = useState(() =>
+    typeof window !== 'undefined' ? window.scrollY > 160 : false,
+  );
+  const [albumMeta, setAlbumMeta] = useState({
+    path: '',
+    videoCount: 0,
+    mediaFilter: 'all',
+  });
 
-  const handleLogout = (e) => {
-    e.preventDefault();
-    if (!confirmLeave()) return;
-    vibrate('click');
-    void logout();
-  };
+  const scrollPendingUntilRef = useRef(0);
 
   useEffect(() => {
-    const onScroll = () => {
-      setScrolled(window.scrollY > 10);
-    };
-    window.addEventListener('scroll', onScroll, { passive: true });
-    setScrolled(window.scrollY > 10);
-    return () => {
-      window.removeEventListener('scroll', onScroll);
-    };
-  }, [location.pathname]);
-
-  function startSmoothScrollToTop(duration = 400, onDone = () => {}) {
-    const start = window.scrollY;
-    if (start === 0) {
-      onDone();
-      return { cancel: () => {} };
-    }
-    let startTime = null;
-    let canceled = false;
-    isScrollingRef.current = true;
-
-    const step = (time) => {
-      if (canceled) return;
-      if (!startTime) startTime = time;
-      const elapsed = time - startTime;
-      const progress = Math.min(elapsed / duration, 1);
-      const ease = 1 - Math.pow(1 - progress, 3);
-      window.scrollTo(0, Math.round(start * (1 - ease)));
-      if (progress < 1) {
-        rafRef.current = requestAnimationFrame(step);
-      } else {
-        isScrollingRef.current = false;
-        rafRef.current = null;
-        onDone();
+    if (route.isHidden) return undefined;
+    const updateScroll = () => {
+      const y = window.scrollY;
+      setScrolled(y > 10);
+      setDeepScrolled(y > window.innerHeight * 1.5);
+      setAlbumPillVisible(y > 160);
+      if (y <= 10) {
+        scrollPendingUntilRef.current = 0;
       }
     };
-
-    rafRef.current = requestAnimationFrame(step);
-
-    const controller = {
-      cancel: () => {
-        canceled = true;
-        if (rafRef.current) cancelAnimationFrame(rafRef.current);
-        isScrollingRef.current = false;
-        rafRef.current = null;
-      },
+    window.addEventListener('scroll', updateScroll, { passive: true });
+    window.addEventListener('resize', updateScroll, { passive: true });
+    updateScroll();
+    return () => {
+      window.removeEventListener('scroll', updateScroll);
+      window.removeEventListener('resize', updateScroll);
     };
-    scrollControllerRef.current = controller;
-    return controller;
+  }, [location.pathname, route.isHidden]);
+
+  useEffect(() => {
+    if (!route.isAlbumView) {
+      setAlbumMeta({ path: '', videoCount: 0, mediaFilter: 'all' });
+      return undefined;
+    }
+    const onAlbumMeta = (event) => {
+      const detail = event?.detail || {};
+      setAlbumMeta({
+        path: String(detail.path || ''),
+        videoCount: Number(detail.videoCount) || 0,
+        mediaFilter: detail.mediaFilter === 'video' ? 'video' : 'all',
+      });
+    };
+    window.addEventListener('gallery:album-meta', onAlbumMeta);
+    return () => {
+      window.removeEventListener('gallery:album-meta', onAlbumMeta);
+    };
+  }, [route.isAlbumView]);
+
+  const scrollToTop = useCallback(() => {
+    if (typeof window === 'undefined' || window.scrollY <= 0) {
+      scrollPendingUntilRef.current = 0;
+      return;
+    }
+    const reduced = prefersReducedMotion();
+    scrollPendingUntilRef.current = reduced ? 0 : Date.now() + 650;
+    window.scrollTo({
+      top: 0,
+      behavior: reduced ? 'auto' : 'smooth',
+    });
+  }, []);
+
+  if (route.isHidden || loading) {
+    return null;
   }
+
+  // Zero-Chrome режим для гостей (role === 'user')
+  if (!canEdit) {
+    if (route.isRoot) {
+      if (!deepScrolled) return null;
+      const scrollTopLabel = t('header.scrollTop');
+      return (
+        <button
+          type="button"
+          className={styles.scrollTopFab}
+          onClick={() => {
+            vibrate('click');
+            scrollToTop();
+          }}
+          aria-label={scrollTopLabel}
+          title={scrollTopLabel}
+        >
+          <ArrowUp className={styles.fabIcon} aria-hidden="true" />
+        </button>
+      );
+    }
+
+    if (route.isAlbumView) {
+      if (!albumPillVisible) return null;
+      const hasVideos = albumMeta.videoCount > 0;
+      const backLabel = t('header.backToAlbums');
+      const scrollTopLabel = t('header.scrollTop');
+      const setFilter = (nextFilter) => {
+        vibrate('click');
+        window.dispatchEvent(
+          new CustomEvent('gallery:album-filter', {
+            detail: { filter: nextFilter },
+          }),
+        );
+      };
+
+      return (
+        <nav
+          className={styles.albumPillWrap}
+          aria-label={t('header.albumNavAria')}
+        >
+          <div className={styles.albumPill}>
+            <button
+              type="button"
+              className={styles.pillIconBtn}
+              onClick={() => {
+                vibrate('click');
+                navigate(PATH_ROOT);
+              }}
+              aria-label={backLabel}
+              title={backLabel}
+            >
+              <ArrowLeft className={styles.pillIcon} aria-hidden="true" />
+            </button>
+
+            {hasVideos && (
+              <>
+                <span className={styles.pillDivider} aria-hidden="true" />
+                <div
+                  className={styles.pillFilterGroup}
+                  role="group"
+                  aria-label={t('header.mediaFilterAria')}
+                >
+                  <button
+                    type="button"
+                    className={`${styles.pillFilterBtn} ${albumMeta.mediaFilter === 'all' ? styles.pillFilterActive : ''}`}
+                    aria-pressed={albumMeta.mediaFilter === 'all'}
+                    onClick={() => setFilter('all')}
+                  >
+                    {t('common.all')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.pillFilterBtn} ${albumMeta.mediaFilter === 'video' ? styles.pillFilterActive : ''}`}
+                    aria-pressed={albumMeta.mediaFilter === 'video'}
+                    onClick={() => setFilter('video')}
+                  >
+                    {t('common.videosWithCount', {
+                      count: formatNumber(albumMeta.videoCount, lang),
+                    })}
+                  </button>
+                </div>
+              </>
+            )}
+
+            <span className={styles.pillDivider} aria-hidden="true" />
+            <button
+              type="button"
+              className={styles.pillIconBtn}
+              onClick={() => {
+                vibrate('click');
+                scrollToTop();
+              }}
+              aria-label={scrollTopLabel}
+              title={scrollTopLabel}
+            >
+              <ArrowUp className={styles.pillIcon} aria-hidden="true" />
+            </button>
+          </div>
+        </nav>
+      );
+    }
+
+    return null;
+  }
+
+  // Компактный док для editor (2 иконки) и admin (3 иконки)
+  const lowerPathname = String(location.pathname || '/').toLowerCase();
+  const editPath = route.isEdit
+    ? lowerPathname === '/edit' || lowerPathname === '/edit/'
+      ? PATH_ROOT
+      : location.pathname.replace(/^\/edit\//i, '/')
+    : route.isAdmin
+      ? '/edit'
+      : route.isRoot
+        ? '/edit'
+        : `/edit${location.pathname}`;
 
   const handleMainClick = (e) => {
     e.preventDefault();
@@ -132,82 +262,79 @@ export default function Header() {
 
     const currentlyScrolled = window.scrollY > 10;
 
-    if (isRoot) {
+    if (route.isRoot) {
       if (currentlyScrolled) {
-        if (isScrollingRef.current) {
-          scrollControllerRef.current?.cancel();
-          return;
-        }
-        startSmoothScrollToTop(400, () => {});
-      } else {
-        window.location.reload();
+        scrollToTop();
       }
       return;
     }
 
-    if (!isRoot) {
-      if (!currentlyScrolled) {
-        navigate(PATH_ROOT);
-        return;
-      }
-
-      if (isScrollingRef.current) {
-        scrollControllerRef.current?.cancel();
-        navigate(PATH_ROOT);
-        return;
-      }
-
-      startSmoothScrollToTop(400, () => {});
+    if (!currentlyScrolled) {
+      navigate(PATH_ROOT);
+      return;
     }
+
+    if (Date.now() < scrollPendingUntilRef.current) {
+      scrollPendingUntilRef.current = 0;
+      navigate(PATH_ROOT);
+      return;
+    }
+
+    scrollToTop();
   };
 
   return (
     <>
       <div className={styles.viewportGradient} aria-hidden="true" />
       <header className={styles.header}>
-        <nav className={styles.nav}>
+        <nav className={styles.nav} aria-label={t('header.mainNavAria')}>
           <Link
-            aria-label="Главная"
+            to={PATH_ROOT}
+            aria-label={
+              scrolled ? t('header.scrollUpShort') : t('common.gallery')
+            }
             onClick={handleMainClick}
-            className={mainLinkClassName}
+            className={`${styles.dockLink} ${route.isRoot || route.isAlbumView ? styles.activeLink : ''}`}
             title={
-              isRoot
+              route.isRoot
                 ? scrolled
-                  ? 'Вверх'
-                  : 'Перезагрузить'
+                  ? t('header.scrollUpShort')
+                  : t('common.gallery')
                 : scrolled
-                  ? 'Вверх'
-                  : 'Перейти на главную'
+                  ? t('header.scrollUpShort')
+                  : t('header.goToGallery')
             }
           >
             {scrolled ? (
-              <ArrowUpToLine strokeWidth={2} />
+              <ArrowUpToLine className={styles.dockIcon} strokeWidth={2} />
             ) : (
-              <Film strokeWidth={2} />
+              <Film className={styles.dockIcon} strokeWidth={2} />
             )}
+          </Link>
+
+          <Link
+            to={editPath}
+            aria-label={t('header.editorAria')}
+            title={
+              route.isEdit ? t('header.backToView') : t('header.editorTitle')
+            }
+            onClick={(e) => {
+              if (!confirmLeave()) {
+                e.preventDefault();
+                return;
+              }
+              vibrate('click');
+            }}
+            className={`${styles.dockLink} ${route.isEdit ? styles.activeLink : ''}`}
+          >
+            <FolderCog className={styles.dockIcon} strokeWidth={2} />
           </Link>
 
           {isAdmin && (
             <Link
-              to={editPath}
-              onClick={(e) => {
-                if (isAdminPath || !confirmLeave()) {
-                  e.preventDefault();
-                  return;
-                }
-                vibrate('click');
-              }}
-              className={editLinkClassName}
-              aria-disabled={isAdminPath}
-              tabIndex={isAdminPath ? -1 : undefined}
-            >
-              <FolderCog />
-            </Link>
-          )}
-
-          {isAdmin && (
-            <Link
               to="/admin"
+              aria-label={t('header.admin')}
+              title={t('header.admin')}
               onClick={(e) => {
                 if (!confirmLeave()) {
                   e.preventDefault();
@@ -215,21 +342,10 @@ export default function Header() {
                 }
                 vibrate('click');
               }}
-              className={adminLinkClassName}
+              className={`${styles.dockLink} ${route.isAdmin ? styles.activeLink : ''}`}
             >
-              <Users />
+              <Users className={styles.dockIcon} strokeWidth={2} />
             </Link>
-          )}
-
-          {authenticated && (
-            <a
-              href="/login"
-              onClick={handleLogout}
-              aria-label="Выйти"
-              title="Выйти"
-            >
-              <LogOut />
-            </a>
           )}
         </nav>
       </header>

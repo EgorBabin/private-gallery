@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 
+const MAX_HASH_ID_LEN = 128;
+
 export function useScrollFix({
   maxRetries = 60,
   retryInterval = 100,
-  behavior = 'auto',
+  behavior = 'instant',
   topOnNavigation = true,
 } = {}) {
   const location = useLocation();
@@ -12,19 +14,33 @@ export function useScrollFix({
 
   const findByHash = useCallback((hash) => {
     if (!hash) return null;
-    const id = decodeURIComponent(hash.slice(1));
-    let el = null;
-    try {
-      if (window.CSS && CSS.escape) {
-        el = document.querySelector(`#${CSS.escape(id)}`);
-      } else {
-        el = document.getElementById(id);
-      }
-    } catch {
-      el = document.getElementById(id);
+    const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+    if (!raw || raw.includes('=') || raw.length > MAX_HASH_ID_LEN) {
+      return null;
     }
-    if (!el) {
-      el = document.querySelector(`[name="${id}"]`);
+
+    let id = raw;
+    try {
+      id = decodeURIComponent(raw);
+    } catch {
+      id = raw;
+    }
+    if (!id || id.length > MAX_HASH_ID_LEN) return null;
+
+    let el = document.getElementById(id);
+    if (el) {
+      return el;
+    }
+
+    const escapedId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(id)
+        : id.replace(/["\\]/g, '\\$&');
+
+    try {
+      el = document.querySelector(`[name="${escapedId}"]`);
+    } catch {
+      el = null;
     }
     return el;
   }, []);
@@ -45,15 +61,21 @@ export function useScrollFix({
   const scrollToHashWithRetries = useCallback(
     (hash) => {
       if (!hash) return null;
-      let attempts = 0;
+      const maxWaitMs = Math.max(retryInterval, maxRetries * retryInterval);
+      const startedAt = Date.now();
       let intervalId = null;
+      let rafId = null;
       let observer = null;
       let finished = false;
 
       const cleanup = () => {
-        if (intervalId) {
+        if (intervalId !== null) {
           clearInterval(intervalId);
           intervalId = null;
+        }
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId);
+          rafId = null;
         }
         if (observer) {
           observer.disconnect();
@@ -64,14 +86,13 @@ export function useScrollFix({
 
       const tryOnce = () => {
         if (finished) return true;
-        attempts += 1;
         const el = findByHash(hash);
         if (el) {
           cleanup();
           scrollToTarget(el);
           return true;
         }
-        if (attempts >= maxRetries) {
+        if (Date.now() - startedAt >= maxWaitMs) {
           cleanup();
           return false;
         }
@@ -84,10 +105,20 @@ export function useScrollFix({
         tryOnce();
       }, retryInterval);
 
-      observer = new MutationObserver(() => {
-        tryOnce();
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
+      if (typeof MutationObserver !== 'undefined' && document.body) {
+        observer = new MutationObserver(() => {
+          if (finished || rafId !== null) return;
+          if (typeof requestAnimationFrame === 'function') {
+            rafId = requestAnimationFrame(() => {
+              rafId = null;
+              tryOnce();
+            });
+          } else {
+            tryOnce();
+          }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
 
       return cleanup;
     },
@@ -106,10 +137,6 @@ export function useScrollFix({
 
     if (location.hash) {
       cleanupRef.current = scrollToHashWithRetries(location.hash);
-    } else if (topOnNavigation) {
-      setTimeout(() => {
-        scrollToTarget(0);
-      }, 0);
     }
 
     return () => {
@@ -122,12 +149,19 @@ export function useScrollFix({
         cleanupRef.current = null;
       }
     };
-  }, [
-    location.pathname,
-    location.search,
-    location.hash,
-    topOnNavigation,
-    scrollToHashWithRetries,
-    scrollToTarget,
-  ]);
+  }, [location.pathname, location.hash, scrollToHashWithRetries]);
+
+  useEffect(() => {
+    if (!topOnNavigation || location.hash) {
+      return undefined;
+    }
+    const timerId = setTimeout(() => {
+      scrollToTarget(0);
+    }, 0);
+    return () => {
+      clearTimeout(timerId);
+    };
+    // Intentionally scoped to pathname changes (not location.search filter edits).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.pathname, topOnNavigation, scrollToTarget]);
 }

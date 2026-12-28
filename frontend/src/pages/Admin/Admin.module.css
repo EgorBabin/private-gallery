@@ -2,7 +2,10 @@
 .page {
   max-width: 1100px;
   margin: 0 auto;
-  padding: 12px 12px 140px;
+  padding: calc(12px + env(safe-area-inset-top, 0px))
+    calc(12px + env(safe-area-inset-right, 0px))
+    calc(140px + env(safe-area-inset-bottom, 0px))
+    calc(12px + env(safe-area-inset-left, 0px));
   font-size: 15px;
   line-height: 1.45;
   box-sizing: border-box;
@@ -40,10 +43,131 @@
   border-color: var(--accent-1);
 }
 
+/* --- настройки галереи (язык, название из .env) --- */
+.settingsCard {
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settingsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.settingsTitle {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-text-primary);
+}
+
+.settingsIcon {
+  width: 15px;
+  height: 15px;
+  color: var(--accent-2);
+  flex: 0 0 auto;
+}
+
+.envMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-muted);
+}
+
+.envMetaLabel {
+  color: var(--color-text-muted);
+}
+
+.envMetaValue {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface-soft);
+  color: var(--color-text-secondary);
+  font-weight: 500;
+}
+
+.settingsRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.settingsLabel {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-input);
+  gap: 3px;
+}
+
+.segmentBtn {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.segmentBtn:hover:not(:disabled):not(.segmentBtnActive) {
+  color: var(--color-text-primary);
+}
+
+.segmentBtnActive {
+  color: var(--color-text-primary);
+  background: var(--accent-1-strong);
+  border-color: var(--accent-1);
+  font-weight: 600;
+}
+
+.segmentBtn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.segmentBtn:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
 /* --- панель сохранения (пользователи) --- */
 .saveBar {
   position: sticky;
-  top: 8px;
+  top: calc(8px + env(safe-area-inset-top, 0px));
   z-index: 20;
   display: flex;
   align-items: center;
@@ -95,6 +219,41 @@
 .buttonDanger {
   background: var(--color-danger);
   border-color: var(--color-danger-hover);
+}
+
+.buttonSm {
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.inlineConfirm {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(240, 138, 138, 0.35);
+  background: rgba(163, 74, 74, 0.14);
+}
+
+.inlineConfirmText {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-primary);
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.inlineConfirmBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
 }
 
 /* --- список пользователей (карточки, удобно с телефона) --- */
@@ -235,6 +394,39 @@
   border-color: var(--accent-1);
 }
 
+.badgeEditor {
+  color: var(--accent-2);
+  border-color: rgba(94, 178, 174, 0.55);
+  background: rgba(94, 178, 174, 0.1);
+}
+
+.badgeMuted {
+  color: var(--color-text-muted);
+  border-color: var(--color-border);
+  background: transparent;
+}
+
+.badgeIcon {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+}
+
+.adminFooter {
+  margin-top: 28px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.adminFooterHint {
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+
 /* --- статистика --- */
 .tiles {
   display: grid;
@@ -273,6 +465,24 @@
 
 .kvValue {
   overflow-wrap: anywhere;
+}
+
+.kvValueOk {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+  color: var(--color-success);
+}
+
+.kvValueMuted {
+  color: var(--color-text-muted);
+}
+
+.kvIcon {
+  width: 13px;
+  height: 13px;
+  margin-top: 3px;
+  flex: 0 0 auto;
 }
 
 /* --- журнал --- */

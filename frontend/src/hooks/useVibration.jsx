@@ -20,10 +20,18 @@ const patterns = {
 
 export function useVibration() {
   const vibrate = useCallback((type) => {
-    if (!('vibrate' in navigator)) return;
+    if (
+      typeof navigator === 'undefined' ||
+      typeof navigator.vibrate !== 'function'
+    ) {
+      return;
+    }
     const pattern = patterns[type] ?? patterns.click;
-    navigator.vibrate(pattern);
-    console.log(type, pattern);
+    try {
+      navigator.vibrate(pattern);
+    } catch {
+      // ignore blocked/unsupported vibration calls
+    }
   }, []);
   return vibrate;
 }

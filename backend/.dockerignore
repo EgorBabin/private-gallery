@@ -1,9 +1,14 @@
+.git
 node_modules
 npm-debug.log*
 logs
 *.log
 .env
 .env.*
+*.pem
+*.key
+*.md
+test
 Dockerfile
 .dockerignore
 eslint.config.js

@@ -1,16 +1,19 @@
 import { NavLink } from 'react-router-dom';
 import { confirmLeave } from '@/hooks/useUnsavedGuard';
+import { useI18n } from '@/i18n';
 import styles from './Admin.module.css';
 
 const TABS = [
-  { to: '/admin', label: 'Пользователи', end: true },
-  { to: '/admin/stats', label: 'Статистика' },
-  { to: '/admin/logs', label: 'Журнал' },
+  { to: '/admin', labelKey: 'admin.tabUsers', end: true },
+  { to: '/admin/stats', labelKey: 'admin.tabStats' },
+  { to: '/admin/logs', labelKey: 'admin.tabLogs' },
 ];
 
 export default function AdminNav() {
+  const { t } = useI18n();
+
   return (
-    <nav className={styles.tabs} aria-label="Разделы админки">
+    <nav className={styles.tabs} aria-label={t('admin.navAria')}>
       {TABS.map((tab) => (
         <NavLink
           key={tab.to}
@@ -23,7 +26,7 @@ export default function AdminNav() {
             if (!confirmLeave()) e.preventDefault();
           }}
         >
-          {tab.label}
+          {t(tab.labelKey)}
         </NavLink>
       ))}
     </nav>

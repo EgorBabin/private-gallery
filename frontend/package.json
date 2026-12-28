@@ -2,11 +2,16 @@
   "name": "frontend",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "node --test test/*.test.mjs",
     "lint": "eslint .",
     "lint.fix": "eslint . --fix",
     "format": "prettier . --check",
@@ -15,11 +20,10 @@
   "dependencies": {
     "@dnd-kit/react": "^0.3.2",
     "lucide-react": "0.563.0",
-    "prop-types": "^15.8.1",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "react-router-dom": "^7.13.0",
-    "sileo": "^0.1.5",
+    "sileo": "^0.1.6",
     "swiper": "^12.0.2"
   },
   "devDependencies": {

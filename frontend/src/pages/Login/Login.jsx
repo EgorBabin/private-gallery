@@ -4,14 +4,18 @@ import { Send } from 'lucide-react';
 
 import { useCheckSession } from '@/hooks/useCheckSession';
 import { useTitle } from '@/hooks/useTitle';
+import { t as translateCurrent, useI18n } from '@/i18n';
 import { notify } from '@/utils/notifications';
+import { resolveSafeRedirect } from '@/utils/safeRedirect';
 import styles from './Login.module.css';
 
 // Вход через Telegram без виджета (без стороннего скрипта и iframe):
 // переходим на oauth.telegram.org, он возвращает на /login с
-// #tgAuthResult=<base64 JSON>, а проверку подписи делает бэкенд как раньше.
+// #tgAuthResult=<base64 JSON>, который мы сразу снимаем из hash и
+// отправляем на бэкенд через POST /api/telegram (без утечки в GET-логи).
 const TELEGRAM_OAUTH_URL = 'https://oauth.telegram.org/auth';
 const TG_STATE_KEY = 'tg_auth_state';
+const TG_REMEMBER_KEY = 'tg_auth_remember';
 const TG_FIELDS = [
   'id',
   'first_name',
@@ -22,23 +26,20 @@ const TG_FIELDS = [
   'hash',
 ];
 
-// ошибки входа показываются тостами Sileo, как и остальные уведомления
-const LOGIN_ERRORS = {
-  not_found: {
-    status: 'warning',
-    title: 'Нет доступа',
-    message:
-      'Этот аккаунт не добавлен в галерею. Попросите администратора добавить вас.',
-  },
-  failed: {
-    status: 'error',
-    title: 'Не удалось войти',
-    message: 'Попробуйте ещё раз.',
-  },
-};
-
 function notifyLoginError(code) {
-  notify(LOGIN_ERRORS[code] || LOGIN_ERRORS.failed);
+  if (code === 'not_found') {
+    notify({
+      status: 'warning',
+      title: translateCurrent('login.errorNotFoundTitle'),
+      message: translateCurrent('login.errorNotFoundMessage'),
+    });
+    return;
+  }
+  notify({
+    status: 'error',
+    title: translateCurrent('login.errorFailedTitle'),
+    message: translateCurrent('login.errorFailedMessage'),
+  });
 }
 
 function decodeBase64Json(value) {
@@ -99,38 +100,76 @@ function GoogleIcon() {
   );
 }
 
-function YandexIcon() {
+function YandexIcon({ lang }) {
   return (
     <span className={styles.yandexMark} aria-hidden="true">
-      Я
+      {lang === 'en' ? 'Y' : 'Я'}
     </span>
   );
 }
 
 export default function Login() {
-  useTitle('Авторизация');
+  const { lang, configReady, t } = useI18n();
+  useTitle(t('login.pageTitle'));
 
   const { authenticated, loading } = useCheckSession();
-  const [remember, setRemember] = useState(false);
+  const [remember, setRemember] = useState(true);
   const [pending, setPending] = useState(null);
   const [searchParams, setSearchParams] = useSearchParams();
-  const errorShownRef = useRef(false);
+  const lastShownErrorRef = useRef('');
+  const tgResultRef = useRef(undefined);
+  const tgCapturedRef = useRef(false);
+  const tgHandledRef = useRef(false);
+  const isMountedRef = useRef(true);
   const navigate = useNavigate();
 
-  // ?error=... от бэкенда: показываем тост один раз и убираем параметр из
-  // адреса, чтобы он не появлялся снова при обновлении страницы
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Сразу забираем и очищаем #tgAuthResult из URL при монтировании
+  // (не ждём /api/app-config, чтобы чувствительные данные не висели в hash).
+  useEffect(() => {
+    if (tgCapturedRef.current) return;
+    tgCapturedRef.current = true;
+    const result = readTelegramResult();
+    if (result === undefined) return;
+    tgResultRef.current = result;
+    try {
+      window.history.replaceState(
+        window.history.state,
+        '',
+        window.location.pathname + window.location.search,
+      );
+    } catch {
+      // ignore history errors
+    }
+  }, []);
+
+  // ?error=... от бэкенда: ждём загрузки /api/app-config (configReady),
+  // показываем тост на актуальном языке и убираем параметр из адреса
+  useEffect(() => {
+    if (!configReady) return;
     const code = searchParams.get('error');
-    if (!code || errorShownRef.current) return;
-    errorShownRef.current = true;
+    if (!code) {
+      lastShownErrorRef.current = '';
+      return;
+    }
+    if (lastShownErrorRef.current === code) return;
+    lastShownErrorRef.current = code;
     notifyLoginError(code);
     const next = new URLSearchParams(searchParams);
     next.delete('error');
     setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams]);
+  }, [configReady, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (!loading && authenticated) {
+      sessionStorageGet(TG_STATE_KEY);
+      sessionStorageGet(TG_REMEMBER_KEY);
       navigate('/', { replace: true });
     }
   }, [loading, authenticated, navigate]);
@@ -144,34 +183,64 @@ export default function Login() {
     return () => window.removeEventListener('pageshow', onPageShow);
   }, []);
 
-  // возврат с oauth.telegram.org
+  // возврат с oauth.telegram.org — отправляем payload строго через POST JSON
   useEffect(() => {
-    const result = readTelegramResult();
+    if (!configReady || tgHandledRef.current) return;
+    const result = tgResultRef.current;
     if (result === undefined) return;
-
-    window.history.replaceState(
-      window.history.state,
-      '',
-      window.location.pathname + window.location.search,
-    );
+    tgHandledRef.current = true;
+    tgResultRef.current = undefined;
 
     const state = sessionStorageGet(TG_STATE_KEY);
+    const storedRemember = sessionStorageGet(TG_REMEMBER_KEY);
     if (!result || !state) {
       notifyLoginError('failed');
       return;
     }
 
-    const query = new URLSearchParams();
+    const payload = {
+      state,
+      remember: storedRemember !== '0',
+    };
     for (const field of TG_FIELDS) {
       const value = result[field];
       if (value !== undefined && value !== null && value !== '') {
-        query.set(field, String(value));
+        payload[field] = String(value);
       }
     }
-    query.set('state', state);
+
+    // Не отменяем уже отправленный одноразовый POST в cleanup эффекта,
+    // чтобы двойной цикл монтирования React 19 StrictMode не оборвал вход.
     setPending('telegram');
-    window.location.replace(`/api/telegram?${query}`);
-  }, []);
+
+    fetch('/api/telegram', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!isMountedRef.current) return;
+        if (res.ok && data?.ok) {
+          const dest = resolveSafeRedirect(data.redirectTo, '/');
+          window.location.replace(dest);
+          return;
+        }
+        setPending(null);
+        notifyLoginError(data?.code === 'not_found' ? 'not_found' : 'failed');
+      })
+      .catch(() => {
+        if (!isMountedRef.current) {
+          return;
+        }
+        setPending(null);
+        notifyLoginError('failed');
+      });
+  }, [configReady]);
 
   const startTelegram = async () => {
     setPending('telegram');
@@ -188,13 +257,16 @@ export default function Login() {
       if (!data?.state || !data?.botId) throw new Error('no state');
 
       sessionStorage.setItem(TG_STATE_KEY, data.state);
+      sessionStorage.setItem(TG_REMEMBER_KEY, remember ? '1' : '0');
       const url = new URL(TELEGRAM_OAUTH_URL);
       url.searchParams.set('bot_id', data.botId);
       url.searchParams.set('origin', window.location.origin);
       url.searchParams.set('return_to', `${window.location.origin}/login`);
       window.location.assign(url.toString());
     } catch {
-      setPending(null);
+      if (isMountedRef.current) {
+        setPending(null);
+      }
       notifyLoginError('failed');
     }
   };
@@ -216,11 +288,9 @@ export default function Login() {
     <main className={styles.page}>
       <section className={styles.card} aria-labelledby="login-title">
         <h1 id="login-title" className={styles.title}>
-          Вход в галерею
+          {t('login.title')}
         </h1>
-        <p className={styles.subtitle}>
-          Доступ только для добавленных пользователей
-        </p>
+        <p className={styles.subtitle}>{t('login.subtitle')}</p>
 
         <div className={styles.buttons}>
           <a
@@ -232,8 +302,8 @@ export default function Login() {
           >
             <GoogleIcon />
             {pending === 'google'
-              ? 'Переходим в Google…'
-              : 'Войти через Google'}
+              ? t('login.redirectingGoogle')
+              : t('login.continueWithGoogle')}
           </a>
 
           <button
@@ -245,8 +315,8 @@ export default function Login() {
           >
             <TelegramIcon />
             {pending === 'telegram'
-              ? 'Переходим в Telegram…'
-              : 'Войти через Telegram'}
+              ? t('login.redirectingTelegram')
+              : t('login.continueWithTelegram')}
           </button>
 
           <a
@@ -256,10 +326,10 @@ export default function Login() {
             aria-disabled={busy}
             aria-busy={pending === 'yandex'}
           >
-            <YandexIcon />
+            <YandexIcon lang={lang} />
             {pending === 'yandex'
-              ? 'Переходим в Яндекс…'
-              : 'Войти через Яндекс'}
+              ? t('login.redirectingYandex')
+              : t('login.continueWithYandex')}
           </a>
         </div>
 
@@ -270,7 +340,7 @@ export default function Login() {
             onChange={(e) => setRemember(e.target.checked)}
             disabled={busy}
           />
-          Запомнить меня на 30 дней
+          {t('login.rememberMe')}
         </label>
       </section>
     </main>

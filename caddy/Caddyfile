@@ -1,48 +1,223 @@
-# Caddy заменяет Traefik + nginx: HTTPS-сертификат Let's Encrypt,
-# редирект с http, раздача собранного фронтенда и прокси /api на backend.
+# Caddy: Let's Encrypt HTTPS, HTTP/3, static frontend delivery, and /api proxy to backend.
 {
 	email {$LE_EMAIL}
-	# API управления Caddy не нужен: конфиг меняется только пересборкой
+	# Disable admin API: configuration changes only via image rebuild
 	admin off
+	servers {
+		timeouts {
+			read_header 15s
+			idle 2m
+		}
+		max_header_size 16KB
+	}
 }
 
 {$SERVER_NAME} {
-	encode zstd gzip
+	# Exclude auth/CSRF endpoints from HTTP compression (BREACH hygiene, case-insensitive) and use low-RAM gzip
+	@compressible not path_regexp (?i)^/api/(csrf-token(/|$)|google|yandex|telegram|check-session(/|$))
+	encode @compressible gzip
 
 	header {
+		defer
 		X-Frame-Options "SAMEORIGIN"
 		X-Content-Type-Options "nosniff"
-		# в S3 и на чужие сайты уходит только домен, без пути с названием папки
-		Referrer-Policy "strict-origin-when-cross-origin"
-		Strict-Transport-Security "max-age=31536000"
-		# приватная галерея не должна попадать в поисковики и архивы
+		# Send origin only to S3 / external hosts (never album paths);
+		# `?` preserves stricter upstream headers (e.g. no-referrer on /api/share/*)
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		Strict-Transport-Security "{$HSTS_HEADER:max-age=31536000}"
+		# Private gallery must stay out of search engines and web archives
 		X-Robots-Tag "noindex, nofollow, noarchive"
-		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
-		# Скрипты только свои. Картинки и видео: свой домен и хранилище S3.
-		# S3_PUBLIC_ORIGIN (например https://storage.yandexcloud.net) сужает
-		# img-src/media-src до одного хранилища; без него разрешён любой https.
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: {$S3_PUBLIC_ORIGIN:https:}; media-src 'self' blob: {$S3_PUBLIC_ORIGIN:https:}; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests"
-		# не сообщаем, на чём работает сервер
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), accelerometer=(), gyroscope=(), magnetometer=(), midi=(), serial=(), hid=()"
+		Cross-Origin-Opener-Policy "same-origin-allow-popups"
+		Cross-Origin-Resource-Policy "same-origin"
+		Origin-Agent-Cluster "?1"
 		-Server
 	}
 
+	# S3_PUBLIC_ORIGIN (e.g. https://storage.yandexcloud.net) narrows img-src/media-src
+	# strictly to your bucket origin; if unset, falls back to any https origin.
+	# On HTML/API pages connect-src stays 'self'; worker-src 'self' allows SW registration.
+	@notSw not path /sw.js
+	header @notSw {
+		defer
+		Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: {$S3_PUBLIC_ORIGIN:https:}; media-src 'self' blob: {$S3_PUBLIC_ORIGIN:https:}; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests"
+	}
+
+	# Service Worker receives its own strict CSP (allows fetching previews from S3 into offline cache)
+	@swScript path /sw.js
+	header @swScript {
+		defer
+		Content-Security-Policy "default-src 'self'; script-src 'self'; connect-src 'self' {$S3_PUBLIC_ORIGIN:https:}; object-src 'none'; base-uri 'self'"
+	}
+
+	# Default no-store on all API routes unless upstream explicitly sets a policy (e.g. /api/app-config)
+	@api path_regexp (?i)^/api(/|$)
+	header @api {
+		defer
+		?Cache-Control "no-store"
+	}
+
+	# Temporary guest share links must never leak tokens in Referer or be cached
+	# Canonical @share plus case-insensitive @shareCi (covers /Share/*, /API/Share/*)
+	@share path /share/* /api/share/*
+	header @share {
+		defer
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		X-Robots-Tag "noindex, nofollow, noarchive"
+	}
+	@shareCi path_regexp (?i)^/(api/)?share(/|$)
+	header @shareCi {
+		defer
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		X-Robots-Tag "noindex, nofollow, noarchive"
+	}
+
+	handle /api/gallery/upload/multipart/* {
+		# Per-chunk or cover upload cap for streaming multi-GB video uploads
+		request_body {
+			max_size {$CADDY_MAX_CHUNK_BODY_SIZE:115MB}
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /api/gallery/upload {
+		# Single-request upload body cap for photos and small videos (default 650MB)
+		request_body {
+			max_size {$CADDY_MAX_UPLOAD_BODY_SIZE:650MB}
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /api/gallery/upload/ {
+		# Explicit trailing-slash handle so Caddy never shadows it behind /api/* (10MB)
+		request_body {
+			max_size {$CADDY_MAX_UPLOAD_BODY_SIZE:650MB}
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /api/mobile/upload {
+		# Upload body cap for iPhone / Apple Shortcuts uploads
+		request_body {
+			max_size {$CADDY_MAX_UPLOAD_BODY_SIZE:650MB}
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /api/mobile/upload/ {
+		# Explicit single-path handle so Caddy sortRoutes never shadows it behind /api/mobile/*
+		request_body {
+			max_size {$CADDY_MAX_UPLOAD_BODY_SIZE:650MB}
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /api/mobile/* {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /api/push/* {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
 	handle /api/* {
-		reverse_proxy backend:3000
+		# Cap remaining API routes against oversized POST bodies
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle /manifest.webmanifest {
+		# Dynamic Web App Manifest (APP_NAME / UI language from backend without frontend rebuild)
+		header {
+			defer
+			Cache-Control "no-cache, no-store, must-revalidate"
+			X-Robots-Tag "noindex, nofollow, noarchive"
+		}
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy backend:3000 {
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	# Hashed Vite build assets: NEVER fall back to index.html on 404
+	# (prevents caching HTML under a missing JS/CSS URL with 1-year immutable headers)
+	handle /assets/* {
+		root * /srv
+		@existingAsset file
+		header @existingAsset Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	# Static icons, favicons, badges, and robots.txt: return 404 if missing instead of index.html
+	@staticMeta path /favicon.*.svg /icon-*.png /icon-*.svg /apple-touch-icon.png /badge-*.png /robots.txt
+	handle @staticMeta {
+		root * /srv
+		@existingMeta file
+		header @existingMeta Cache-Control "public, max-age=86400"
+		file_server
 	}
 
 	handle {
 		root * /srv
 
-		# файлы сборки с хэшем в имени не меняются никогда
-		@assets path /assets/*
-		header @assets Cache-Control "public, max-age=31536000, immutable"
+		# Service Worker must never be cached so clients pick up updates immediately
+		@sw path /sw.js
+		header @sw Cache-Control "no-cache, no-store, must-revalidate"
 
-		# index.html и прочее всегда перепроверяются (ETag -> 304), иначе после
-		# деплоя браузер держит старый index.html со ссылками на удалённые чанки
-		@other not path /assets/*
+		# index.html and SPA routes are always revalidated (ETag -> 304); /share/* keeps no-store
+		@other not path_regexp (?i)^(/share(/|$)|/sw\.js$)
 		header @other Cache-Control "no-cache"
 
 		try_files {path} /index.html
 		file_server
+	}
+
+	# Harden Caddy-generated errors (404/413/502) and never leak Server header
+	handle_errors {
+		header {
+			-Server
+			X-Content-Type-Options "nosniff"
+			X-Robots-Tag "noindex, nofollow, noarchive"
+			Cache-Control "no-store"
+			Referrer-Policy "no-referrer"
+		}
+		respond "{err.status_code} {err.status_text}"
 	}
 }

@@ -1,5 +1,6 @@
 import pool from '../db.js';
 import { ensureSchema } from './schema.js';
+import { formatSafeError } from './logger.js';
 
 // Журнал действий в PostgreSQL (страница «Журнал» в админке).
 // Пишется всё, что делают вошедшие пользователи, и все попытки входа.
@@ -25,11 +26,35 @@ export const AUDIT_CATEGORIES = [
 
 const AUTH_PATH_RE = /^\/api\/(?:google|telegram|yandex|logout)(?:\/|$)/;
 const ADMIN_PATH_RE =
-    /^\/api\/(?:users|admin|gallery\/(?:upload|reorder|media-soft-delete|cards-admin|reconcile|pending-deletions))(?:\/|$)/;
+    /^\/api\/(?:users|admin|mobile|gallery\/(?:upload|upload-tokens|reorder|media-soft-delete|batch-soft-delete|set-cover|sort-by-date|shares|check-duplicates|server-health|cards-admin|reconcile|pending-deletions))(?:\/|$)/;
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripControls(str) {
+    let out = '';
+    const cleaned = String(str ?? '').replace(ANSI_ESCAPE_RE, '');
+    for (let i = 0; i < cleaned.length; i += 1) {
+        const code = cleaned.charCodeAt(i);
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+            out += ' ';
+        } else {
+            out += cleaned[i];
+        }
+    }
+    return out;
+}
 
 function truncate(value, max) {
-    const text = String(value ?? '');
+    const text = stripControls(value);
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function safeJsonStringify(value) {
+    try {
+        return JSON.stringify(value);
+    } catch {
+        return '[Unserializable]';
+    }
 }
 
 /** ✅ — успех, ❌/⚠️ и ошибки маршрутов — неудача, иначе без оценки. */
@@ -61,13 +86,13 @@ export function categoryOf(path, action) {
     return 'activity';
 }
 
-/** Убирает служебные хэштеги вида "#gallery.js #upload" из описания. */
+/** Убирает служебные хэштеги вида "#gallery.js #upload" и управляющие символы из описания. */
 export function cleanDetails(extra) {
     if (extra === undefined || extra === null || extra === '') {
         return null;
     }
-    const text = typeof extra === 'string' ? extra : JSON.stringify(extra);
-    const cleaned = text
+    const text = typeof extra === 'string' ? extra : safeJsonStringify(extra);
+    const cleaned = stripControls(text)
         .replace(/#[\w.-]+/g, '')
         .replace(/\s+/g, ' ')
         .trim();
@@ -86,8 +111,13 @@ export function writeAuditLog(entry) {
                     entry.outcome,
                     truncate(entry.action, 300),
                     entry.details,
-                    entry.meta ? JSON.stringify(entry.meta) : null,
-                    Number.isInteger(Number(entry.userId))
+                    entry.meta ? safeJsonStringify(entry.meta) : null,
+                    entry.userId !== null &&
+                    entry.userId !== undefined &&
+                    entry.userId !== '' &&
+                    typeof entry.userId !== 'boolean' &&
+                    Number.isInteger(Number(entry.userId)) &&
+                    Number(entry.userId) > 0
                         ? Number(entry.userId)
                         : null,
                     entry.email ? truncate(entry.email, 254) : null,
@@ -99,7 +129,7 @@ export function writeAuditLog(entry) {
             ),
         )
         .catch((err) => {
-            console.error('Failed to write audit log:', err.message);
+            console.error('Failed to write audit log:', formatSafeError(err));
         });
 }
 
@@ -122,7 +152,10 @@ export function startAuditLogPruner() {
                 }
             })
             .catch((err) => {
-                console.error('[audit-log] Prune failed:', err.message);
+                console.error(
+                    '[audit-log] Prune failed:',
+                    formatSafeError(err),
+                );
             });
 
     void prune();

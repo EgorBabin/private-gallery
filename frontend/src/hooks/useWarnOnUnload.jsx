@@ -1,13 +1,12 @@
 import { useEffect } from 'react';
 
 /*
-@param enabled — если true, при попытке закрыть вкладку/окно
-браузер покажет предупреждение о несохраненных изменениях.
-*/
-
+ * When enabled is true, prompts the browser's native beforeunload confirmation
+ * before closing or reloading the tab.
+ */
 export function useWarnOnUnload(enabled) {
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) return undefined;
 
     const handler = (e) => {
       e.preventDefault();

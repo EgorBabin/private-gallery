@@ -1,25 +1,48 @@
 import zlib from 'zlib';
 
-// Удаление координат съёмки (GPS) из фото без повреждения файла.
+// Удаление координат съёмки (GPS) и гео-метаданных из фото без повреждения файла.
 //
 // Главный принцип — правка на месте: блок GPS внутри EXIF/TIFF затирается
-// нулями, размер файла и все смещения внутри него не меняются. Поэтому
-// изображение, поворот, дата, камера, XMP и прочие метаданные остаются
-// нетронутыми, а контейнеры со ссылками по смещениям (HEIC, RAW) не ломаются.
+// нулями, а GPS/гео-поля XMP и IPTC вне пересобираемых сегментов затираются
+// ASCII-пробелами (0x20), поэтому размер файла и все смещения внутри
+// контейнера не меняются. Изображение, поворот, дата, камера и прочие
+// метаданные остаются нетронутыми, а контейнеры со ссылками по смещениям
+// (HEIC, AVIF, RAW) не ломаются.
 //
-// Где ищутся координаты:
-// - JPEG: EXIF (APP1), а также GPS-поля в XMP (сегмент переписывается);
-// - TIFF и RAW на его основе (DNG, ARW, NEF, CR2, ORF, RW2, PEF...): GPS IFD;
-// - любой встроенный блок "Exif\0\0" + TIFF: HEIC/HEIF, превью в RAW
-//   (RAF и др.), дополнительные кадры JPEG (MPF), WebP;
-// - Canon CR3: бокс CMT4 (это и есть GPS IFD);
-// - PNG: чанк eXIf (с пересчётом CRC).
+// Где ищутся координаты и локация:
+// - JPEG: EXIF (APP1), стандартный и Extended XMP (APP1), MPF-вторичные JPEG,
+//   а также IPTC-IIM локация в APP13 (Photoshop 3.0 / 8BIM 0x0404);
+// - TIFF, BigTIFF и RAW на их основе (DNG, ARW, NEF, CR2, ORF, RW2, PEF...):
+//   цепочка IFD (IFD0, IFD1, ...), SubIFD (0x014A), GPS IFD (0x8825),
+//   XMP-тег 0x02BC и Panasonic MakerNote (0x927C) гео-теги;
+// - Fujifilm RAF (встроенный JPEG + CFA TIFF) и Minolta MRW (блок TTW);
+// - любой встроенный блок "Exif\0\0" + TIFF (вкл. превью в RAW и MPF);
+// - WebP RIFF: чанк EXIF (сырой TIFF или "Exif\0\0" + TIFF, вкл. XMP 0x02BC)
+//   и чанк "XMP ";
+// - HEIC/HEIF/AVIF (ISO BMFF): элементы iinf/iloc (вкл. infe v0/v1 и
+//   мульти-экстентные элементы), боксы Exif, uuid XMP, moov (udta/©xyz,
+//   meta/keys/ilst для Live Photo / последовательностей) и <x:xmpmeta>/<rdf:RDF>;
+// - Canon CR3: бокс CMT4 (GPS IFD);
+// - PNG: чанки eXIf (GPS + XMP 0x02BC), iTXt (несжатый и сжатый zlib),
+//   zTXt и tEXt (XML:com.adobe.xmp и Raw profile type exif/xmp/iptc), с пересчётом CRC;
+// - GIF: Application Extension "XMP DataXMP".
 //
-// Перед любой правкой структура строго проверяется (теги GPS 0..31,
-// допустимые типы и размеры), иначе файл не трогается.
+// Fail-closed: если найден указатель GPS IFD (0x8825) с повреждённой структурой,
+// которую нельзя безопасно затереть целиком, валидные части затираются, сам
+// указатель обнуляется и выставляется флаг unstrippedWarning: true, чтобы
+// hasLocation() и fail-closed загрузчики не пропустили такой файл.
 
 const GPS_IFD_TAG = 0x8825;
-const MAX_GPS_TAG = 0x1f;
+const EXIF_IFD_TAG = 0x8769;
+const MAKER_NOTE_TAG = 0x927c;
+const SUB_IFD_TAG = 0x014a;
+const XMP_TIFF_TAG = 0x02bc;
+const MAX_IFD_CHAIN = 64;
+const MAX_GPS_IFD_ENTRIES = 1024;
+const MAX_GPS_VALUE_BYTES = 1024 * 1024;
+const MAX_TIFF_XMP_BYTES = 32 * 1024 * 1024;
+const MAX_PNG_INFLATE_BYTES = 32 * 1024 * 1024;
+
 const TYPE_SIZES = {
     1: 1,
     2: 1,
@@ -34,12 +57,82 @@ const TYPE_SIZES = {
     11: 4,
     12: 8,
     13: 4,
+    16: 8, // BigTIFF LONG8
+    17: 8, // BigTIFF SLONG8
+    18: 8, // BigTIFF IFD8
 };
+
 const EXIF_HEADER = Buffer.from('Exif\0\0', 'latin1');
 const XMP_HEADER = Buffer.from('http://ns.adobe.com/xap/1.0/\0', 'latin1');
+const EXTENDED_XMP_HEADER = Buffer.from(
+    'http://ns.adobe.com/xmp/extension/\0',
+    'latin1',
+);
+const PHOTOSHOP_HEADER = Buffer.from('Photoshop 3.0\0', 'latin1');
+const PNG_SIGNATURE = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
+const GIF87_SIGNATURE = Buffer.from('GIF87a', 'latin1');
+const GIF89_SIGNATURE = Buffer.from('GIF89a', 'latin1');
+const GIF_XMP_APP_EXT = Buffer.from([
+    0x21, 0xff, 0x0b, 0x58, 0x4d, 0x50, 0x20, 0x44, 0x61, 0x74, 0x61, 0x58,
+    0x4d, 0x50,
+]);
+const RAF_SIGNATURE = Buffer.from('FUJIFILMCCD-RAW ', 'latin1');
+const MRW_SIGNATURE = Buffer.from([0x00, 0x4d, 0x52, 0x4d]);
+const PANASONIC_MAKER_HEADER = Buffer.from('Panasonic\0\0\0', 'latin1');
+const PANASONIC_LOCATION_TAGS = new Set([
+    0x0067, // Location
+    0x0069, // Country
+    0x006b, // State
+    0x006d, // City
+    0x006f, // Landmark
+]);
+const IPTC_LOCATION_DATASETS = new Set([
+    90, // City
+    92, // Sub-location
+    95, // Province/State
+    100, // Country/Primary Location Code
+    101, // Country/Primary Location Name
+]);
+const ADOBE_XMP_UUID = Buffer.from('be7acfcb97a942e89c71999491e3afac', 'hex');
+
+const ISO_LOCATION_ATOMS = new Set([
+    '\xa9xyz',
+    'loci',
+    'xyz ',
+    'gps ',
+    'GPS ',
+    'gpmf',
+    'gpmd',
+]);
+const ISO_LOCATION_KEY_RE =
+    /(?:gps|location|iso6709|©xyz|\xa9xyz|latitude|longitude|altitude|loci)/i;
+
+// Быстрый регистронезависимый фильтр перед regex по XMP-пакету
+const XMP_LOCATION_HINT_RE =
+    /(?:gps|city|state|country|location|altitude|latitude|longitude|sublocation|worldregion|shotlocation)/i;
+
+// Локационные и GPS-поля в XMP (независимо от префикса пространства имён для GPS*,
+// а также photoshop:City|State|Country, Iptc4xmpCore:*, Iptc4xmpExt:Location*,
+// drone-dji:Gps*/Altitude* и xmpDM:shotLocation).
+// Используются строго ASCII-пробелы [ \t\r\n], чтобы при разборе по latin1
+// смещения совпадали 1-в-1 с байтами UTF-8 (в UTF-8 байты < 0x80 никогда не
+// встречаются внутри многобайтовых символов).
+const XMP_LOCATION_TAG_CORE =
+    '(?:(?:[A-Za-z_][\\w.-]*:)?(?:(?:GPS|Gps)[A-Za-z0-9_]*|AbsoluteAltitude|RelativeAltitude|shotLocation)|photoshop:(?:City|State|Country)|Iptc4xmpCore:(?:Location|CountryCode)|Iptc4xmpExt:(?:LocationShown|LocationCreated|Sublocation|City|ProvinceState|CountryName|CountryCode|WorldRegion)|drone-dji:(?:(?:GPS|Gps)[A-Za-z0-9_]*|(?:Absolute|Relative)Altitude))';
+
+const XMP_GPS_ATTR_RE = new RegExp(
+    `[ \\t\\r\\n]+${XMP_LOCATION_TAG_CORE}[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:"[^"]*"|'[^']*')`,
+    'g',
+);
+const XMP_GPS_ELEMENT_RE = new RegExp(
+    `<(${XMP_LOCATION_TAG_CORE})(?=[ \\t\\r\\n/>])[^>]*?(?:\\/>|>[\\s\\S]*?<\\/\\1[ \\t\\r\\n]*>)`,
+    'g',
+);
 
 function tiffReader(buf, tiffStart, limit) {
-    if (tiffStart < 0 || tiffStart + 8 > limit) {
+    if (tiffStart < 0 || tiffStart + 8 > limit || limit > buf.length) {
         return null;
     }
     const order = buf.toString('latin1', tiffStart, tiffStart + 2);
@@ -49,48 +142,110 @@ function tiffReader(buf, tiffStart, limit) {
     const le = order === 'II';
     const u16 = (pos) => (le ? buf.readUInt16LE(pos) : buf.readUInt16BE(pos));
     const u32 = (pos) => (le ? buf.readUInt32LE(pos) : buf.readUInt32BE(pos));
-    // 42 — TIFF; у ORF ("RO"/"RS") и RW2 (0x55) свои подписи
+    const u64 = (pos) => {
+        const val = le ? buf.readBigUInt64LE(pos) : buf.readBigUInt64BE(pos);
+        return val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : null;
+    };
+    // 42 — TIFF, 43 — BigTIFF; у ORF ("RO"/"RS") и RW2 (0x55) свои подписи
     const magic = u16(tiffStart + 2);
-    if (![42, 0x4f52, 0x5352, 0x55].includes(magic)) {
+    if (magic === 43) {
+        if (tiffStart + 16 > limit) {
+            return null;
+        }
+        const offsetSize = u16(tiffStart + 4);
+        const zeroPad = u16(tiffStart + 6);
+        if (offsetSize !== 8 || zeroPad !== 0) {
+            return null;
+        }
+        const inside = (offset, size) =>
+            offset !== null &&
+            offset >= 0 &&
+            size >= 0 &&
+            tiffStart + offset + size <= limit;
+        return { u16, u32, u64, inside, magic, isBigTiff: true };
+    }
+    if (![42, 0x4f52, 0x524f, 0x5352, 0x5253, 0x55].includes(magic)) {
         return null;
     }
     const inside = (offset, size) =>
-        offset >= 0 && tiffStart + offset + size <= limit;
-    return { u16, u32, inside };
+        offset !== null &&
+        offset >= 0 &&
+        size >= 0 &&
+        tiffStart + offset + size <= limit;
+    return { u16, u32, u64, inside, magic, isBigTiff: false };
 }
 
 /**
- * Проверяет GPS IFD по смещению и возвращает диапазоны для затирания,
- * либо null, если структура не похожа на GPS IFD (тогда ничего не трогаем).
+ * Планирует затирание GPS IFD по смещению (fail-closed):
+ * - Никогда не пропускает весь блок из-за неизвестного/паддинг-тега > 0x1f
+ *   (например Microsoft Padding 0xea1c) или большого valueCount;
+ * - Затирает все корректные out-of-line значения и весь каталог GPS IFD;
+ * - Если какое-то значение или сам каталог повреждены/выходят за границы,
+ *   выставляет state.unstrippedWarning = true, чтобы hasLocation/загрузчик
+ *   сработали fail-closed.
  */
-function planGpsIfdWipe(buf, tiffStart, limit, reader, gpsOffset) {
-    const { u16, u32, inside } = reader;
-    if (!inside(gpsOffset, 2)) {
+function planGpsIfdWipe(
+    buf,
+    tiffStart,
+    limit,
+    reader,
+    gpsOffset,
+    state = null,
+) {
+    const { u16, u32, u64, inside, isBigTiff } = reader;
+    const countSize = isBigTiff ? 8 : 2;
+    const entrySize = isBigTiff ? 20 : 12;
+    const inlineCap = isBigTiff ? 8 : 4;
+
+    if (!inside(gpsOffset, countSize)) {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
         return null;
     }
-    const count = u16(tiffStart + gpsOffset);
+    const count = isBigTiff
+        ? u64(tiffStart + gpsOffset)
+        : u16(tiffStart + gpsOffset);
     if (count === 0) {
         return []; // уже очищен
     }
-    if (count > 64 || !inside(gpsOffset, 2 + count * 12)) {
+    if (
+        count === null ||
+        count > MAX_GPS_IFD_ENTRIES ||
+        !inside(gpsOffset, countSize + count * entrySize)
+    ) {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
         return null;
     }
 
     const ranges = [];
     for (let i = 0; i < count; i += 1) {
-        const entry = tiffStart + gpsOffset + 2 + i * 12;
-        const tag = u16(entry);
+        const entry = tiffStart + gpsOffset + countSize + i * entrySize;
         const type = u16(entry + 2);
-        const valueCount = u32(entry + 4);
+        const valueCount = isBigTiff ? u64(entry + 4) : u32(entry + 4);
         const typeSize = TYPE_SIZES[type];
-        if (tag > MAX_GPS_TAG || !typeSize || valueCount > 4096) {
-            return null;
+        if (!typeSize || valueCount === null) {
+            if (state) {
+                state.unstrippedWarning = true;
+            }
+            continue;
         }
         const size = typeSize * valueCount;
-        if (size > 4) {
-            const valueOffset = u32(entry + 8);
+        if (size > MAX_GPS_VALUE_BYTES) {
+            if (state) {
+                state.unstrippedWarning = true;
+            }
+            continue;
+        }
+        if (size > inlineCap) {
+            const valueOffset = isBigTiff ? u64(entry + 12) : u32(entry + 8);
             if (!inside(valueOffset, size)) {
-                return null;
+                if (state) {
+                    state.unstrippedWarning = true;
+                }
+                continue;
             }
             ranges.push([
                 tiffStart + valueOffset,
@@ -101,42 +256,390 @@ function planGpsIfdWipe(buf, tiffStart, limit, reader, gpsOffset) {
     // сами записи и счётчик: пустой GPS IFD остаётся корректным
     ranges.push([
         tiffStart + gpsOffset,
-        tiffStart + gpsOffset + 2 + count * 12,
+        tiffStart + gpsOffset + countSize + count * entrySize,
     ]);
     return ranges;
 }
 
-/** GPS IFD, на который указывает IFD0 TIFF-структуры. */
-function planTiffGpsWipe(buf, tiffStart, limit) {
+/**
+ * Затирание гео-тегов Panasonic MakerNote (Location/Country/State/City/Landmark).
+ */
+function planPanasonicMakerNoteWipes(buf, start, end) {
+    if (
+        end - start < PANASONIC_MAKER_HEADER.length + 14 ||
+        !buf
+            .subarray(start, start + PANASONIC_MAKER_HEADER.length)
+            .equals(PANASONIC_MAKER_HEADER)
+    ) {
+        return [];
+    }
+    const ifdPos = start + PANASONIC_MAKER_HEADER.length;
+    const count = buf.readUInt16LE(ifdPos);
+    if (count === 0 || count > 500 || ifdPos + 2 + count * 12 > end) {
+        return [];
+    }
+    const ranges = [];
+    for (let i = 0; i < count; i += 1) {
+        const entry = ifdPos + 2 + i * 12;
+        const tag = buf.readUInt16LE(entry);
+        if (!PANASONIC_LOCATION_TAGS.has(tag)) {
+            continue;
+        }
+        const type = buf.readUInt16LE(entry + 2);
+        const valueCount = buf.readUInt32LE(entry + 4);
+        const typeSize = TYPE_SIZES[type];
+        if (!typeSize || valueCount === 0 || valueCount > 4096) {
+            continue;
+        }
+        const size = typeSize * valueCount;
+        if (size <= 4) {
+            const slice = buf.subarray(entry + 8, entry + 8 + size);
+            if (slice.some((b) => b !== 0)) {
+                ranges.push([entry + 8, entry + 8 + size]);
+            }
+        } else {
+            const valOff = buf.readUInt32LE(entry + 8);
+            const absStart = start + valOff;
+            const absEnd = absStart + size;
+            if (absStart >= start && absEnd <= end) {
+                const slice = buf.subarray(absStart, absEnd);
+                if (slice.some((b) => b !== 0)) {
+                    ranges.push([absStart, absEnd]);
+                }
+            }
+        }
+    }
+    return ranges;
+}
+
+/**
+ * GPS IFD во всей цепочке IFD (IFD0 -> IFD1 -> ...), всех SubIFD (0x014A)
+ * и гео-тегах Panasonic MakerNote (0x927C), включая BigTIFF.
+ */
+function planTiffGpsWipe(buf, tiffStart, limit, state = null) {
     const reader = tiffReader(buf, tiffStart, limit);
     if (!reader) {
         return null;
     }
-    const { u16, u32, inside } = reader;
-    const ifd0 = u32(tiffStart + 4);
-    if (!inside(ifd0, 2)) {
-        return null;
-    }
-    const count = u16(tiffStart + ifd0);
-    if (count === 0 || count > 1000 || !inside(ifd0, 2 + count * 12)) {
-        return null;
-    }
-    for (let i = 0; i < count; i += 1) {
-        const entry = tiffStart + ifd0 + 2 + i * 12;
-        if (u16(entry) !== GPS_IFD_TAG) {
-            continue;
+    const { u16, u32, u64, inside, isBigTiff } = reader;
+    const countSize = isBigTiff ? 8 : 2;
+    const entrySize = isBigTiff ? 20 : 12;
+    const offsetFieldSize = isBigTiff ? 8 : 4;
+    const valuePosDelta = isBigTiff ? 12 : 8;
+
+    const ranges = [];
+    const visited = new Set();
+
+    const scanIfdChain = (startOffset, depth) => {
+        let ifdOffset = startOffset;
+        let chainSteps = 0;
+
+        while (
+            ifdOffset !== null &&
+            ifdOffset > 0 &&
+            depth <= 4 &&
+            chainSteps < MAX_IFD_CHAIN
+        ) {
+            if (visited.has(ifdOffset) || !inside(ifdOffset, countSize)) {
+                break;
+            }
+            visited.add(ifdOffset);
+            chainSteps += 1;
+
+            const count = isBigTiff
+                ? u64(tiffStart + ifdOffset)
+                : u16(tiffStart + ifdOffset);
+            if (
+                count === null ||
+                count === 0 ||
+                count > 1000 ||
+                !inside(ifdOffset, countSize + count * entrySize)
+            ) {
+                break;
+            }
+
+            for (let i = 0; i < count; i += 1) {
+                const entry = tiffStart + ifdOffset + countSize + i * entrySize;
+                const tag = u16(entry);
+                const type = u16(entry + 2);
+                const valueCount = isBigTiff ? u64(entry + 4) : u32(entry + 4);
+                if (valueCount === null) {
+                    continue;
+                }
+
+                if (tag === GPS_IFD_TAG) {
+                    const validPtrType = isBigTiff
+                        ? type === 4 ||
+                          type === 13 ||
+                          type === 16 ||
+                          type === 18
+                        : type === 4 || type === 13;
+                    if (!validPtrType || valueCount !== 1) {
+                        if (state) {
+                            state.unstrippedWarning = true;
+                        }
+                        continue;
+                    }
+                    const gpsOffset = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    if (gpsOffset === 0) {
+                        continue;
+                    }
+                    const plan = planGpsIfdWipe(
+                        buf,
+                        tiffStart,
+                        limit,
+                        reader,
+                        gpsOffset,
+                        state,
+                    );
+                    if (plan) {
+                        ranges.push(...plan);
+                    } else if (gpsOffset > 0) {
+                        // Fail-closed fallback: обнуляем сам указатель GPS IFD в родительском IFD
+                        ranges.push([
+                            entry + valuePosDelta,
+                            entry + valuePosDelta + offsetFieldSize,
+                        ]);
+                    }
+                } else if (
+                    tag === SUB_IFD_TAG &&
+                    valueCount > 0 &&
+                    valueCount <= 32
+                ) {
+                    const isPtr = isBigTiff
+                        ? type === 4 ||
+                          type === 13 ||
+                          type === 16 ||
+                          type === 18
+                        : type === 4 || type === 13;
+                    if (!isPtr) {
+                        continue;
+                    }
+                    const ptrSize = type === 16 || type === 18 ? 8 : 4;
+                    if (valueCount === 1) {
+                        const subOff =
+                            ptrSize === 8
+                                ? u64(entry + valuePosDelta)
+                                : u32(entry + valuePosDelta);
+                        scanIfdChain(subOff, depth + 1);
+                    } else {
+                        const listOffset = isBigTiff
+                            ? u64(entry + valuePosDelta)
+                            : u32(entry + valuePosDelta);
+                        if (inside(listOffset, valueCount * ptrSize)) {
+                            for (let j = 0; j < valueCount; j += 1) {
+                                const itemPos =
+                                    tiffStart + listOffset + j * ptrSize;
+                                const subOff =
+                                    ptrSize === 8 ? u64(itemPos) : u32(itemPos);
+                                scanIfdChain(subOff, depth + 1);
+                            }
+                        }
+                    }
+                } else if (
+                    tag === EXIF_IFD_TAG &&
+                    valueCount === 1 &&
+                    depth === 0
+                ) {
+                    const exifOff = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    scanIfdChain(exifOff, depth + 1);
+                } else if (
+                    tag === MAKER_NOTE_TAG &&
+                    (type === 1 || type === 7) &&
+                    valueCount > PANASONIC_MAKER_HEADER.length &&
+                    valueCount <= MAX_TIFF_XMP_BYTES
+                ) {
+                    const mnOff = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    if (inside(mnOff, valueCount)) {
+                        ranges.push(
+                            ...planPanasonicMakerNoteWipes(
+                                buf,
+                                tiffStart + mnOff,
+                                tiffStart + mnOff + valueCount,
+                            ),
+                        );
+                    }
+                }
+            }
+
+            const nextPtrPos = ifdOffset + countSize + count * entrySize;
+            if (!inside(nextPtrPos, offsetFieldSize)) {
+                break;
+            }
+            ifdOffset = isBigTiff
+                ? u64(tiffStart + nextPtrPos)
+                : u32(tiffStart + nextPtrPos);
         }
-        const type = u16(entry + 2);
-        if ((type !== 4 && type !== 13) || u32(entry + 4) !== 1) {
-            return null;
-        }
-        return planGpsIfdWipe(buf, tiffStart, limit, reader, u32(entry + 8));
+    };
+
+    const firstIfd = isBigTiff ? u64(tiffStart + 8) : u32(tiffStart + 4);
+    scanIfdChain(firstIfd, 0);
+    return ranges;
+}
+
+/**
+ * Находит точные байтовые диапазоны GPS/локационных атрибутов и элементов
+ * внутри UTF-8 XMP-пакета [start, end) для затирания ASCII-пробелами (0x20).
+ */
+function planXmpInPlaceWipes(buf, start, end) {
+    if (start < 0 || end <= start || end > buf.length) {
+        return [];
     }
-    return []; // GPS нет
+
+    const text = buf.toString('latin1', start, end);
+    if (!XMP_LOCATION_HINT_RE.test(text)) {
+        return [];
+    }
+
+    const ranges = [];
+    for (const re of [XMP_GPS_ATTR_RE, XMP_GPS_ELEMENT_RE]) {
+        re.lastIndex = 0;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+            if (match[0].length > 0) {
+                ranges.push([
+                    start + match.index,
+                    start + match.index + match[0].length,
+                ]);
+            }
+        }
+    }
+
+    return ranges;
+}
+
+/** XMP-тег 0x02BC (700) во всей цепочке TIFF/BigTIFF/DNG IFD и SubIFD (правка на месте). */
+function planTiffXmpWipes(buf, tiffStart, limit) {
+    const reader = tiffReader(buf, tiffStart, limit);
+    if (!reader) {
+        return [];
+    }
+    const { u16, u32, u64, inside, isBigTiff } = reader;
+    const countSize = isBigTiff ? 8 : 2;
+    const entrySize = isBigTiff ? 20 : 12;
+    const offsetFieldSize = isBigTiff ? 8 : 4;
+    const valuePosDelta = isBigTiff ? 12 : 8;
+    const inlineCap = isBigTiff ? 8 : 4;
+
+    const ranges = [];
+    const visited = new Set();
+
+    const scanIfdChain = (startOffset, depth) => {
+        let ifdOffset = startOffset;
+        let chainSteps = 0;
+
+        while (
+            ifdOffset !== null &&
+            ifdOffset > 0 &&
+            depth <= 3 &&
+            chainSteps < MAX_IFD_CHAIN
+        ) {
+            if (visited.has(ifdOffset) || !inside(ifdOffset, countSize)) {
+                break;
+            }
+            visited.add(ifdOffset);
+            chainSteps += 1;
+
+            const count = isBigTiff
+                ? u64(tiffStart + ifdOffset)
+                : u16(tiffStart + ifdOffset);
+            if (
+                count === null ||
+                count === 0 ||
+                count > 1000 ||
+                !inside(ifdOffset, countSize + count * entrySize)
+            ) {
+                break;
+            }
+
+            for (let i = 0; i < count; i += 1) {
+                const entry = tiffStart + ifdOffset + countSize + i * entrySize;
+                const tag = u16(entry);
+                const type = u16(entry + 2);
+                const valueCount = isBigTiff ? u64(entry + 4) : u32(entry + 4);
+                if (valueCount === null) {
+                    continue;
+                }
+
+                if (
+                    tag === XMP_TIFF_TAG &&
+                    (type === 1 || type === 2 || type === 7) &&
+                    valueCount > inlineCap &&
+                    valueCount <= MAX_TIFF_XMP_BYTES
+                ) {
+                    const valueOffset = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    if (inside(valueOffset, valueCount)) {
+                        ranges.push(
+                            ...planXmpInPlaceWipes(
+                                buf,
+                                tiffStart + valueOffset,
+                                tiffStart + valueOffset + valueCount,
+                            ),
+                        );
+                    }
+                } else if (
+                    tag === SUB_IFD_TAG &&
+                    valueCount > 0 &&
+                    valueCount <= 32
+                ) {
+                    const isPtr = isBigTiff
+                        ? type === 4 ||
+                          type === 13 ||
+                          type === 16 ||
+                          type === 18
+                        : type === 4 || type === 13;
+                    if (!isPtr) {
+                        continue;
+                    }
+                    const ptrSize = type === 16 || type === 18 ? 8 : 4;
+                    if (valueCount === 1) {
+                        const subOff =
+                            ptrSize === 8
+                                ? u64(entry + valuePosDelta)
+                                : u32(entry + valuePosDelta);
+                        scanIfdChain(subOff, depth + 1);
+                    } else {
+                        const listOffset = isBigTiff
+                            ? u64(entry + valuePosDelta)
+                            : u32(entry + valuePosDelta);
+                        if (inside(listOffset, valueCount * ptrSize)) {
+                            for (let j = 0; j < valueCount; j += 1) {
+                                const itemPos =
+                                    tiffStart + listOffset + j * ptrSize;
+                                const subOff =
+                                    ptrSize === 8 ? u64(itemPos) : u32(itemPos);
+                                scanIfdChain(subOff, depth + 1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            const nextPtrPos = ifdOffset + countSize + count * entrySize;
+            if (!inside(nextPtrPos, offsetFieldSize)) {
+                break;
+            }
+            ifdOffset = isBigTiff
+                ? u64(tiffStart + nextPtrPos)
+                : u32(tiffStart + nextPtrPos);
+        }
+    };
+
+    const firstIfd = isBigTiff ? u64(tiffStart + 8) : u32(tiffStart + 4);
+    scanIfdChain(firstIfd, 0);
+    return ranges;
 }
 
 /** CR3: бокс CMT4 содержит TIFF, у которого IFD0 и есть GPS IFD. */
-function planCr3Wipes(buf) {
+function planCr3Wipes(buf, state = null) {
     const plans = [];
     let from = 0;
     for (;;) {
@@ -156,12 +659,25 @@ function planCr3Wipes(buf) {
         if (!reader) {
             continue;
         }
+        const ifd0Offset = reader.isBigTiff
+            ? reader.u64(tiffStart + 8)
+            : reader.u32(tiffStart + 4);
+        if (ifd0Offset === null) {
+            if (state) {
+                state.unstrippedWarning = true;
+            }
+            continue;
+        }
+        if (ifd0Offset === 0) {
+            continue;
+        }
         const plan = planGpsIfdWipe(
             buf,
             tiffStart,
             boxEnd,
             reader,
-            reader.u32(tiffStart + 4),
+            ifd0Offset,
+            state,
         );
         if (plan) {
             plans.push(...plan);
@@ -170,9 +686,911 @@ function planCr3Wipes(buf) {
     return plans;
 }
 
-/** Все вхождения "Exif\0\0" + TIFF (HEIC, превью в RAW, MPF, WebP). */
-function planEmbeddedExifWipes(buf) {
-    const plans = [];
+/** Fujifilm RAF: встроенный CFA TIFF (по смещению из заголовка RAF). */
+function planRafWipes(buf, state = null) {
+    const zeroPlans = [];
+    const spacePlans = [];
+    if (
+        buf.length < 112 ||
+        !buf.subarray(0, RAF_SIGNATURE.length).equals(RAF_SIGNATURE)
+    ) {
+        return { zeroPlans, spacePlans };
+    }
+    const cfaHeaderOffset = buf.readUInt32BE(92);
+    const cfaOffset = buf.readUInt32BE(100);
+    const cfaLength = buf.readUInt32BE(104);
+    const candidates = [
+        [
+            cfaOffset,
+            cfaLength > 0
+                ? Math.min(buf.length, cfaOffset + cfaLength)
+                : buf.length,
+        ],
+        [cfaHeaderOffset, buf.length],
+    ];
+    for (const [start, end] of candidates) {
+        if (start > 0 && start + 8 <= end && end <= buf.length) {
+            const gps = planTiffGpsWipe(buf, start, end, state);
+            if (gps && gps.length > 0) {
+                zeroPlans.push(...gps);
+            }
+            spacePlans.push(...planTiffXmpWipes(buf, start, end));
+        }
+    }
+    return { zeroPlans, spacePlans };
+}
+
+/** Minolta MRW: блок \x00TTW содержит сырой TIFF с EXIF/GPS. */
+function planMrwWipes(buf, state = null) {
+    const zeroPlans = [];
+    const spacePlans = [];
+    if (
+        buf.length < 16 ||
+        !buf.subarray(0, MRW_SIGNATURE.length).equals(MRW_SIGNATURE)
+    ) {
+        return { zeroPlans, spacePlans };
+    }
+    const dataOffset = buf.readUInt32BE(4) + 8;
+    const limit = Math.min(buf.length, dataOffset);
+    let pos = 8;
+    while (pos + 8 <= limit) {
+        const tag = buf.toString('latin1', pos, pos + 4);
+        const len = buf.readUInt32BE(pos + 4);
+        const payloadStart = pos + 8;
+        const payloadEnd = payloadStart + len;
+        if (payloadEnd > limit) {
+            break;
+        }
+        if (tag === '\x00TTW') {
+            const gps = planTiffGpsWipe(buf, payloadStart, payloadEnd, state);
+            if (gps && gps.length > 0) {
+                zeroPlans.push(...gps);
+            }
+            spacePlans.push(...planTiffXmpWipes(buf, payloadStart, payloadEnd));
+        }
+        pos = payloadEnd;
+    }
+    return { zeroPlans, spacePlans };
+}
+
+/** WebP RIFF: чанк EXIF (сырой TIFF или "Exif\0\0" + TIFF, вкл. XMP 0x02BC) и чанк "XMP ". */
+function planWebpWipes(buf, state = null) {
+    if (
+        buf.length < 12 ||
+        buf.toString('latin1', 0, 4) !== 'RIFF' ||
+        buf.toString('latin1', 8, 12) !== 'WEBP'
+    ) {
+        return { zeroPlans: [], spacePlans: [] };
+    }
+
+    const zeroPlans = [];
+    const spacePlans = [];
+    let pos = 12;
+
+    while (pos + 8 <= buf.length) {
+        const type = buf.toString('latin1', pos, pos + 4);
+        const chunkSize = buf.readUInt32LE(pos + 4);
+        const dataStart = pos + 8;
+        const dataEnd = dataStart + chunkSize;
+        if (dataEnd > buf.length) {
+            break;
+        }
+
+        if (type === 'EXIF') {
+            const rawPlan = planTiffGpsWipe(buf, dataStart, dataEnd, state);
+            if (rawPlan !== null) {
+                zeroPlans.push(...rawPlan);
+                spacePlans.push(...planTiffXmpWipes(buf, dataStart, dataEnd));
+            } else if (
+                chunkSize >= EXIF_HEADER.length &&
+                buf
+                    .subarray(dataStart, dataStart + EXIF_HEADER.length)
+                    .equals(EXIF_HEADER)
+            ) {
+                const tiffStart = dataStart + EXIF_HEADER.length;
+                const prefixedPlan = planTiffGpsWipe(
+                    buf,
+                    tiffStart,
+                    dataEnd,
+                    state,
+                );
+                if (prefixedPlan !== null) {
+                    zeroPlans.push(...prefixedPlan);
+                    spacePlans.push(
+                        ...planTiffXmpWipes(buf, tiffStart, dataEnd),
+                    );
+                }
+            }
+        } else if (type === 'XMP ') {
+            spacePlans.push(...planXmpInPlaceWipes(buf, dataStart, dataEnd));
+        }
+
+        pos = dataEnd + (chunkSize & 1);
+    }
+
+    return { zeroPlans, spacePlans };
+}
+
+/** GIF Application Extension: "XMP DataXMP". */
+function planGifXmpWipes(buf) {
+    if (
+        buf.length < 32 ||
+        (!buf.subarray(0, 6).equals(GIF87_SIGNATURE) &&
+            !buf.subarray(0, 6).equals(GIF89_SIGNATURE))
+    ) {
+        return [];
+    }
+    const spacePlans = [];
+    let from = 6;
+    while (from < buf.length) {
+        const at = buf.indexOf(GIF_XMP_APP_EXT, from);
+        if (at < 0) {
+            break;
+        }
+        const xmpStart = at + GIF_XMP_APP_EXT.length;
+        // В GIF XMP пакет заканчивается перед "magic trailer" (0x01 0xFF 0xFE ...)
+        // или перед закрывающим тегом </x:xmpmeta> / <?xpacket end
+        let xmpEnd = buf.length;
+        const closePacket = buf.indexOf('<?xpacket end', xmpStart, 'latin1');
+        if (closePacket >= 0) {
+            const closeEnd = buf.indexOf('?>', closePacket, 'latin1');
+            xmpEnd = closeEnd >= 0 ? closeEnd + 2 : closePacket;
+        } else {
+            const closeMeta = buf.indexOf('</x:xmpmeta>', xmpStart, 'latin1');
+            if (closeMeta >= 0) {
+                xmpEnd = closeMeta + '</x:xmpmeta>'.length;
+            }
+        }
+        spacePlans.push(...planXmpInPlaceWipes(buf, xmpStart, xmpEnd));
+        from = Math.max(xmpEnd, xmpStart + 1);
+    }
+    return spacePlans;
+}
+
+/** IPTC-IIM (Record 2) локационные теги (City, Sub-location, State, Country). */
+function planIptcIimWipes(buf, start, end) {
+    const spacePlans = [];
+    let pos = start;
+    while (pos + 5 <= end) {
+        if (buf[pos] !== 0x1c) {
+            pos += 1;
+            continue;
+        }
+        const record = buf[pos + 1];
+        const dataset = buf[pos + 2];
+        let dataLen = buf.readUInt16BE(pos + 3);
+        let dataStart = pos + 5;
+        if (dataLen & 0x8000) {
+            const extLenBytes = dataLen & 0x7fff;
+            if (extLenBytes === 4 && dataStart + 4 <= end) {
+                dataLen = buf.readUInt32BE(dataStart);
+                dataStart += 4;
+            } else {
+                break;
+            }
+        }
+        const dataEnd = dataStart + dataLen;
+        if (dataEnd > end) {
+            break;
+        }
+        if (
+            record === 2 &&
+            IPTC_LOCATION_DATASETS.has(dataset) &&
+            dataLen > 0
+        ) {
+            const slice = buf.subarray(dataStart, dataEnd);
+            if (slice.some((b) => b !== 0x20 && b !== 0x00)) {
+                spacePlans.push([dataStart, dataEnd]);
+            }
+        }
+        pos = dataEnd;
+    }
+    return spacePlans;
+}
+
+/** JPEG APP13 (Photoshop 3.0 / 8BIM 0x0404 IPTC-IIM). */
+function planPhotoshopIptcWipes(buf, start, end) {
+    const spacePlans = [];
+    if (
+        end - start <= PHOTOSHOP_HEADER.length ||
+        !buf
+            .subarray(start, start + PHOTOSHOP_HEADER.length)
+            .equals(PHOTOSHOP_HEADER)
+    ) {
+        return spacePlans;
+    }
+    let pos = start + PHOTOSHOP_HEADER.length;
+    while (pos + 12 <= end) {
+        if (buf.toString('latin1', pos, pos + 4) !== '8BIM') {
+            break;
+        }
+        const resourceId = buf.readUInt16BE(pos + 4);
+        const nameLen = buf[pos + 6];
+        // Pascal string padded to even total length (1 + nameLen)
+        const nameTotal = (1 + nameLen + 1) & ~1;
+        const sizePos = pos + 6 + nameTotal;
+        if (sizePos + 4 > end) {
+            break;
+        }
+        const resourceSize = buf.readUInt32BE(sizePos);
+        const dataStart = sizePos + 4;
+        const dataEnd = dataStart + resourceSize;
+        if (dataEnd > end) {
+            break;
+        }
+        if (resourceId === 0x0404) {
+            spacePlans.push(...planIptcIimWipes(buf, dataStart, dataEnd));
+        }
+        pos = dataEnd + (resourceSize & 1);
+    }
+    return spacePlans;
+}
+
+function isIsoBmff(buf) {
+    if (buf.length < 12) {
+        return false;
+    }
+    const boxSize = buf.readUInt32BE(0);
+    const type = buf.toString('latin1', 4, 8);
+    return type === 'ftyp' && (boxSize === 1 || boxSize >= 8);
+}
+
+function readIsoBox(buf, pos, end) {
+    if (pos + 8 > end) {
+        return null;
+    }
+    const size32 = buf.readUInt32BE(pos);
+    const type = buf.toString('latin1', pos + 4, pos + 8);
+    let headerSize = 8;
+    let boxSize = size32;
+
+    if (size32 === 1) {
+        if (pos + 16 > end) {
+            return null;
+        }
+        const size64 = buf.readBigUInt64BE(pos + 8);
+        if (size64 > BigInt(Number.MAX_SAFE_INTEGER)) {
+            return null;
+        }
+        headerSize = 16;
+        boxSize = Number(size64);
+    } else if (size32 === 0) {
+        boxSize = end - pos;
+    }
+
+    if (boxSize < headerSize || pos + boxSize > end) {
+        return null;
+    }
+    return {
+        type,
+        start: pos,
+        payloadStart: pos + headerSize,
+        end: pos + boxSize,
+    };
+}
+
+function readUintBE(buf, pos, byteLen) {
+    if (byteLen === 0) {
+        return 0;
+    }
+    if (pos + byteLen > buf.length) {
+        return null;
+    }
+    if (byteLen === 4) {
+        return buf.readUInt32BE(pos);
+    }
+    if (byteLen === 8) {
+        const val = buf.readBigUInt64BE(pos);
+        return val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : null;
+    }
+    return null;
+}
+
+function readNullTerminatedLatin1(buf, start, end) {
+    const nul = buf.indexOf(0, start);
+    if (nul < 0 || nul >= end) {
+        return { value: '', next: end };
+    }
+    return {
+        value: buf.toString('latin1', start, nul),
+        next: nul + 1,
+    };
+}
+
+function parseIsoIinf(buf, start, end) {
+    const items = new Map();
+    if (start + 6 > end) {
+        return items;
+    }
+    const version = buf[start];
+    const countSize = version === 0 ? 2 : 4;
+    if (start + 4 + countSize > end) {
+        return items;
+    }
+    const entryCount =
+        version === 0
+            ? buf.readUInt16BE(start + 4)
+            : buf.readUInt32BE(start + 4);
+    let pos = start + 4 + countSize;
+
+    for (let i = 0; i < entryCount && pos < end; i += 1) {
+        const child = readIsoBox(buf, pos, end);
+        if (!child) {
+            break;
+        }
+        pos = child.end;
+        if (child.type !== 'infe' || child.payloadStart + 4 > child.end) {
+            continue;
+        }
+        const infeVersion = buf[child.payloadStart];
+        let itemId = null;
+        let itemType = '';
+        let contentType = '';
+        let restStart = child.end;
+
+        if (
+            (infeVersion === 0 || infeVersion === 1) &&
+            child.payloadStart + 8 <= child.end
+        ) {
+            itemId = buf.readUInt16BE(child.payloadStart + 4);
+            const namePart = readNullTerminatedLatin1(
+                buf,
+                child.payloadStart + 8,
+                child.end,
+            );
+            const ctPart = readNullTerminatedLatin1(
+                buf,
+                namePart.next,
+                child.end,
+            );
+            contentType = ctPart.value;
+            if (/exif/i.test(namePart.value) || /exif/i.test(contentType)) {
+                itemType = 'Exif';
+            } else if (/xmp|rdf\+xml/i.test(contentType)) {
+                itemType = 'mime';
+            }
+            items.set(itemId, { itemType, contentType });
+            continue;
+        }
+
+        if (infeVersion === 2 && child.payloadStart + 12 <= child.end) {
+            itemId = buf.readUInt16BE(child.payloadStart + 4);
+            itemType = buf.toString(
+                'latin1',
+                child.payloadStart + 8,
+                child.payloadStart + 12,
+            );
+            restStart = child.payloadStart + 12;
+        } else if (infeVersion === 3 && child.payloadStart + 14 <= child.end) {
+            itemId = buf.readUInt32BE(child.payloadStart + 4);
+            itemType = buf.toString(
+                'latin1',
+                child.payloadStart + 10,
+                child.payloadStart + 14,
+            );
+            restStart = child.payloadStart + 14;
+        } else {
+            continue;
+        }
+
+        if (itemType === 'mime' && restStart < child.end) {
+            const namePart = readNullTerminatedLatin1(
+                buf,
+                restStart,
+                child.end,
+            );
+            const ctPart = readNullTerminatedLatin1(
+                buf,
+                namePart.next,
+                child.end,
+            );
+            contentType = ctPart.value;
+        }
+        items.set(itemId, { itemType, contentType });
+    }
+    return items;
+}
+
+function planIsoExifPayload(
+    buf,
+    start,
+    end,
+    zeroPlans,
+    spacePlans,
+    state = null,
+) {
+    if (end - start < 8) {
+        return;
+    }
+    let found = false;
+    // Стандартный HEIF/AVIF формат: 4-байтный BE exif_tiff_header_offset
+    // (может быть 0 — сразу TIFF, либо 6 — после "Exif\0\0").
+    const tiffHeaderOffset = buf.readUInt32BE(start);
+    const tiffStart = start + 4 + tiffHeaderOffset;
+    if (tiffStart + 8 <= end) {
+        const plan = planTiffGpsWipe(buf, tiffStart, end, state);
+        if (plan !== null) {
+            found = true;
+            zeroPlans.push(...plan);
+            spacePlans.push(...planTiffXmpWipes(buf, tiffStart, end));
+        }
+    }
+    if (!found) {
+        const rawPlan = planTiffGpsWipe(buf, start, end, state);
+        if (rawPlan !== null) {
+            zeroPlans.push(...rawPlan);
+            spacePlans.push(...planTiffXmpWipes(buf, start, end));
+        }
+    }
+}
+
+/** Проецирует байтовые диапазоны склеенного буфера обратно в исходные экстенты файла. */
+function mapRangesBackToExtents(localRanges, extents, targetPlans) {
+    for (const [rStart, rEnd] of localRanges) {
+        let cursor = 0;
+        for (const [extStart, extEnd] of extents) {
+            const extLen = extEnd - extStart;
+            const overlapStart = Math.max(rStart, cursor);
+            const overlapEnd = Math.min(rEnd, cursor + extLen);
+            if (overlapEnd > overlapStart) {
+                targetPlans.push([
+                    extStart + (overlapStart - cursor),
+                    extStart + (overlapEnd - cursor),
+                ]);
+            }
+            cursor += extLen;
+        }
+    }
+}
+
+function parseIsoIlocAndPlan(
+    buf,
+    start,
+    end,
+    items,
+    idatPayloadStart,
+    zeroPlans,
+    spacePlans,
+    state = null,
+) {
+    if (start + 8 > end) {
+        return;
+    }
+    const version = buf[start];
+    if (version > 2) {
+        return;
+    }
+    if (version === 2 && start + 10 > end) {
+        return;
+    }
+    const offsetSize = (buf[start + 4] >> 4) & 0x0f;
+    const lengthSize = buf[start + 4] & 0x0f;
+    const baseOffsetSize = (buf[start + 5] >> 4) & 0x0f;
+    const indexSize =
+        version === 1 || version === 2 ? buf[start + 5] & 0x0f : 0;
+
+    let pos = start + 6;
+    const itemCount =
+        version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
+    pos += version < 2 ? 2 : 4;
+
+    for (let i = 0; i < itemCount && pos < end; i += 1) {
+        if (pos + (version < 2 ? 2 : 4) > end) {
+            break;
+        }
+        const itemId =
+            version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
+        pos += version < 2 ? 2 : 4;
+
+        let constructionMethod = 0;
+        if (version === 1 || version === 2) {
+            if (pos + 2 > end) {
+                break;
+            }
+            constructionMethod = buf.readUInt16BE(pos) & 0x0f;
+            pos += 2;
+        }
+
+        if (pos + 2 > end) {
+            break;
+        }
+        const dataRefIndex = buf.readUInt16BE(pos);
+        pos += 2;
+
+        const baseOffset = readUintBE(buf, pos, baseOffsetSize);
+        if (baseOffset === null) {
+            break;
+        }
+        pos += baseOffsetSize;
+
+        if (pos + 2 > end) {
+            break;
+        }
+        const extentCount = buf.readUInt16BE(pos);
+        pos += 2;
+
+        const itemInfo = items.get(itemId) || null;
+        const itemExtents = [];
+        for (let e = 0; e < extentCount; e += 1) {
+            if (indexSize > 0) {
+                pos += indexSize;
+            }
+            const extentOffset = readUintBE(buf, pos, offsetSize);
+            if (extentOffset === null) {
+                return;
+            }
+            pos += offsetSize;
+
+            const extentLength = readUintBE(buf, pos, lengthSize);
+            if (extentLength === null) {
+                return;
+            }
+            pos += lengthSize;
+
+            if (!itemInfo || dataRefIndex !== 0 || extentLength <= 0) {
+                continue;
+            }
+            const base =
+                constructionMethod === 0
+                    ? 0
+                    : constructionMethod === 1 && idatPayloadStart !== null
+                      ? idatPayloadStart
+                      : null;
+            if (base === null) {
+                continue;
+            }
+            const extStart = base + baseOffset + extentOffset;
+            const extEnd = extStart + extentLength;
+            if (extStart < 0 || extEnd > buf.length) {
+                continue;
+            }
+            itemExtents.push([extStart, extEnd]);
+        }
+
+        if (!itemInfo || itemExtents.length === 0) {
+            continue;
+        }
+
+        const isExif = itemInfo.itemType === 'Exif';
+        const isXmp =
+            (itemInfo.itemType === 'mime' &&
+                /xmp|rdf\+xml/i.test(itemInfo.contentType)) ||
+            itemInfo.itemType === 'XMP ' ||
+            itemInfo.itemType === 'xmp ';
+
+        if (!isExif && !isXmp) {
+            continue;
+        }
+
+        if (itemExtents.length === 1) {
+            const [extStart, extEnd] = itemExtents[0];
+            if (isExif) {
+                planIsoExifPayload(
+                    buf,
+                    extStart,
+                    extEnd,
+                    zeroPlans,
+                    spacePlans,
+                    state,
+                );
+            } else {
+                spacePlans.push(...planXmpInPlaceWipes(buf, extStart, extEnd));
+            }
+        } else {
+            // Мульти-экстентный Exif/XMP: собираем для разбора, затем маппим
+            // диапазоны затирания обратно на исходные байтовые участки в buf.
+            const totalLen = itemExtents.reduce(
+                (acc, [s, e]) => acc + (e - s),
+                0,
+            );
+            if (totalLen <= MAX_TIFF_XMP_BYTES) {
+                const combined = Buffer.concat(
+                    itemExtents.map(([s, e]) => buf.subarray(s, e)),
+                );
+                const localZero = [];
+                const localSpace = [];
+                if (isExif) {
+                    planIsoExifPayload(
+                        combined,
+                        0,
+                        combined.length,
+                        localZero,
+                        localSpace,
+                        state,
+                    );
+                } else {
+                    localSpace.push(
+                        ...planXmpInPlaceWipes(combined, 0, combined.length),
+                    );
+                }
+                mapRangesBackToExtents(localZero, itemExtents, zeroPlans);
+                mapRangesBackToExtents(localSpace, itemExtents, spacePlans);
+            }
+        }
+    }
+}
+
+function planIsoXmpPackets(buf, start, end, spacePlans) {
+    for (const [openTag, closeTag] of [
+        ['<x:xmpmeta', '</x:xmpmeta>'],
+        ['<rdf:RDF', '</rdf:RDF>'],
+    ]) {
+        let from = start;
+        while (from < end) {
+            const open = buf.indexOf(openTag, from, 'latin1');
+            if (open < 0 || open >= end) {
+                break;
+            }
+            const close = buf.indexOf(closeTag, open, 'latin1');
+            if (close < 0 || close >= end) {
+                break;
+            }
+            const packetEnd = close + closeTag.length;
+            spacePlans.push(...planXmpInPlaceWipes(buf, open, packetEnd));
+            from = packetEnd;
+        }
+    }
+}
+
+/** Разбор QuickTime meta -> keys + ilst (для HEIF Live Photo / последовательностей). */
+function planQuickTimeMetaKeysIlst(buf, metaStart, metaEnd, zeroPlans) {
+    // QuickTime meta может начинаться с 4-байтного FullBox (0x00000000) или сразу с дочерних боксов
+    let pos = metaStart;
+    if (pos + 4 <= metaEnd && buf.readUInt32BE(pos) === 0) {
+        pos += 4;
+    }
+    const locationKeyIndices = new Set();
+    const ilstBoxes = [];
+
+    while (pos < metaEnd) {
+        const child = readIsoBox(buf, pos, metaEnd);
+        if (!child) {
+            break;
+        }
+        pos = child.end;
+
+        if (child.type === 'keys' && child.payloadStart + 8 <= child.end) {
+            const entryCount = buf.readUInt32BE(child.payloadStart + 4);
+            let kPos = child.payloadStart + 8;
+            for (let i = 1; i <= entryCount && kPos + 8 <= child.end; i += 1) {
+                const kSize = buf.readUInt32BE(kPos);
+                if (kSize < 8 || kPos + kSize > child.end) {
+                    break;
+                }
+                const keyName = buf.toString('latin1', kPos + 8, kPos + kSize);
+                if (ISO_LOCATION_KEY_RE.test(keyName)) {
+                    locationKeyIndices.add(i);
+                }
+                kPos += kSize;
+            }
+        } else if (child.type === 'ilst') {
+            ilstBoxes.push(child);
+        }
+    }
+
+    for (const ilst of ilstBoxes) {
+        let iPos = ilst.payloadStart;
+        while (iPos < ilst.end) {
+            const item = readIsoBox(buf, iPos, ilst.end);
+            if (!item) {
+                break;
+            }
+            iPos = item.end;
+            const numericIdx = buf.readUInt32BE(item.start + 4);
+            const isLocationItem =
+                ISO_LOCATION_ATOMS.has(item.type) ||
+                locationKeyIndices.has(numericIdx);
+            if (!isLocationItem) {
+                continue;
+            }
+            // Затираем payload каждого дочернего data-бокса (после 8-байтного заголовка type+locale)
+            let dPos = item.payloadStart;
+            let wipedData = false;
+            while (dPos < item.end) {
+                const dataBox = readIsoBox(buf, dPos, item.end);
+                if (!dataBox) {
+                    break;
+                }
+                dPos = dataBox.end;
+                if (
+                    dataBox.type === 'data' &&
+                    dataBox.payloadStart + 8 < dataBox.end
+                ) {
+                    const valStart = dataBox.payloadStart + 8;
+                    const slice = buf.subarray(valStart, dataBox.end);
+                    if (slice.some((b) => b !== 0)) {
+                        zeroPlans.push([valStart, dataBox.end]);
+                    }
+                    wipedData = true;
+                }
+            }
+            if (!wipedData && item.payloadStart < item.end) {
+                const slice = buf.subarray(item.payloadStart, item.end);
+                if (slice.some((b) => b !== 0)) {
+                    zeroPlans.push([item.payloadStart, item.end]);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * HEIC/HEIF/AVIF (ISO BMFF): элементы Exif/XMP через meta/iinf/iloc,
+ * прямые боксы Exif (с exif_tiff_header_offset = 0 или > 0), uuid XMP-боксы,
+ * moov (udta/©xyz, meta/keys/ilst) и встроенные пакеты <x:xmpmeta>/<rdf:RDF>.
+ */
+function planIsoBmffWipes(buf, state = null) {
+    if (!isIsoBmff(buf)) {
+        return { zeroPlans: [], spacePlans: [] };
+    }
+
+    const zeroPlans = [];
+    const spacePlans = [];
+
+    const walkMeta = (metaStart, metaEnd) => {
+        if (metaStart + 4 > metaEnd) {
+            return;
+        }
+        planQuickTimeMetaKeysIlst(buf, metaStart, metaEnd, zeroPlans);
+
+        let items = new Map();
+        let idatPayloadStart = null;
+        const ilocBoxes = [];
+
+        let pos = buf.readUInt32BE(metaStart) === 0 ? metaStart + 4 : metaStart;
+        while (pos < metaEnd) {
+            const box = readIsoBox(buf, pos, metaEnd);
+            if (!box) {
+                break;
+            }
+            pos = box.end;
+
+            if (box.type === 'iinf') {
+                items = parseIsoIinf(buf, box.payloadStart, box.end);
+            } else if (box.type === 'idat') {
+                idatPayloadStart = box.payloadStart;
+            } else if (box.type === 'iloc') {
+                ilocBoxes.push(box);
+            } else if (box.type === 'Exif') {
+                planIsoExifPayload(
+                    buf,
+                    box.payloadStart,
+                    box.end,
+                    zeroPlans,
+                    spacePlans,
+                    state,
+                );
+            } else if (
+                box.type === 'uuid' &&
+                box.end - box.payloadStart > 16 &&
+                buf
+                    .subarray(box.payloadStart, box.payloadStart + 16)
+                    .equals(ADOBE_XMP_UUID)
+            ) {
+                spacePlans.push(
+                    ...planXmpInPlaceWipes(buf, box.payloadStart + 16, box.end),
+                );
+            }
+        }
+
+        for (const iloc of ilocBoxes) {
+            parseIsoIlocAndPlan(
+                buf,
+                iloc.payloadStart,
+                iloc.end,
+                items,
+                idatPayloadStart,
+                zeroPlans,
+                spacePlans,
+                state,
+            );
+        }
+    };
+
+    const walkUdta = (udtaStart, udtaEnd) => {
+        let pos = udtaStart;
+        while (pos < udtaEnd) {
+            const child = readIsoBox(buf, pos, udtaEnd);
+            if (!child) {
+                break;
+            }
+            pos = child.end;
+            if (ISO_LOCATION_ATOMS.has(child.type)) {
+                if (
+                    child.payloadStart < child.end &&
+                    buf
+                        .subarray(child.payloadStart, child.end)
+                        .some((b) => b !== 0)
+                ) {
+                    zeroPlans.push([child.payloadStart, child.end]);
+                }
+            } else if (child.type === 'meta') {
+                walkMeta(child.payloadStart, child.end);
+            }
+        }
+    };
+
+    const walkMoov = (moovStart, moovEnd, depth = 0) => {
+        if (depth > 4) {
+            return;
+        }
+        let pos = moovStart;
+        while (pos < moovEnd) {
+            const box = readIsoBox(buf, pos, moovEnd);
+            if (!box) {
+                break;
+            }
+            pos = box.end;
+            if (box.type === 'udta') {
+                walkUdta(box.payloadStart, box.end);
+            } else if (box.type === 'meta') {
+                walkMeta(box.payloadStart, box.end);
+            } else if (box.type === 'trak') {
+                walkMoov(box.payloadStart, box.end, depth + 1);
+            } else if (
+                box.type === 'uuid' &&
+                box.end - box.payloadStart > 16 &&
+                buf
+                    .subarray(box.payloadStart, box.payloadStart + 16)
+                    .equals(ADOBE_XMP_UUID)
+            ) {
+                spacePlans.push(
+                    ...planXmpInPlaceWipes(buf, box.payloadStart + 16, box.end),
+                );
+            }
+        }
+    };
+
+    let pos = 0;
+    while (pos < buf.length) {
+        const box = readIsoBox(buf, pos, buf.length);
+        if (!box) {
+            break;
+        }
+        pos = box.end;
+
+        if (box.type === 'meta') {
+            walkMeta(box.payloadStart, box.end);
+        } else if (box.type === 'moov') {
+            walkMoov(box.payloadStart, box.end, 0);
+        } else if (box.type === 'udta') {
+            walkUdta(box.payloadStart, box.end);
+        } else if (box.type === 'Exif') {
+            planIsoExifPayload(
+                buf,
+                box.payloadStart,
+                box.end,
+                zeroPlans,
+                spacePlans,
+                state,
+            );
+        } else if (
+            box.type === 'uuid' &&
+            box.end - box.payloadStart > 16 &&
+            buf
+                .subarray(box.payloadStart, box.payloadStart + 16)
+                .equals(ADOBE_XMP_UUID)
+        ) {
+            spacePlans.push(
+                ...planXmpInPlaceWipes(buf, box.payloadStart + 16, box.end),
+            );
+        } else if (box.type === 'mdat') {
+            planIsoXmpPackets(buf, box.payloadStart, box.end, spacePlans);
+        }
+    }
+
+    return { zeroPlans, spacePlans };
+}
+
+/**
+ * Все вхождения "Exif\0\0" + TIFF (JPEG APP1, превью в RAW, MPF),
+ * сырой TIFF внутри WebP EXIF RIFF-чанков, HEIC/AVIF Exif/XMP/moov,
+ * Fujifilm RAF, Minolta MRW и GIF XMP.
+ */
+function planEmbeddedExifWipes(buf, state = null) {
+    const zeroPlans = [];
+    const spacePlans = [];
+
     let from = 0;
     for (;;) {
         const at = buf.indexOf(EXIF_HEADER, from);
@@ -180,33 +1598,149 @@ function planEmbeddedExifWipes(buf) {
             break;
         }
         from = at + EXIF_HEADER.length;
-        const plan = planTiffGpsWipe(buf, at + EXIF_HEADER.length, buf.length);
+        const tiffStart = at + EXIF_HEADER.length;
+        const plan = planTiffGpsWipe(buf, tiffStart, buf.length, state);
         if (plan) {
-            plans.push(...plan);
+            zeroPlans.push(...plan);
+            spacePlans.push(...planTiffXmpWipes(buf, tiffStart, buf.length));
         }
     }
-    return plans;
+
+    const webp = planWebpWipes(buf, state);
+    zeroPlans.push(...webp.zeroPlans);
+    spacePlans.push(...webp.spacePlans);
+
+    const isobmff = planIsoBmffWipes(buf, state);
+    zeroPlans.push(...isobmff.zeroPlans);
+    spacePlans.push(...isobmff.spacePlans);
+
+    const raf = planRafWipes(buf, state);
+    zeroPlans.push(...raf.zeroPlans);
+    spacePlans.push(...raf.spacePlans);
+
+    const mrw = planMrwWipes(buf, state);
+    zeroPlans.push(...mrw.zeroPlans);
+    spacePlans.push(...mrw.spacePlans);
+
+    spacePlans.push(...planGifXmpWipes(buf));
+
+    return { zeroPlans, spacePlans };
 }
 
-// GPS-поля в XMP: атрибуты exif:GPS...="..." и элементы <exif:GPS...>...</...>
-const XMP_GPS_ATTR_RE = /\s(?:exif|exifEX):GPS[A-Za-z]*="[^"]*"/g;
-const XMP_GPS_ELEMENT_RE =
-    /<((?:exif|exifEX):GPS[A-Za-z]*)\b[^>]*?(?:\/>|>[\s\S]*?<\/\1>)/g;
-
 function stripXmpGps(xml) {
+    if (!XMP_LOCATION_HINT_RE.test(xml)) {
+        return xml;
+    }
     return xml.replace(XMP_GPS_ATTR_RE, '').replace(XMP_GPS_ELEMENT_RE, '');
 }
 
-/** JPEG: переписывает только сегменты XMP с координатами. */
+/**
+ * JPEG: планирует in-place затирание Extended XMP (APP1), IPTC-IIM (APP13)
+ * и XMP внутри вторичных MPF-кадров (после первого SOS 0xDA).
+ */
+function planJpegInPlaceWipes(buf) {
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+        return [];
+    }
+    const spacePlans = [];
+    let pos = 2;
+    let sosPos = buf.length;
+
+    while (pos + 2 <= buf.length) {
+        if (buf[pos] !== 0xff) {
+            break;
+        }
+        const marker = buf[pos + 1];
+        if (marker === 0xff) {
+            pos += 1;
+            continue;
+        }
+        if (marker === 0xda) {
+            sosPos = pos;
+            break;
+        }
+        if (marker === 0xd9) {
+            break;
+        }
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+            pos += 2;
+            continue;
+        }
+        if (pos + 4 > buf.length) {
+            break;
+        }
+        const length = buf.readUInt16BE(pos + 2);
+        const end = pos + 2 + length;
+        if (length < 2 || end > buf.length) {
+            break;
+        }
+        const dataStart = pos + 4;
+
+        if (
+            marker === 0xe1 &&
+            end - dataStart > EXTENDED_XMP_HEADER.length + 40 &&
+            buf
+                .subarray(dataStart, dataStart + EXTENDED_XMP_HEADER.length)
+                .equals(EXTENDED_XMP_HEADER)
+        ) {
+            // Extended XMP: header + 32-byte MD5 GUID + 4-byte fullLen + 4-byte offset
+            const xmlStart = dataStart + EXTENDED_XMP_HEADER.length + 40;
+            spacePlans.push(...planXmpInPlaceWipes(buf, xmlStart, end));
+        } else if (marker === 0xed) {
+            spacePlans.push(...planPhotoshopIptcWipes(buf, dataStart, end));
+        }
+        pos = end;
+    }
+
+    // Вторичные MPF-кадры после SOS: затираем XMP/Extended XMP/IPTC на месте,
+    // не меняя длину и смещения MPF.
+    if (sosPos < buf.length) {
+        for (const hdr of [XMP_HEADER, EXTENDED_XMP_HEADER]) {
+            let from = sosPos;
+            while (from < buf.length) {
+                const at = buf.indexOf(hdr, from);
+                if (at < 0) {
+                    break;
+                }
+                const extraSkip = hdr === EXTENDED_XMP_HEADER ? 40 : 0;
+                const xmlStart = at + hdr.length + extraSkip;
+                // Пакет ограничен сегментом APP1 (<= 65535 байт)
+                const segEnd = Math.min(buf.length, at + 65535);
+                spacePlans.push(...planXmpInPlaceWipes(buf, xmlStart, segEnd));
+                from = xmlStart + 1;
+            }
+        }
+        let pFrom = sosPos;
+        while (pFrom < buf.length) {
+            const at = buf.indexOf(PHOTOSHOP_HEADER, pFrom);
+            if (at < 0) {
+                break;
+            }
+            const segEnd = Math.min(buf.length, at + 65535);
+            spacePlans.push(...planPhotoshopIptcWipes(buf, at, segEnd));
+            pFrom = at + PHOTOSHOP_HEADER.length;
+        }
+    }
+
+    return spacePlans;
+}
+
+/**
+ * JPEG: очищает стандартные сегменты XMP (APP1) с координатами/локацией.
+ * Предпочитает затирание на месте пробелами 0x20 (planXmpInPlaceWipes),
+ * сохраняя точную длину APP1 и смещения APP2 MPF / Ultra HDR Gainmap / Motion Photo,
+ * и прибегает к пересборке сегмента только если правка на месте не очистила все маркеры.
+ */
 function stripJpegXmp(buf) {
     if (buf[0] !== 0xff || buf[1] !== 0xd8) {
-        return { buffer: buf, rewritten: false };
+        return { buffer: buf, rewritten: false, wipedRanges: [] };
     }
     const parts = [];
+    const wipedRanges = [];
     let cursor = 0;
     let rewritten = false;
     let pos = 2;
-    while (pos + 4 <= buf.length) {
+    while (pos + 2 <= buf.length) {
         if (buf[pos] !== 0xff) {
             break;
         }
@@ -218,9 +1752,12 @@ function stripJpegXmp(buf) {
         if (marker === 0xda || marker === 0xd9) {
             break;
         }
-        if (marker >= 0xd0 && marker <= 0xd7) {
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
             pos += 2;
             continue;
+        }
+        if (pos + 4 > buf.length) {
+            break;
         }
         const length = buf.readUInt16BE(pos + 2);
         const end = pos + 2 + length;
@@ -230,11 +1767,34 @@ function stripJpegXmp(buf) {
         const dataStart = pos + 4;
         if (
             marker === 0xe1 &&
+            end - dataStart > XMP_HEADER.length &&
             buf
                 .subarray(dataStart, dataStart + XMP_HEADER.length)
                 .equals(XMP_HEADER)
         ) {
             const xmlStart = dataStart + XMP_HEADER.length;
+            const inPlaceRanges = mergeRanges(
+                planXmpInPlaceWipes(buf, xmlStart, end),
+            );
+            if (inPlaceRanges.length > 0) {
+                const candidate = Buffer.from(buf.subarray(xmlStart, end));
+                for (const [s, e] of inPlaceRanges) {
+                    candidate.fill(0x20, s - xmlStart, e - xmlStart);
+                }
+                const candidateXml = candidate.toString('utf8');
+                if (
+                    planXmpInPlaceWipes(candidate, 0, candidate.length)
+                        .length === 0 &&
+                    stripXmpGps(candidateXml) === candidateXml
+                ) {
+                    for (const [s, e] of inPlaceRanges) {
+                        buf.fill(0x20, s, e);
+                    }
+                    wipedRanges.push(...inPlaceRanges);
+                    pos = end;
+                    continue;
+                }
+            }
             const xml = buf.toString('utf8', xmlStart, end);
             const cleaned = stripXmpGps(xml);
             if (cleaned !== xml) {
@@ -252,44 +1812,364 @@ function stripJpegXmp(buf) {
         pos = end;
     }
     if (!rewritten) {
-        return { buffer: buf, rewritten: false };
+        return { buffer: buf, rewritten: false, wipedRanges };
     }
     parts.push(buf.subarray(cursor));
-    return { buffer: Buffer.concat(parts), rewritten: true };
+    return { buffer: Buffer.concat(parts), rewritten: true, wipedRanges: [] };
 }
 
-/** PNG: чанк eXIf (TIFF без префикса), после правки пересчитывается CRC. */
-function planPngWipes(buf) {
-    const signature = Buffer.from([
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-    ]);
-    if (!buf.subarray(0, 8).equals(signature)) {
-        return { plans: [], crcFixes: [] };
+/** Очищает hex-профиль ImageMagick ("Raw profile type exif/xmp/iptc"). */
+function stripImageMagickRawProfile(profileText, kind, state = null) {
+    const match = profileText.match(
+        /^(\s*\r?\n[^\r\n]+\r?\n\s*(\d+)\r?\n)([\s\S]*)$/,
+    );
+    if (!match) {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
+        return null;
     }
-    const plans = [];
+    const header = match[1];
+    const hexBody = match[3].replace(/\s+/g, '');
+    if (
+        !hexBody ||
+        hexBody.length % 2 !== 0 ||
+        !/^[0-9a-fA-F]+$/.test(hexBody)
+    ) {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
+        return null;
+    }
+    const rawBuf = Buffer.from(hexBody, 'hex');
+    let nextBuf = rawBuf;
+    let changed = false;
+
+    if (kind === 'exif') {
+        const res = stripLocation(rawBuf);
+        if (res.unstrippedWarning && state) {
+            state.unstrippedWarning = true;
+        }
+        if (res.changed) {
+            nextBuf = res.buffer;
+            changed = true;
+        }
+    } else if (kind === 'xmp') {
+        const xml = rawBuf.toString('utf8');
+        const cleaned = stripXmpGps(xml);
+        if (cleaned !== xml) {
+            nextBuf = Buffer.from(cleaned, 'utf8');
+            changed = true;
+        }
+    } else if (kind === 'iptc') {
+        const ranges = mergeRanges([
+            ...planIptcIimWipes(rawBuf, 0, rawBuf.length),
+            ...planPhotoshopIptcWipes(rawBuf, 0, rawBuf.length),
+        ]);
+        if (ranges.length > 0) {
+            nextBuf = Buffer.from(rawBuf);
+            for (const [s, e] of ranges) {
+                nextBuf.fill(0x20, s, e);
+            }
+            changed = true;
+        }
+    }
+
+    if (!changed) {
+        return null;
+    }
+
+    const updatedHeader = header.replace(
+        /\r?\n\s*\d+\r?\n$/,
+        `\n${String(nextBuf.length).padStart(8, ' ')}\n`,
+    );
+    const hexOut = nextBuf.toString('hex').replace(/.{1,72}/g, '$&\n');
+    return `${updatedHeader}${hexOut}`;
+}
+
+function buildPngChunk(type, data) {
+    const typeBuf = Buffer.from(type, 'latin1');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(zlib.crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function inflatePngPayloadSafe(compressed, state = null) {
+    try {
+        return zlib.inflateSync(compressed, {
+            maxOutputLength: MAX_PNG_INFLATE_BYTES,
+        });
+    } catch {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
+        return null;
+    }
+}
+
+/**
+ * PNG: чанки eXIf (GPS + XMP 0x02BC) и несжатый iTXt/tEXt правятся на месте
+ * с пересчётом CRC; сжатые iTXt / zTXt и ImageMagick Raw profiles пересобираются
+ * только при наличии геоданных.
+ */
+function planPngWipes(buf, state = null) {
+    if (buf.length < 20 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+        return {
+            zeroPlans: [],
+            spacePlans: [],
+            crcFixes: [],
+            replacements: [],
+        };
+    }
+    const zeroPlans = [];
+    const spacePlans = [];
     const crcFixes = [];
+    const replacements = [];
     let pos = 8;
+
     while (pos + 12 <= buf.length) {
         const length = buf.readUInt32BE(pos);
         const type = buf.toString('latin1', pos + 4, pos + 8);
         const dataStart = pos + 8;
         const dataEnd = dataStart + length;
-        if (dataEnd + 4 > buf.length) {
+        const chunkEnd = dataEnd + 4;
+        if (chunkEnd > buf.length) {
             break;
         }
+
         if (type === 'eXIf') {
-            const plan = planTiffGpsWipe(buf, dataStart, dataEnd);
-            if (plan && plan.length > 0) {
-                plans.push(...plan);
+            // Часть старых энкодеров добавляет 6-байтный префикс "Exif\0\0" перед TIFF в eXIf
+            const tiffStart =
+                dataStart + EXIF_HEADER.length <= dataEnd &&
+                buf
+                    .subarray(dataStart, dataStart + EXIF_HEADER.length)
+                    .equals(EXIF_HEADER)
+                    ? dataStart + EXIF_HEADER.length
+                    : dataStart;
+            const plan = planTiffGpsWipe(buf, tiffStart, dataEnd, state);
+            const xmpPlan = planTiffXmpWipes(buf, tiffStart, dataEnd);
+            if ((plan && plan.length > 0) || xmpPlan.length > 0) {
+                if (plan) {
+                    zeroPlans.push(...plan);
+                }
+                spacePlans.push(...xmpPlan);
                 crcFixes.push({ typeStart: pos + 4, dataEnd });
             }
+        } else if (type === 'iTXt') {
+            const nul1 = buf.indexOf(0, dataStart);
+            if (nul1 > dataStart && nul1 + 3 <= dataEnd) {
+                const keyword = buf.toString('latin1', dataStart, nul1);
+                const compressionFlag = buf[nul1 + 1];
+                const compressionMethod = buf[nul1 + 2];
+                const nul2 = buf.indexOf(0, nul1 + 3);
+                const nul3 =
+                    nul2 >= 0 && nul2 < dataEnd ? buf.indexOf(0, nul2 + 1) : -1;
+                const textStart = nul3 >= 0 ? nul3 + 1 : -1;
+                const isXmpKw = keyword === 'XML:com.adobe.xmp';
+                const rawKind =
+                    keyword === 'Raw profile type exif'
+                        ? 'exif'
+                        : keyword === 'Raw profile type xmp'
+                          ? 'xmp'
+                          : keyword === 'Raw profile type iptc'
+                            ? 'iptc'
+                            : null;
+
+                if (
+                    textStart > 0 &&
+                    textStart < dataEnd &&
+                    (isXmpKw || rawKind)
+                ) {
+                    if (compressionFlag === 0 && isXmpKw) {
+                        const xmpRanges = planXmpInPlaceWipes(
+                            buf,
+                            textStart,
+                            dataEnd,
+                        );
+                        if (xmpRanges.length > 0) {
+                            spacePlans.push(...xmpRanges);
+                            crcFixes.push({ typeStart: pos + 4, dataEnd });
+                        }
+                    } else if (
+                        compressionFlag === 1 &&
+                        compressionMethod === 0
+                    ) {
+                        const inflated = inflatePngPayloadSafe(
+                            buf.subarray(textStart, dataEnd),
+                            state,
+                        );
+                        if (inflated) {
+                            const text = inflated.toString('utf8');
+                            const cleaned = isXmpKw
+                                ? stripXmpGps(text)
+                                : stripImageMagickRawProfile(
+                                      text,
+                                      rawKind,
+                                      state,
+                                  );
+                            if (cleaned !== null && cleaned !== text) {
+                                const recompressed = zlib.deflateSync(
+                                    Buffer.from(cleaned, 'utf8'),
+                                );
+                                const newData = Buffer.concat([
+                                    buf.subarray(dataStart, textStart),
+                                    recompressed,
+                                ]);
+                                replacements.push({
+                                    start: pos,
+                                    end: chunkEnd,
+                                    chunk: buildPngChunk('iTXt', newData),
+                                });
+                            }
+                        }
+                    } else if (compressionFlag === 0 && rawKind) {
+                        const text = buf.toString('latin1', textStart, dataEnd);
+                        const cleaned = stripImageMagickRawProfile(
+                            text,
+                            rawKind,
+                            state,
+                        );
+                        if (cleaned !== null) {
+                            const newData = Buffer.concat([
+                                buf.subarray(dataStart, textStart),
+                                Buffer.from(cleaned, 'latin1'),
+                            ]);
+                            replacements.push({
+                                start: pos,
+                                end: chunkEnd,
+                                chunk: buildPngChunk('iTXt', newData),
+                            });
+                        }
+                    } else if (state) {
+                        // Неизвестный флаг/метод сжатия в гео-чувствительном iTXt чанке — fail-closed
+                        state.unstrippedWarning = true;
+                    }
+                }
+            }
+        } else if (type === 'zTXt') {
+            const nul = buf.indexOf(0, dataStart);
+            if (nul > dataStart && nul + 2 <= dataEnd) {
+                const keyword = buf.toString('latin1', dataStart, nul);
+                const method = buf[nul + 1];
+                const isXmpKw = keyword === 'XML:com.adobe.xmp';
+                const rawKind =
+                    keyword === 'Raw profile type exif'
+                        ? 'exif'
+                        : keyword === 'Raw profile type xmp'
+                          ? 'xmp'
+                          : keyword === 'Raw profile type iptc'
+                            ? 'iptc'
+                            : null;
+                if (isXmpKw || rawKind) {
+                    if (method === 0) {
+                        const inflated = inflatePngPayloadSafe(
+                            buf.subarray(nul + 2, dataEnd),
+                            state,
+                        );
+                        if (inflated) {
+                            const text = inflated.toString('utf8');
+                            const cleaned = isXmpKw
+                                ? stripXmpGps(text)
+                                : stripImageMagickRawProfile(
+                                      text,
+                                      rawKind,
+                                      state,
+                                  );
+                            if (cleaned !== null && cleaned !== text) {
+                                const recompressed = zlib.deflateSync(
+                                    Buffer.from(cleaned, 'utf8'),
+                                );
+                                const newData = Buffer.concat([
+                                    buf.subarray(dataStart, nul + 2),
+                                    recompressed,
+                                ]);
+                                replacements.push({
+                                    start: pos,
+                                    end: chunkEnd,
+                                    chunk: buildPngChunk('zTXt', newData),
+                                });
+                            }
+                        }
+                    } else if (state) {
+                        // Неизвестный метод сжатия zTXt — fail-closed
+                        state.unstrippedWarning = true;
+                    }
+                }
+            }
+        } else if (type === 'tEXt') {
+            const nul = buf.indexOf(0, dataStart);
+            if (nul > dataStart && nul + 1 < dataEnd) {
+                const keyword = buf.toString('latin1', dataStart, nul);
+                const textStart = nul + 1;
+                if (keyword === 'XML:com.adobe.xmp') {
+                    const xmpRanges = planXmpInPlaceWipes(
+                        buf,
+                        textStart,
+                        dataEnd,
+                    );
+                    if (xmpRanges.length > 0) {
+                        spacePlans.push(...xmpRanges);
+                        crcFixes.push({ typeStart: pos + 4, dataEnd });
+                    }
+                } else {
+                    const rawKind =
+                        keyword === 'Raw profile type exif'
+                            ? 'exif'
+                            : keyword === 'Raw profile type xmp'
+                              ? 'xmp'
+                              : keyword === 'Raw profile type iptc'
+                                ? 'iptc'
+                                : null;
+                    if (rawKind) {
+                        const text = buf.toString('latin1', textStart, dataEnd);
+                        const cleaned = stripImageMagickRawProfile(
+                            text,
+                            rawKind,
+                            state,
+                        );
+                        if (cleaned !== null) {
+                            const newData = Buffer.concat([
+                                buf.subarray(dataStart, textStart),
+                                Buffer.from(cleaned, 'latin1'),
+                            ]);
+                            replacements.push({
+                                start: pos,
+                                end: chunkEnd,
+                                chunk: buildPngChunk('tEXt', newData),
+                            });
+                        }
+                    }
+                }
+            }
         }
+
         if (type === 'IEND') {
             break;
         }
-        pos = dataEnd + 4;
+        pos = chunkEnd;
     }
-    return { plans, crcFixes };
+
+    return { zeroPlans, spacePlans, crcFixes, replacements };
+}
+
+function applyChunkReplacements(buf, replacements) {
+    if (!replacements || replacements.length === 0) {
+        return { buffer: buf, rewritten: false };
+    }
+    const sorted = replacements.slice().sort((a, b) => a.start - b.start);
+    const parts = [];
+    let cursor = 0;
+    for (const rep of sorted) {
+        if (rep.start < cursor) {
+            continue;
+        }
+        parts.push(buf.subarray(cursor, rep.start), rep.chunk);
+        cursor = rep.end;
+    }
+    parts.push(buf.subarray(cursor));
+    return { buffer: Buffer.concat(parts), rewritten: true };
 }
 
 function mergeRanges(ranges) {
@@ -310,40 +2190,74 @@ function mergeRanges(ranges) {
 
 /**
  * @param {Buffer} input
- * @returns {{buffer: Buffer, changed: boolean, wipedRanges: Array<[number, number]>, xmpRewritten: boolean}}
+ * @param {object|string} [optsOrExt] опции ({ inPlace?: boolean }) либо расширение для совместимости
+ * @param {object} [maybeOpts] опции, если вторым аргументом передано расширение
+ * @returns {{buffer: Buffer, changed: boolean, wipedRanges: Array<[number, number]>, xmpRewritten: boolean, unstrippedWarning: boolean}}
  *   wipedRanges — изменённые на месте участки, включая пересчитанный CRC
  *   PNG (для проверки, что больше ничего не изменилось); xmpRewritten —
- *   JPEG пересобран из-за XMP.
+ *   JPEG или сжатый чанк PNG пересобран; unstrippedWarning — встречен
+ *   повреждённый блок GPS/zlib, который не удалось безопасно разобрать.
  */
-export function stripLocation(input) {
+export function stripLocation(input, optsOrExt = {}, maybeOpts = null) {
     if (!Buffer.isBuffer(input) || input.length < 16) {
         return {
             buffer: input,
             changed: false,
             wipedRanges: [],
             xmpRewritten: false,
+            unstrippedWarning: false,
         };
     }
 
-    const buf = Buffer.from(input);
-    const plans = [];
+    const opts =
+        optsOrExt && typeof optsOrExt === 'object'
+            ? optsOrExt
+            : maybeOpts && typeof maybeOpts === 'object'
+              ? maybeOpts
+              : {};
+    const inPlace = Boolean(opts.inPlace);
 
-    // TIFF и RAW на его основе: структура начинается с начала файла
-    const topLevel = planTiffGpsWipe(buf, 0, buf.length);
-    if (topLevel) {
-        plans.push(...topLevel);
+    const buf = inPlace ? input : Buffer.from(input);
+    const state = { unstrippedWarning: false };
+    const zeroPlans = [];
+    const spacePlans = [];
+    const isPng = buf.subarray(0, 8).equals(PNG_SIGNATURE);
+
+    let png = { zeroPlans: [], spacePlans: [], crcFixes: [], replacements: [] };
+    if (isPng) {
+        // Для PNG ВСЕ правки обязаны идти через planPngWipes, чтобы каждый
+        // изменённый чанк получил пересчитанный 4-байтный CRC (без порчи файла).
+        png = planPngWipes(buf, state);
+        zeroPlans.push(...png.zeroPlans);
+        spacePlans.push(...png.spacePlans);
+    } else {
+        // TIFF, BigTIFF и RAW на их основе (включая DNG/RW2): структура начинается с начала файла
+        const topLevel = planTiffGpsWipe(buf, 0, buf.length, state);
+        if (topLevel) {
+            zeroPlans.push(...topLevel);
+        }
+        spacePlans.push(...planTiffXmpWipes(buf, 0, buf.length));
+
+        // JPEG APP1, встроенные блоки EXIF, WebP EXIF/XMP, HEIC/AVIF Exif/XMP/moov, RAF, MRW, GIF
+        const embedded = planEmbeddedExifWipes(buf, state);
+        zeroPlans.push(...embedded.zeroPlans);
+        spacePlans.push(...embedded.spacePlans);
+
+        // JPEG Extended XMP, APP13 IPTC-IIM и вторичные MPF-кадры
+        spacePlans.push(...planJpegInPlaceWipes(buf));
+
+        zeroPlans.push(...planCr3Wipes(buf, state));
     }
 
-    // JPEG APP1 и любые встроенные блоки EXIF
-    plans.push(...planEmbeddedExifWipes(buf));
-    plans.push(...planCr3Wipes(buf));
-    const png = planPngWipes(buf);
-    plans.push(...png.plans);
-
-    const wipedRanges = mergeRanges(plans);
-    for (const [start, end] of wipedRanges) {
+    const zeroRanges = mergeRanges(zeroPlans);
+    for (const [start, end] of zeroRanges) {
         buf.fill(0, start, end);
     }
+    const spaceRanges = mergeRanges(spacePlans);
+    for (const [start, end] of spaceRanges) {
+        buf.fill(0x20, start, end);
+    }
+
     const crcRanges = [];
     for (const { typeStart, dataEnd } of png.crcFixes) {
         buf.writeUInt32BE(
@@ -353,20 +2267,32 @@ export function stripLocation(input) {
         crcRanges.push([dataEnd, dataEnd + 4]);
     }
 
-    const xmp = stripJpegXmp(buf);
-    const changed = wipedRanges.length > 0 || xmp.rewritten;
+    const pngReplaced = applyChunkReplacements(buf, png.replacements);
+    const xmp = stripJpegXmp(pngReplaced.buffer);
+    const rewritten = pngReplaced.rewritten || xmp.rewritten;
+    const changed =
+        zeroRanges.length > 0 ||
+        spaceRanges.length > 0 ||
+        xmp.wipedRanges.length > 0 ||
+        rewritten;
     return {
         buffer: changed ? xmp.buffer : input,
         changed,
-        wipedRanges: xmp.rewritten
+        wipedRanges: rewritten
             ? []
-            : mergeRanges([...wipedRanges, ...crcRanges]),
-        xmpRewritten: xmp.rewritten,
+            : mergeRanges([
+                  ...zeroRanges,
+                  ...spaceRanges,
+                  ...crcRanges,
+                  ...xmp.wipedRanges,
+              ]),
+        xmpRewritten: rewritten,
+        unstrippedWarning: state.unstrippedWarning,
     };
 }
 
-/** Есть ли в файле ещё координаты (для проверки после очистки). */
+/** Есть ли в файле ещё координаты/гео-метаданные (или неразобранный блок GPS — fail-closed). */
 export function hasLocation(input) {
-    const result = stripLocation(input);
-    return result.changed;
+    const result = stripLocation(input, { inPlace: false });
+    return result.changed || Boolean(result.unstrippedWarning);
 }

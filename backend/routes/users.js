@@ -1,9 +1,23 @@
 import express from 'express';
 import pool from '../db.js';
-import { logAction } from '../utils/logger.js';
+import { formatSafeError, logAction } from '../utils/logger.js';
 import { sendError, sendSuccess } from '../utils/apiResponse.js';
+import { invalidateUserAuthCache } from '../utils/s3Cache.js';
+import { revokeAllUploadTokensForUser } from '../utils/uploadTokenStore.js';
+import {
+    deletePushSubscriptionsForUser,
+    getPushDeviceSummaryByUser,
+} from '../utils/pushService.js';
+import { normalizeEmailForMatch } from '../utils/userLookup.js';
 
 const router = express.Router();
+
+const USERS_MUTATION_LOCK_ID = 732910454;
+
+router.use((req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+});
 
 // Любой адрес: вход через Google работает и для доменов Google Workspace,
 // а у Яндекса есть @ya.ru, @yandex.com и почта для домена
@@ -11,9 +25,11 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const EMAIL_MAX_LENGTH = 254;
 const TELEGRAM_ID_RE = /^\d{4,20}$/;
 const USERNAME_RE = /^[a-zA-Zа-яА-ЯёЁ_-]{3,64}$/;
-const ALLOWED_ROLES = new Set(['user', 'admin']);
+const ALLOWED_ROLES = new Set(['user', 'editor', 'admin']);
+const ROLE_RANK = { user: 1, editor: 2, admin: 3 };
 
 class ValidationError extends Error {}
+class ConflictError extends Error {}
 
 function normalizeUser(row) {
     if (!row) {
@@ -24,6 +40,9 @@ function normalizeUser(row) {
 }
 
 function parseUserId(value) {
+    if (typeof value === 'string' && !/^\d+$/.test(value.trim())) {
+        throw new ValidationError('Некорректный id пользователя');
+    }
     const id = Number(value);
     if (!Number.isInteger(id) || id <= 0) {
         throw new ValidationError('Некорректный id пользователя');
@@ -143,23 +162,145 @@ function normalizeRole(value, { required = false } = {}) {
     }
 
     if (!ALLOWED_ROLES.has(role)) {
-        throw new ValidationError('Роль должна быть user или admin');
+        throw new ValidationError('Роль должна быть user, editor или admin');
     }
 
     return role;
 }
 
-router.get('/', async (req, res) => {
+function uniqueViolationMessage(err) {
+    const constraint = String(err?.constraint || '').toLowerCase();
+    if (constraint.includes('telegram')) {
+        return 'Пользователь с таким Telegram ID уже существует';
+    }
+    return 'Пользователь с таким именем уже существует';
+}
+
+async function withUsersLockTx(fn) {
+    if (Object.prototype.hasOwnProperty.call(pool, 'query')) {
+        return fn((sql, params) => pool.query(sql, params), { mocked: true });
+    }
+    const client = await pool.connect();
     try {
-        const { rows } = await pool.query(
-            'SELECT id, username, email, telegramID, role, created_at, is_active FROM users ORDER BY id ASC',
-        );
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock($1)', [
+            USERS_MUTATION_LOCK_ID,
+        ]);
+        const result = await fn((sql, params) => client.query(sql, params), {
+            mocked: false,
+        });
+        await client.query('COMMIT');
+        return result;
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function assertUniqueIdentity(
+    queryFn,
+    { emails = undefined, telegramID = undefined, excludeUserId = null },
+) {
+    if (
+        emails === undefined &&
+        (telegramID === undefined || telegramID === null)
+    ) {
+        return;
+    }
+    const { rows } = await queryFn(
+        'SELECT id, email, telegramID FROM users ORDER BY id ASC',
+    );
+    const wantedEmailKeys = new Set();
+    if (Array.isArray(emails)) {
+        for (const e of emails) {
+            wantedEmailKeys.add(normalizeEmailForMatch(e));
+            wantedEmailKeys.add(String(e).trim().toLowerCase());
+        }
+    }
+
+    for (const row of rows || []) {
+        if (
+            excludeUserId !== null &&
+            Number(row.id) === Number(excludeUserId)
+        ) {
+            continue;
+        }
+        if (
+            telegramID !== undefined &&
+            telegramID !== null &&
+            String(row.telegramid || '').trim() === telegramID
+        ) {
+            throw new ConflictError(
+                'Пользователь с таким Telegram ID уже существует',
+            );
+        }
+        if (wantedEmailKeys.size > 0) {
+            const rowEmails = Array.isArray(row.email)
+                ? row.email
+                : [row.email];
+            for (const existing of rowEmails) {
+                if (!existing) {
+                    continue;
+                }
+                const lower = String(existing).trim().toLowerCase();
+                const norm = normalizeEmailForMatch(existing);
+                if (wantedEmailKeys.has(lower) || wantedEmailKeys.has(norm)) {
+                    throw new ConflictError(
+                        'Этот email уже используется другим пользователем',
+                    );
+                }
+            }
+        }
+    }
+}
+
+function emailsDiffer(prevEmails, nextEmails) {
+    if (!Array.isArray(nextEmails)) {
+        return false;
+    }
+    const a = (Array.isArray(prevEmails) ? prevEmails : [prevEmails])
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+        .sort();
+    const b = nextEmails.map((v) => String(v).trim().toLowerCase()).sort();
+    if (a.length !== b.length) {
+        return true;
+    }
+    return a.some((val, idx) => val !== b[idx]);
+}
+
+router.get('/', async (req, res) => {
+    void req;
+    try {
+        const [{ rows }, pushByUser] = await Promise.all([
+            pool.query(
+                'SELECT id, username, email, telegramID, role, created_at, is_active FROM users ORDER BY id ASC',
+            ),
+            getPushDeviceSummaryByUser(),
+        ]);
         return sendSuccess(res, {
             message: 'Пользователи загружены',
-            payload: { users: rows.map(normalizeUser) },
+            payload: {
+                users: rows.map((row) => {
+                    const user = normalizeUser(row);
+                    const push = pushByUser.get(String(user.id)) || {
+                        pushDevices: 0,
+                        pushPlatforms: [],
+                        lastPushAt: null,
+                    };
+                    return {
+                        ...user,
+                        pushDevices: push.pushDevices,
+                        pushPlatforms: push.pushPlatforms,
+                        lastPushAt: push.lastPushAt || null,
+                    };
+                }),
+            },
         });
     } catch (err) {
-        console.error(err);
+        console.error('users list error:', formatSafeError(err));
         return sendError(res, {
             httpStatus: 500,
             message: 'Не удалось загрузить пользователей',
@@ -177,26 +318,53 @@ router.post('/', async (req, res) => {
         });
         const role = normalizeRole(body.role) || 'user';
 
-        const { rows } = await pool.query(
-            `
-                INSERT INTO users (username, email, telegramID, role)
-                VALUES ($1, $2, $3, $4)
-                RETURNING id, username, email, telegramID, role, created_at, is_active
-            `,
-            [username, email, telegramID, role],
+        const created = await withUsersLockTx(async (queryFn) => {
+            await assertUniqueIdentity(queryFn, {
+                emails: email,
+                telegramID,
+            });
+            const { rows } = await queryFn(
+                `
+                    INSERT INTO users (username, email, telegramID, role)
+                    VALUES ($1, $2, $3, $4)
+                    RETURNING id, username, email, telegramID, role, created_at, is_active
+                `,
+                [username, email, telegramID, role],
+            );
+            return rows[0];
+        });
+
+        logAction(
+            req,
+            'Добавлен новый пользователь',
+            `${created.username} (id ${created.id}, role=${created.role})`,
+            {
+                category: 'admin',
+                meta: {
+                    targetUserId: created.id,
+                    username: created.username,
+                    role: created.role,
+                },
+            },
         );
-        logAction(req, 'Добавлен новый пользователь', '#users.js');
         return sendSuccess(res, {
             httpStatus: 201,
             message: 'Пользователь создан',
-            payload: { user: normalizeUser(rows[0]) },
+            payload: { user: normalizeUser(created) },
         });
     } catch (err) {
+        if (err instanceof ConflictError) {
+            return sendError(res, {
+                httpStatus: 409,
+                status: 'warning',
+                message: err.message,
+            });
+        }
         if (err?.code === '23505') {
             return sendError(res, {
                 httpStatus: 409,
                 status: 'warning',
-                message: 'Пользователь с таким именем уже существует',
+                message: uniqueViolationMessage(err),
             });
         }
 
@@ -208,7 +376,7 @@ router.post('/', async (req, res) => {
             });
         }
 
-        console.error(err);
+        console.error('users create error:', formatSafeError(err));
         sendError(res, {
             httpStatus: 500,
             message: 'Не удалось создать пользователя',
@@ -221,17 +389,64 @@ function isSelf(req, id) {
     return Number(req.session?.user?.id) === id;
 }
 
+async function assertNotLastActiveAdmin(queryFn, targetId, errorMessage) {
+    const targetRes = await queryFn(
+        'SELECT role, is_active FROM users WHERE id = $1 LIMIT 1',
+        [targetId],
+    );
+    const target = targetRes.rows[0];
+    if (!target) {
+        return;
+    }
+    const targetRole = String(target.role || '')
+        .trim()
+        .toLowerCase();
+    const targetActive = target.is_active !== false;
+    if (targetRole === 'admin' && targetActive) {
+        const otherAdmins = await queryFn(
+            `SELECT count(*)::int AS cnt
+             FROM users
+             WHERE LOWER(TRIM(role)) = 'admin'
+               AND is_active IS NOT FALSE
+               AND id <> $1`,
+            [targetId],
+        );
+        if ((Number(otherAdmins.rows[0]?.cnt) || 0) === 0) {
+            throw new ValidationError(errorMessage);
+        }
+    }
+}
+
 router.delete('/:id', async (req, res) => {
     try {
         const id = parseUserId(req.params.id);
         if (isSelf(req, id)) {
             throw new ValidationError('Нельзя удалить самого себя');
         }
-        const { rowCount } = await pool.query(
-            'DELETE FROM users WHERE id = $1',
-            [id],
+
+        const { deletedCount, targetInfo } = await withUsersLockTx(
+            async (queryFn) => {
+                await assertNotLastActiveAdmin(
+                    queryFn,
+                    id,
+                    'Нельзя удалить последнего активного администратора',
+                );
+                const infoRes = await queryFn(
+                    'SELECT id, username, role FROM users WHERE id = $1 LIMIT 1',
+                    [id],
+                );
+                const { rowCount } = await queryFn(
+                    'DELETE FROM users WHERE id = $1',
+                    [id],
+                );
+                return {
+                    deletedCount: rowCount,
+                    targetInfo: infoRes?.rows?.[0] || null,
+                };
+            },
         );
-        if (rowCount === 0) {
+
+        if (deletedCount === 0) {
             return sendError(res, {
                 httpStatus: 404,
                 status: 'warning',
@@ -239,20 +454,45 @@ router.delete('/:id', async (req, res) => {
             });
         }
 
-        // открытые сессии удалённого пользователя закрываются сразу
-        await pool
-            .query(`DELETE FROM "session" WHERE sess->'user'->>'id' = $1`, [
-                String(id),
-            ])
-            .catch((err) => {
+        // открытые сессии, кэш прав, upload-токены и push-подписки удалённого пользователя закрываются сразу
+        await Promise.all([
+            pool
+                .query(`DELETE FROM "session" WHERE sess->'user'->>'id' = $1`, [
+                    String(id),
+                ])
+                .catch((err) => {
+                    console.error(
+                        'Failed to drop sessions of deleted user:',
+                        formatSafeError(err),
+                    );
+                }),
+            invalidateUserAuthCache(id),
+            revokeAllUploadTokensForUser(id).catch((err) => {
                 console.error(
-                    'Failed to drop sessions of deleted user:',
-                    err.message,
+                    'Failed to revoke upload tokens of deleted user:',
+                    formatSafeError(err),
                 );
-            });
+            }),
+            deletePushSubscriptionsForUser(id).catch((err) => {
+                console.error(
+                    'Failed to delete push subscriptions of deleted user:',
+                    formatSafeError(err),
+                );
+            }),
+        ]);
 
         sendSuccess(res, { message: 'Пользователь удалён' });
-        logAction(req, 'Пользователь удалён', '#users.js');
+        const deletedLabel = targetInfo?.username
+            ? `${targetInfo.username} (id ${id}, role=${targetInfo.role || 'unknown'})`
+            : `id ${id}`;
+        logAction(req, 'Пользователь удалён', deletedLabel, {
+            category: 'admin',
+            meta: {
+                targetUserId: id,
+                username: targetInfo?.username || null,
+                role: targetInfo?.role || null,
+            },
+        });
     } catch (err) {
         if (err instanceof ValidationError) {
             return sendError(res, {
@@ -261,7 +501,7 @@ router.delete('/:id', async (req, res) => {
                 message: err.message,
             });
         }
-        console.error(err);
+        console.error('users delete error:', formatSafeError(err));
         sendError(res, {
             httpStatus: 500,
             message: 'Не удалось удалить пользователя',
@@ -281,7 +521,9 @@ router.put('/:id', async (req, res) => {
             patch.username = username;
         }
 
-        const email = normalizeEmailArray(body.email);
+        const email = normalizeEmailArray(body.email, {
+            required: body.email !== undefined,
+        });
         if (email !== undefined) {
             patch.email = email;
         }
@@ -324,28 +566,112 @@ router.put('/:id', async (req, res) => {
             });
         }
 
-        const values = [];
-        const sets = [];
-        let index = 1;
+        const { updatedRow, prevUser, shouldRevokeSessions } =
+            await withUsersLockTx(async (queryFn, { mocked }) => {
+                if (
+                    patch.is_active === false ||
+                    (patch.role !== undefined && patch.role !== 'admin')
+                ) {
+                    await assertNotLastActiveAdmin(
+                        queryFn,
+                        id,
+                        'Нельзя снять права или отключить последнего активного администратора',
+                    );
+                }
 
-        for (const [key, value] of Object.entries(patch)) {
-            sets.push(`${key} = $${index}`);
-            values.push(value);
-            index += 1;
-        }
+                await assertUniqueIdentity(queryFn, {
+                    emails: patch.email,
+                    telegramID: patch.telegramID,
+                    excludeUserId: id,
+                });
 
-        values.push(id);
-        const { rows } = await pool.query(
-            `
-                UPDATE users
-                SET ${sets.join(', ')}
-                WHERE id = $${index}
-                RETURNING id, username, email, telegramID, role, created_at, is_active
-            `,
-            values,
-        );
+                const prevRes = await queryFn(
+                    'SELECT id, username, email, telegramID, role, is_active FROM users WHERE id = $1 LIMIT 1',
+                    [id],
+                );
+                const prev = prevRes?.rows?.[0] || null;
 
-        if (rows.length === 0) {
+                const oldRole = prev
+                    ? String(prev.role || 'user')
+                          .trim()
+                          .toLowerCase()
+                    : null;
+                const roleDowngraded = Boolean(
+                    patch.role !== undefined &&
+                        oldRole &&
+                        (ROLE_RANK[patch.role] || 0) <
+                            (ROLE_RANK[oldRole] || 0),
+                );
+                const emailChanged =
+                    patch.email !== undefined &&
+                    (!prev || emailsDiffer(prev.email, patch.email));
+                const telegramChanged =
+                    patch.telegramID !== undefined &&
+                    (!prev ||
+                        (prev.telegramid ?? null) !==
+                            (patch.telegramID ?? null));
+                const revokeSessions = Boolean(
+                    patch.is_active === false ||
+                        roleDowngraded ||
+                        emailChanged ||
+                        telegramChanged,
+                );
+                const bumpVersion = Boolean(!mocked && revokeSessions);
+
+                const values = [];
+                const sets = [];
+                let index = 1;
+
+                for (const [key, value] of Object.entries(patch)) {
+                    sets.push(`${key} = $${index}`);
+                    values.push(value);
+                    index += 1;
+                }
+                if (bumpVersion) {
+                    sets.push(
+                        'session_version = COALESCE(session_version, 1) + 1',
+                    );
+                }
+
+                values.push(id);
+                let result;
+                try {
+                    result = await queryFn(
+                        `
+                            UPDATE users
+                            SET ${sets.join(', ')}
+                            WHERE id = $${index}
+                            RETURNING id, username, email, telegramID, role, created_at, is_active
+                        `,
+                        values,
+                    );
+                } catch (err) {
+                    if (bumpVersion && err?.code === '42703') {
+                        const fallbackSets = sets.filter(
+                            (s) => !s.startsWith('session_version'),
+                        );
+                        result = await queryFn(
+                            `
+                                UPDATE users
+                                SET ${fallbackSets.join(', ')}
+                                WHERE id = $${index}
+                                RETURNING id, username, email, telegramID, role, created_at, is_active
+                            `,
+                            values,
+                        );
+                    } else {
+                        throw err;
+                    }
+                }
+
+                return {
+                    updatedRow: result.rows[0] || null,
+                    prevUser: prev,
+                    shouldRevokeSessions: revokeSessions,
+                };
+            });
+
+        if (!updatedRow) {
             logAction(req, 'Пользователь не найден', '#users.js');
             return sendError(res, {
                 httpStatus: 404,
@@ -354,22 +680,84 @@ router.put('/:id', async (req, res) => {
             });
         }
 
+        await invalidateUserAuthCache(id);
+        const sideEffects = [];
+        if (shouldRevokeSessions) {
+            sideEffects.push(
+                pool
+                    .query(
+                        `DELETE FROM "session" WHERE sess->'user'->>'id' = $1`,
+                        [String(id)],
+                    )
+                    .catch((err) => {
+                        console.error(
+                            'Failed to drop sessions of updated user:',
+                            formatSafeError(err),
+                        );
+                    }),
+            );
+        }
+        if (patch.is_active === false) {
+            sideEffects.push(
+                revokeAllUploadTokensForUser(id).catch((err) => {
+                    console.error(
+                        'Failed to revoke upload tokens of deactivated user:',
+                        formatSafeError(err),
+                    );
+                }),
+                deletePushSubscriptionsForUser(id).catch((err) => {
+                    console.error(
+                        'Failed to delete push subscriptions of deactivated user:',
+                        formatSafeError(err),
+                    );
+                }),
+            );
+        } else if (patch.role === 'user') {
+            sideEffects.push(
+                revokeAllUploadTokensForUser(id).catch((err) => {
+                    console.error(
+                        'Failed to revoke upload tokens of demoted user:',
+                        formatSafeError(err),
+                    );
+                }),
+            );
+        }
+        if (sideEffects.length > 0) {
+            await Promise.all(sideEffects);
+        }
+
         sendSuccess(res, {
             message: 'Пользователь обновлён',
-            payload: { user: normalizeUser(rows[0]) },
+            payload: { user: normalizeUser(updatedRow) },
         });
+        const auditMeta = {
+            targetUserId: id,
+            username: updatedRow.username,
+            fields: Object.keys(patch),
+        };
+        if (patch.role !== undefined) {
+            auditMeta.oldRole = prevUser?.role || null;
+            auditMeta.newRole = patch.role;
+        }
         logAction(
             req,
             'Пользователь обновлён',
-            `${rows[0].username} (id ${id}): ${Object.keys(patch).join(', ')}`,
-            { meta: { targetUserId: id, fields: Object.keys(patch) } },
+            `${updatedRow.username} (id ${id}): ${Object.keys(patch).join(', ')}`,
+            { category: 'admin', meta: auditMeta },
         );
     } catch (err) {
+        if (err instanceof ConflictError) {
+            return sendError(res, {
+                httpStatus: 409,
+                status: 'warning',
+                message: err.message,
+            });
+        }
         if (err?.code === '23505') {
             return sendError(res, {
                 httpStatus: 409,
                 status: 'warning',
-                message: 'Пользователь с таким именем уже существует',
+                message: uniqueViolationMessage(err),
             });
         }
 
@@ -381,7 +769,7 @@ router.put('/:id', async (req, res) => {
             });
         }
 
-        console.error(err);
+        console.error('users update error:', formatSafeError(err));
         sendError(res, {
             httpStatus: 500,
             message: 'Не удалось обновить пользователя',

@@ -1,3 +1,204 @@
+/* Корневой шрифт 32px — все размеры строго в px */
+.albumHeader {
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: calc(18px + env(safe-area-inset-top, 0px))
+    calc(16px + env(safe-area-inset-right, 0px)) 14px
+    calc(16px + env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--color-border);
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.headerLeft {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.backLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  color: var(--color-text-secondary);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 500;
+  transition: color 130ms ease;
+}
+
+.backLink:hover {
+  color: var(--color-text-primary);
+}
+
+.albumTitle {
+  margin: 2px 0 0;
+  font-size: 24px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-text-primary);
+}
+
+.subtitleRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.albumSubtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.offlinePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(215, 172, 98, 0.36);
+  background: rgba(215, 172, 98, 0.1);
+  color: var(--color-warning);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.offlineIcon {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-left: auto;
+}
+
+.filterGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-elevated);
+}
+
+.filterChip {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.filterChip:hover {
+  color: var(--color-text-primary);
+}
+
+.filterChipActive {
+  color: var(--color-text-primary);
+  background: rgba(95, 142, 255, 0.2);
+}
+
+.editorActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.addBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-1);
+  background: var(--accent-1-strong);
+  color: var(--color-text-primary);
+  text-decoration: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 130ms ease;
+}
+
+.addBtn:hover {
+  opacity: 0.92;
+}
+
+.iconActionBtn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    border-color 130ms ease,
+    background-color 130ms ease;
+}
+
+.iconActionBtn:hover {
+  border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+}
+
+.iconXs {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.iconSm {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}
+
+/* --- Masonry Grid --- */
+.gridWrap {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 14px calc(16px + env(safe-area-inset-right, 0px))
+    calc(104px + env(safe-area-inset-bottom, 0px))
+    calc(16px + env(safe-area-inset-left, 0px));
+}
+
 .grid {
   width: 100%;
   display: flex;
@@ -15,16 +216,11 @@
   height: 1px;
 }
 
-.gridWrap {
-  max-width: 1200px;
-  margin: 0 auto 10% auto;
-  padding: 1%;
-}
-
 .item {
   position: relative;
   width: 100%;
-  border-radius: 5px 10px;
+  aspect-ratio: 4 / 3;
+  border-radius: 8px;
   overflow: hidden;
   background: var(--color-background-surface-soft);
   color: var(--color-text-muted);
@@ -35,15 +231,12 @@
   contain-intrinsic-size: auto 160px;
 }
 
-.img {
-  width: 100%;
-  height: auto;
-  display: block;
-  object-fit: cover;
-  object-position: center;
+.item:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
 }
 
-/* пропорции известны: место под картинку занято до загрузки */
+.img,
 .imgFill {
   width: 100%;
   height: 100%;
@@ -52,49 +245,108 @@
   object-position: center;
 }
 
-.playOverlay {
+.imgPending {
+  opacity: 0;
+}
+
+.imgLoaded {
+  opacity: 1;
+  transition: opacity 180ms ease;
+}
+
+.imgInstant {
+  opacity: 1;
+  transition: none;
+}
+
+/* Компактная видео-плашка в правом нижнем углу вместо огромной кнопки по центру */
+.videoPill {
   position: absolute;
+  right: 7px;
+  bottom: 7px;
+  z-index: 2;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(6, 10, 16, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f4f7fc;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.videoPillIcon {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+}
+
+/* --- Empty State --- */
+.emptyState {
+  padding: 64px 16px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.emptyText {
+  margin: 0;
+  font-size: 15px;
+  color: var(--color-text-secondary);
+}
+
+/* --- Full-Page Drag-and-Drop Overlay --- */
+.dropOverlay {
+  position: fixed;
   inset: 0;
+  z-index: 95;
+  background: rgba(7, 11, 18, 0.8);
+  padding: 24px;
   display: flex;
   align-items: center;
   justify-content: center;
   pointer-events: none;
-  z-index: 2;
 }
 
-.playBadge {
-  display: inline-flex;
+.dropOverlayBox {
+  width: min(480px, 100%);
+  padding: 40px 28px;
+  border-radius: 18px;
+  border: 2px dashed var(--accent-1);
+  background: rgba(20, 28, 41, 0.92);
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  border-radius: 9999px;
-  padding: 6px;
-  background: var(--color-background-overlay-strong);
+  text-align: center;
+  gap: 10px;
+}
+
+.dropOverlayIcon {
+  width: 34px;
+  height: 34px;
+  color: var(--accent-1);
+}
+
+.dropOverlayTitle {
+  font-size: 17px;
+  font-weight: 600;
   color: var(--color-text-primary);
 }
 
-.playIcon {
-  width: 36px;
-  height: 36px;
-  opacity: 0.98;
-  color: inherit;
-}
-
-.heading {
-  margin: 0 auto 4px auto;
-  width: min(100%, 1200px);
-  padding: 0 1%;
-  text-transform: capitalize;
-}
-
-.headingPath {
-  color: var(--color-text-primary);
-}
-
-.headingTitle {
+.dropOverlayHint {
+  font-size: 13px;
   color: var(--color-text-secondary);
-  font-weight: 500;
 }
 
+/* --- Skeleton --- */
 .skeleton {
   position: relative;
   background: var(--color-skeleton-base);
@@ -104,20 +356,10 @@
   aspect-ratio: 3 / 4;
 }
 
-.skeletonPhoto {
-  width: 100%;
-  height: 100%;
-  background: var(--color-skeleton-surface);
-  border-radius: 6px;
-}
-
 .skeleton::after {
   content: '';
   position: absolute;
-  top: 0;
-  left: 0;
-  height: 100%;
-  width: 100%;
+  inset: 0;
   background: linear-gradient(
     var(--color-transparent) 0%,
     var(--color-skeleton-shimmer) 50%,
@@ -133,5 +375,25 @@
   }
   50% {
     opacity: 0.6;
+  }
+}
+
+@media (max-width: 600px) {
+  .albumHeader {
+    padding: 14px 12px 12px;
+  }
+
+  .albumTitle {
+    font-size: 20px;
+  }
+
+  .gridWrap {
+    padding: 10px 8px 96px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after {
+    animation: none;
   }
 }

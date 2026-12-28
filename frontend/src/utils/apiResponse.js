@@ -1,3 +1,5 @@
+import { t } from '../i18n/index.js';
+
 export class ApiError extends Error {
   constructor(
     message,
@@ -66,7 +68,9 @@ function pickMessage(payload, fallback) {
 }
 
 export async function parseApiResponse(res, fallbackMessage) {
-  const contentType = res.headers.get('content-type') || '';
+  const contentType = String(
+    res.headers.get('content-type') || '',
+  ).toLowerCase();
   let data = null;
 
   if (contentType.includes('application/json')) {
@@ -78,7 +82,10 @@ export async function parseApiResponse(res, fallbackMessage) {
   }
 
   const defaultMessage =
-    fallbackMessage || (res.ok ? 'Операция выполнена' : `Ошибка ${res.status}`);
+    fallbackMessage ||
+    (res.ok
+      ? t('errors.operationDone')
+      : t('errors.httpStatus', { status: res.status }));
   const message = pickMessage(data, defaultMessage);
   const status = normalizeToastStatus(data?.status, {
     ok: res.ok,

@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Bell } from 'lucide-react';
 import styles from './Admin.module.css';
 import AdminNav from './AdminNav';
+import AccountMenu from '@/components/AccountMenu/AccountMenu';
 import { useTitle } from '@/hooks/useTitle';
 import { useCsrfFetch } from '@/hooks/useCsrfFetch';
+import { formatNumber, useI18n } from '@/i18n';
 import { parseApiResponse } from '@/utils/apiResponse';
+import { sanitizeDisplayText } from '@/utils/imageFormats';
 import { notify, notifyError } from '@/utils/notifications';
 import { formatDateTime, formatRelative } from '@/utils/formatTime';
 
-const METHOD_LABELS = {
-  google: 'Google',
-  telegram: 'Telegram',
-  yandex: 'Яндекс',
+const METHOD_KEYS = {
+  google: 'common.providerGoogle',
+  telegram: 'common.providerTelegram',
+  yandex: 'common.providerYandex',
 };
 
 function Tile({ value, label }) {
@@ -23,56 +27,103 @@ function Tile({ value, label }) {
 }
 
 export default function StatsPage() {
-  useTitle('Статистика');
+  const { lang, t, tp } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  useTitle(t('admin.statsTitle'));
   const csrfFetch = useCsrfFetch();
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState(null);
   const [revoking, setRevoking] = useState(null);
+  const abortRef = useRef(null);
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const requestId = ++requestIdRef.current;
     setLoading(true);
+    setLoadError(false);
     try {
-      const res = await fetch('/api/admin/stats', { credentials: 'include' });
+      const res = await fetch('/api/admin/stats', {
+        credentials: 'include',
+        signal: controller.signal,
+      });
       const { data } = await parseApiResponse(
         res,
-        'Не удалось загрузить статистику',
+        tRef.current('admin.loadStatsError'),
       );
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== requestIdRef.current
+      ) {
+        return;
+      }
       setStats(data);
     } catch (e) {
-      notifyError(e, 'Не удалось загрузить статистику');
+      if (
+        e?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        requestId !== requestIdRef.current
+      ) {
+        return;
+      }
+      setLoadError(true);
+      notifyError(e, tRef.current('admin.loadStatsError'));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   const revokeSessions = async (user) => {
-    if (
-      !window.confirm(
-        `Завершить все сессии ${user.username}? Пользователю придётся войти заново на всех устройствах.`,
-      )
-    ) {
-      return;
-    }
+    if (revoking !== null) return;
     setRevoking(user.id);
     try {
       const res = await csrfFetch(
         `/api/admin/users/${user.id}/revoke-sessions`,
         { method: 'POST' },
       );
-      const { message, status } = await parseApiResponse(
+      const { status } = await parseApiResponse(
         res,
-        'Не удалось завершить сессии',
+        tRef.current('admin.revokeError'),
       );
-      notify({ status, title: 'Сессии завершены', message });
+      if (!mountedRef.current) return;
+      setConfirmRevokeId(null);
+      notify({
+        status,
+        title: tRef.current('admin.revokedTitle'),
+        message: tRef.current('admin.revokedMessage'),
+      });
       await load();
     } catch (e) {
-      notifyError(e, 'Не удалось завершить сессии');
+      if (!mountedRef.current) return;
+      notifyError(e, tRef.current('admin.revokeError'));
     } finally {
-      setRevoking(null);
+      if (mountedRef.current) {
+        setRevoking(null);
+      }
     }
   };
 
@@ -81,135 +132,276 @@ export default function StatsPage() {
   const active = users.filter((u) => u.isActive);
   const inactive = users.filter((u) => !u.isActive);
 
-  const renderUser = (user) => (
-    <div
-      key={user.id}
-      className={`${styles.card} ${user.isActive ? '' : styles.cardInactive}`}
-    >
-      <div className={styles.cardHead}>
-        <span className={styles.cardName}>{user.username}</span>
-        <div className={styles.badges}>
-          {user.online && (
-            <span className={`${styles.badge} ${styles.badgeOk}`}>
-              ● онлайн
-            </span>
-          )}
-          {user.role === 'admin' && (
-            <span className={`${styles.badge} ${styles.badgeAccent}`}>
-              admin
-            </span>
-          )}
-          {!user.isActive && (
-            <span className={`${styles.badge} ${styles.badgeFail}`}>
-              отключён
-            </span>
-          )}
+  const renderUser = (user) => {
+    const pushDevices = Number(user.pushDevices) || 0;
+    const pushPlatforms = Array.isArray(user.pushPlatforms)
+      ? user.pushPlatforms.filter(Boolean)
+      : [];
+    const pushPlatformsText = pushPlatforms.join(', ');
+    const pushUpdatedRel =
+      pushDevices > 0 && user.lastPushAt
+        ? formatRelative(user.lastPushAt, lang)
+        : '';
+    const pushUpdatedTitle =
+      pushDevices > 0 && user.lastPushAt
+        ? formatDateTime(user.lastPushAt, lang)
+        : undefined;
+    const loginMethodLabel = user.lastLoginMethod
+      ? METHOD_KEYS[user.lastLoginMethod]
+        ? t(METHOD_KEYS[user.lastLoginMethod])
+        : user.lastLoginMethod
+      : '';
+
+    const safeLastLoginIp = user.lastLoginIp
+      ? sanitizeDisplayText(user.lastLoginIp, 80)
+      : '';
+    const safeLastLoginDevice = user.lastLoginDevice
+      ? sanitizeDisplayText(user.lastLoginDevice, 120)
+      : '';
+    const safeEmails = Array.isArray(user.email)
+      ? user.email.map((addr) => sanitizeDisplayText(addr, 120)).filter(Boolean)
+      : [];
+
+    return (
+      <div
+        key={user.id}
+        className={`${styles.card} ${user.isActive ? '' : styles.cardInactive}`}
+      >
+        <div className={styles.cardHead}>
+          <span className={styles.cardName}>{user.username}</span>
+          <div className={styles.badges}>
+            {user.online && (
+              <span className={`${styles.badge} ${styles.badgeOk}`}>
+                {t('admin.badgeOnline')}
+              </span>
+            )}
+            {user.role === 'admin' && (
+              <span className={`${styles.badge} ${styles.badgeAccent}`}>
+                {t('roles.admin')}
+              </span>
+            )}
+            {user.role === 'editor' && (
+              <span className={`${styles.badge} ${styles.badgeEditor}`}>
+                {t('roles.editor')}
+              </span>
+            )}
+            {!user.isActive && (
+              <span className={`${styles.badge} ${styles.badgeFail}`}>
+                {t('admin.badgeDisabled')}
+              </span>
+            )}
+          </div>
         </div>
-      </div>
 
-      <div className={styles.kv}>
-        <span className={styles.kvKey}>Последний вход</span>
-        <span
-          className={styles.kvValue}
-          title={formatDateTime(user.lastLoginAt)}
-        >
-          {formatRelative(user.lastLoginAt)}
-          {user.lastLoginMethod
-            ? ` · ${METHOD_LABELS[user.lastLoginMethod] || user.lastLoginMethod}`
-            : ''}
-        </span>
-        {user.lastLoginIp && (
-          <>
-            <span className={styles.kvKey}>Откуда</span>
-            <span className={styles.kvValue}>
-              {user.lastLoginIp}
-              {user.lastLoginDevice ? ` · ${user.lastLoginDevice}` : ''}
-            </span>
-          </>
-        )}
-        <span className={styles.kvKey}>Был в галерее</span>
-        <span
-          className={styles.kvValue}
-          title={formatDateTime(user.lastSeenAt)}
-        >
-          {formatRelative(user.lastSeenAt)}
-        </span>
-        <span className={styles.kvKey}>Входов</span>
-        <span className={styles.kvValue}>{user.logins}</span>
-        <span className={styles.kvKey}>Загрузил фото</span>
-        <span className={styles.kvValue}>{user.uploaded}</span>
-        <span className={styles.kvKey}>Открывал папки</span>
-        <span className={styles.kvValue}>
-          {user.folderViews} раз, разных: {user.foldersSeen}
-        </span>
-        <span className={styles.kvKey}>Активных сессий</span>
-        <span className={styles.kvValue}>{user.activeSessions}</span>
-        <span className={styles.kvKey}>Email</span>
-        <span className={styles.kvValue}>{user.email.join(', ') || '—'}</span>
-        <span className={styles.kvKey}>Добавлен</span>
-        <span className={styles.kvValue}>{formatDateTime(user.createdAt)}</span>
-      </div>
-
-      {user.activeSessions > 0 && (
-        <div className={styles.actions}>
-          <button
-            type="button"
-            className={`${styles.button} ${styles.buttonDanger}`}
-            disabled={revoking === user.id}
-            onClick={() => revokeSessions(user)}
+        <div className={styles.kv}>
+          <span className={styles.kvKey}>{t('admin.statLastLogin')}</span>
+          <span
+            className={styles.kvValue}
+            title={formatDateTime(user.lastLoginAt, lang)}
           >
-            {revoking === user.id ? 'Завершаем…' : 'Выйти на всех устройствах'}
-          </button>
+            {formatRelative(user.lastLoginAt, lang)}
+            {loginMethodLabel ? ` · ${loginMethodLabel}` : ''}
+          </span>
+          {safeLastLoginIp && (
+            <>
+              <span className={styles.kvKey}>{t('admin.statFrom')}</span>
+              <span className={styles.kvValue}>
+                {safeLastLoginIp}
+                {safeLastLoginDevice ? ` · ${safeLastLoginDevice}` : ''}
+              </span>
+            </>
+          )}
+          <span className={styles.kvKey}>{t('admin.statLastSeen')}</span>
+          <span
+            className={styles.kvValue}
+            title={formatDateTime(user.lastSeenAt, lang)}
+          >
+            {formatRelative(user.lastSeenAt, lang)}
+          </span>
+          <span className={styles.kvKey}>{t('admin.notificationsLabel')}</span>
+          <span
+            className={`${styles.kvValue} ${pushDevices > 0 ? styles.kvValueOk : styles.kvValueMuted}`}
+            title={pushUpdatedTitle}
+          >
+            {pushDevices > 0 ? (
+              <>
+                <Bell className={styles.kvIcon} aria-hidden="true" />
+                <span>
+                  {t('admin.notificationsEnabled')} ({pushDevices}
+                  {pushPlatformsText ? ` · ${pushPlatformsText}` : ''}
+                  {pushUpdatedRel && pushUpdatedRel !== '—'
+                    ? ` · ${t('admin.pushUpdatedRelative', { time: pushUpdatedRel })}`
+                    : ''}
+                  )
+                </span>
+              </>
+            ) : (
+              t('admin.notificationsOff')
+            )}
+          </span>
+          <span className={styles.kvKey}>{t('admin.statLogins')}</span>
+          <span className={styles.kvValue}>
+            {formatNumber(user.logins, lang)}
+          </span>
+          <span className={styles.kvKey}>{t('admin.statUploaded')}</span>
+          <span className={styles.kvValue}>
+            {formatNumber(user.uploaded, lang)}
+          </span>
+          <span className={styles.kvKey}>{t('admin.statFolders')}</span>
+          <span className={styles.kvValue}>
+            {t('admin.statFoldersValue', {
+              views: tp('admin.statViews', Number(user.folderViews) || 0, {
+                count: formatNumber(user.folderViews, lang),
+              }),
+              unique: formatNumber(user.foldersSeen, lang),
+            })}
+          </span>
+          <span className={styles.kvKey}>{t('admin.statActiveSessions')}</span>
+          <span className={styles.kvValue}>
+            {formatNumber(user.activeSessions, lang)}
+          </span>
+          <span className={styles.kvKey}>{t('admin.statEmail')}</span>
+          <span className={styles.kvValue}>{safeEmails.join(', ') || '—'}</span>
+          <span className={styles.kvKey}>{t('admin.statCreatedAt')}</span>
+          <span className={styles.kvValue}>
+            {formatDateTime(user.createdAt, lang)}
+          </span>
         </div>
-      )}
-    </div>
-  );
+
+        {user.activeSessions > 0 && (
+          <div className={styles.actions}>
+            {confirmRevokeId === user.id ? (
+              <div className={styles.inlineConfirm} role="group">
+                <span className={styles.inlineConfirmText}>
+                  {t('admin.confirmRevokePrompt', { username: user.username })}
+                </span>
+                <div className={styles.inlineConfirmBtns}>
+                  <button
+                    type="button"
+                    className={`${styles.button} ${styles.buttonSm}`}
+                    onClick={() => setConfirmRevokeId(null)}
+                    disabled={revoking === user.id}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.button} ${styles.buttonDanger} ${styles.buttonSm}`}
+                    disabled={revoking === user.id}
+                    onClick={() => revokeSessions(user)}
+                  >
+                    {revoking === user.id
+                      ? t('admin.revoking')
+                      : t('admin.confirmRevokeAction')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className={`${styles.button} ${styles.buttonDanger}`}
+                disabled={revoking !== null}
+                onClick={() => setConfirmRevokeId(user.id)}
+              >
+                {t('admin.revokeAllDevices')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className={styles.page}>
       <AdminNav />
       <div className={styles.cardHead}>
-        <h1 className={styles.title}>Статистика</h1>
+        <h1 className={styles.title}>{t('admin.statsTitle')}</h1>
         <button
           type="button"
           className={styles.button}
           onClick={load}
           disabled={loading}
         >
-          {loading ? 'Обновляем…' : 'Обновить'}
+          {loading ? t('common.refreshing') : t('common.refresh')}
         </button>
       </div>
 
       {totals && (
         <div className={styles.tiles}>
-          <Tile value={totals.activeUsers} label="Могут входить" />
-          <Tile value={totals.onlineUsers} label="Сейчас онлайн" />
-          <Tile value={totals.media} label="Фото и видео" />
-          <Tile value={totals.folders} label="Папок" />
-          <Tile value={totals.logins7d} label="Входов за 7 дней" />
           <Tile
-            value={totals.failedLogins7d}
-            label="Неудачных входов за 7 дней"
+            value={formatNumber(totals.activeUsers, lang)}
+            label={t('admin.tileActiveUsers')}
           />
-          <Tile value={totals.uploads30d} label="Загружено за 30 дней" />
+          <Tile
+            value={formatNumber(totals.onlineUsers, lang)}
+            label={t('admin.tileOnlineUsers')}
+          />
+          <Tile
+            value={formatNumber(totals.pushUsers ?? 0, lang)}
+            label={t('admin.tilePushEnabled')}
+          />
+          <Tile
+            value={formatNumber(totals.media, lang)}
+            label={t('admin.tileMedia')}
+          />
+          <Tile
+            value={formatNumber(totals.folders, lang)}
+            label={t('admin.tileFolders')}
+          />
+          <Tile
+            value={formatNumber(totals.logins7d, lang)}
+            label={t('admin.tileLogins7d')}
+          />
+          <Tile
+            value={formatNumber(totals.failedLogins7d, lang)}
+            label={t('admin.tileFailedLogins7d')}
+          />
+          <Tile
+            value={formatNumber(totals.uploads30d, lang)}
+            label={t('admin.tileUploads30d')}
+          />
         </div>
       )}
 
-      {!stats && loading && <p className={styles.empty}>Загрузка…</p>}
+      {!stats && loading && (
+        <p className={styles.empty}>{t('common.loading')}</p>
+      )}
+
+      {!stats && !loading && loadError && (
+        <div className={styles.empty}>
+          <p>{t('admin.loadStatsError')}</p>
+          <button
+            type="button"
+            className={styles.button}
+            onClick={() => void load()}
+            style={{ marginTop: 10 }}
+          >
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
 
       {active.length > 0 && (
         <section>
-          <h2 className={styles.sectionTitle}>Имеют доступ</h2>
+          <h2 className={styles.sectionTitle}>{t('admin.sectionActive')}</h2>
           <div className={styles.cards}>{active.map(renderUser)}</div>
         </section>
       )}
 
       {inactive.length > 0 && (
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>Отключены</h2>
+          <h2 className={styles.sectionTitle}>{t('admin.sectionInactive')}</h2>
           <div className={styles.cards}>{inactive.map(renderUser)}</div>
         </section>
       )}
+
+      <footer className={styles.adminFooter}>
+        <span className={styles.adminFooterHint}>
+          {t('account.currentAccount')}
+        </span>
+        <AccountMenu placement="up" showName />
+      </footer>
     </div>
   );
 }

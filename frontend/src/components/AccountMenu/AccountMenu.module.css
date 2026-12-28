@@ -1,0 +1,559 @@
+/* Корневой шрифт 32px — все размеры строго в px */
+.wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.trigger:not(.triggerExpanded) {
+  width: 30px;
+  height: 30px;
+}
+
+.triggerExpanded {
+  height: 32px;
+  padding: 2px 10px 2px 2px;
+}
+
+.trigger:hover {
+  border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+}
+
+.trigger:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--color-text-primary);
+  user-select: none;
+}
+
+.triggerName {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dropdown {
+  position: absolute;
+  right: 0;
+  z-index: 80;
+  width: min(296px, calc(100vw - 24px));
+  max-width: min(296px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 13px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-elevated);
+  box-shadow: 0 16px 40px rgba(3, 7, 14, 0.62);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dropdownDown {
+  top: calc(100% + 8px);
+}
+
+.dropdownUp {
+  bottom: calc(100% + 8px);
+}
+
+.profile {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.profileName {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roleBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  border: 1px solid var(--color-border);
+}
+
+.roleAdmin {
+  color: var(--accent-1);
+  border-color: rgba(95, 142, 255, 0.38);
+  background: rgba(95, 142, 255, 0.1);
+}
+
+.roleEditor {
+  color: var(--accent-2);
+  border-color: rgba(94, 178, 174, 0.38);
+  background: rgba(94, 178, 174, 0.1);
+}
+
+.roleUser {
+  color: var(--color-text-secondary);
+  background: var(--color-background-surface);
+}
+
+.divider {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--color-border);
+  flex: 0 0 auto;
+}
+
+/* --- Недавно добавлено --- */
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0;
+}
+
+.sectionLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+
+.sectionIcon {
+  width: 12px;
+  height: 12px;
+  color: var(--accent-2);
+  flex: 0 0 auto;
+}
+
+.updatesList {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.updateItem {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.updateItem:hover {
+  background: var(--color-background-surface-soft);
+}
+
+.updateItem:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: -2px;
+}
+
+.updateTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.updatePill {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(94, 178, 174, 0.42);
+  background: rgba(94, 178, 174, 0.14);
+  color: var(--accent-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Переключатели настроек --- */
+.settingsGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.toggleRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+}
+
+.toggleInfo {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.toggleHeader {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-primary);
+}
+
+.toggleLabel {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--color-text-primary);
+}
+
+.toggleSubtext {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+  padding-left: 23px;
+}
+
+.cacheSubRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pushSubRow {
+  padding-left: 23px;
+}
+
+.inlineClearBtn {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.inlineClearBtn:hover:not(:disabled) {
+  color: var(--color-text-primary);
+  border-color: var(--accent-1);
+}
+
+.inlineClearBtn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.inlineClearBtn:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.switch {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    opacity 140ms ease;
+}
+
+.switchOn {
+  border-color: rgba(94, 178, 174, 0.7);
+  background: rgba(94, 178, 174, 0.32);
+}
+
+.switchThumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--color-text-secondary);
+  transform: translateX(0);
+  transition:
+    transform 140ms ease,
+    background-color 140ms ease;
+}
+
+.switchOn .switchThumb {
+  transform: translateX(14px);
+  background: var(--accent-2);
+}
+
+.switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.switch:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+/* --- Действия --- */
+.menuGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.menuItem {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.menuItem:hover {
+  background: var(--color-background-surface-soft);
+}
+
+.menuItem:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: -2px;
+}
+
+.menuItemWithSub {
+  align-items: flex-start;
+}
+
+.itemIconTop {
+  margin-top: 2px;
+}
+
+.menuItemText {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.menuItemTitle {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--color-text-primary);
+}
+
+.menuItemSub {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: var(--color-text-muted);
+}
+
+.iosGuide {
+  margin: 2px 6px 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+}
+
+.logoutItem {
+  color: var(--color-text-secondary);
+}
+
+.logoutItem:hover {
+  color: var(--color-text-danger);
+  background: rgba(163, 74, 74, 0.14);
+}
+
+.itemIcon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  color: var(--color-text-secondary);
+}
+
+.logoutItem .itemIcon {
+  color: inherit;
+}
+
+.confirmBox {
+  padding: 8px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cleanupWarningBox {
+  margin: 4px 4px 2px;
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(217, 160, 74, 0.45);
+  background: rgba(217, 160, 74, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cleanupWarningText {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--color-text-primary);
+}
+
+.confirmTitle {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-primary);
+}
+
+.confirmActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.cancelBtn,
+.confirmLogoutBtn,
+.retryCleanupBtn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.cancelBtn {
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+}
+
+.confirmLogoutBtn {
+  border: 1px solid var(--color-danger-hover);
+  background: var(--color-danger);
+  color: var(--color-text-primary);
+}
+
+.retryCleanupBtn {
+  border: 1px solid var(--accent-1);
+  background: var(--accent-1-strong);
+  color: var(--color-text-primary);
+}
+
+.cancelBtn:disabled,
+.confirmLogoutBtn:disabled,
+.retryCleanupBtn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cancelBtn:focus-visible,
+.confirmLogoutBtn:focus-visible,
+.retryCleanupBtn:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .trigger:not(.triggerExpanded) {
+    width: 38px;
+    height: 38px;
+  }
+
+  .triggerExpanded {
+    min-height: 38px;
+  }
+
+  .inlineClearBtn {
+    min-height: 28px;
+    padding: 4px 9px;
+  }
+}

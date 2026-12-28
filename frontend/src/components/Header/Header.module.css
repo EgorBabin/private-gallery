@@ -1,9 +1,10 @@
+/* Корневой шрифт 32px — все размеры строго в px */
 .viewportGradient {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
-  height: clamp(80px, 14vh, 100px);
+  height: calc(76px + env(safe-area-inset-bottom, 0px));
   background: linear-gradient(
     to top,
     var(--color-header-bg-gradient) 0%,
@@ -16,69 +17,220 @@
 .header {
   z-index: 50;
   position: fixed;
-  text-align: center;
+  left: 0;
+  right: 0;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
   display: flex;
   justify-content: center;
   align-items: center;
-  left: 0;
-  bottom: 5px;
-  min-width: 120px;
-  width: 100%;
+  pointer-events: none;
 }
 
 .nav {
-  /* у админа 4 иконки (с выходом): не переносим их на вторую строку */
-  width: clamp(120px, 90%, 340px);
-  white-space: nowrap;
-  border-radius: 0.7rem;
-
-  /* без backdrop-filter: размытие поверх прокручиваемых фото сильно
-     нагружает GPU телефона */
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 8px;
+  border-radius: 999px;
   background-color: var(--color-header-bg-solid);
-  border: 2px solid var(--color-transparent);
-  box-shadow: 0 10px 32px var(--color-header-bg);
+  border: 1px solid var(--color-border-strong);
+  box-shadow: 0 12px 30px rgba(3, 7, 14, 0.52);
 }
 
-header svg {
-  width: auto;
-  height: auto;
-  transition: scale 100ms;
-}
-
-.nav a {
+.dockLink {
   position: relative;
-  padding: 0 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 36px;
+  border-radius: 999px;
   text-decoration: none;
-  color: inherit;
+  color: var(--color-text-secondary);
   cursor: pointer;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease,
+    transform 100ms ease;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.nav svg:active {
-  scale: 1.5;
+.dockLink:hover {
+  color: var(--color-text-primary);
+  background: rgba(231, 237, 246, 0.06);
 }
 
-.nav a:not(:last-child)::after {
-  content: '';
-  display: inline-block;
-  width: 1px;
-  height: 1cap;
-  background-color: var(--color-header-bg-stick);
-  position: absolute;
-  right: 0;
-  top: 50%;
-  transform: translateY(-50%);
+.dockLink:active {
+  transform: scale(0.92);
 }
 
-.activeLink svg {
+.dockLink:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.dockIcon {
+  width: 20px;
+  height: 20px;
+}
+
+.activeLink {
   color: var(--accent-1);
+  background: rgba(95, 142, 255, 0.12);
+}
+
+.activeLink .dockIcon {
   filter: drop-shadow(0 0 6px var(--color-header-active-shadow));
 }
 
-.disabledEditPath {
-  pointer-events: none;
-  cursor: default;
+/* --- Zero-Chrome кнопка наверх на главной для user --- */
+.scrollTopFab {
+  position: fixed;
+  right: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 50;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-header-bg-solid);
+  color: var(--color-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 10px 24px rgba(3, 7, 14, 0.45);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    transform 120ms ease;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.disabledEditPath svg {
-  opacity: 0.45;
+.scrollTopFab:hover {
+  border-color: var(--accent-1);
+  transform: translateY(-2px);
+}
+
+.scrollTopFab:active {
+  transform: scale(0.94);
+}
+
+.scrollTopFab:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.fabIcon {
+  width: 18px;
+  height: 18px;
+}
+
+/* --- Zero-Chrome минималистичная плашка внутри альбома для user --- */
+.albumPillWrap {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  z-index: 50;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  padding: 0 12px;
+}
+
+.albumPill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-header-bg-solid);
+  box-shadow: 0 10px 28px rgba(3, 7, 14, 0.5);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.pillIconBtn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.pillIconBtn:hover {
+  color: var(--color-text-primary);
+  background: rgba(231, 237, 246, 0.08);
+}
+
+.pillIconBtn:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 1px;
+}
+
+.pillIcon {
+  width: 16px;
+  height: 16px;
+}
+
+.pillDivider {
+  width: 1px;
+  height: 16px;
+  background: var(--color-border-strong);
+  flex: 0 0 auto;
+}
+
+.pillFilterGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.pillFilterBtn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.pillFilterBtn:hover {
+  color: var(--color-text-primary);
+}
+
+.pillFilterActive {
+  color: var(--color-text-primary);
+  background: rgba(95, 142, 255, 0.2);
+}
+
+@media (pointer: coarse) {
+  .pillIconBtn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .pillFilterBtn {
+    height: 34px;
+    padding: 0 12px;
+  }
 }

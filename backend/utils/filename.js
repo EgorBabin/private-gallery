@@ -12,6 +12,6 @@ export function sortByNumericFilename(keys) {
     return keys.slice().sort((a, b) => {
         const ai = parseIndexFromKey(a) ?? 0;
         const bi = parseIndexFromKey(b) ?? 0;
-        return ai - bi;
+        return ai - bi || String(a).localeCompare(String(b));
     });
 }

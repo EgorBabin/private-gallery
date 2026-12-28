@@ -3,6 +3,7 @@ const DEFAULT_LOGIN_REDIRECT = '/login';
 function normalizeRoles(input) {
     const list = Array.isArray(input) ? input : [input];
     return list
+        .flat()
         .map((role) =>
             String(role || '')
                 .trim()
@@ -22,8 +23,20 @@ function isApiRequest(req) {
     );
 }
 
-export default function requireRole(roles, opts = {}) {
-    const allowedRoles = normalizeRoles(roles);
+export function requireRole(...args) {
+    let opts = {};
+    let roleArgs = args;
+    if (
+        args.length > 1 &&
+        args[args.length - 1] &&
+        typeof args[args.length - 1] === 'object' &&
+        !Array.isArray(args[args.length - 1])
+    ) {
+        opts = args[args.length - 1];
+        roleArgs = args.slice(0, -1);
+    }
+
+    const allowedRoles = normalizeRoles(roleArgs);
     const redirectTo = opts.redirectTo || DEFAULT_LOGIN_REDIRECT;
 
     if (allowedRoles.length === 0) {
@@ -47,3 +60,8 @@ export default function requireRole(roles, opts = {}) {
         return res.redirect(redirectTo);
     };
 }
+
+export const requireAdmin = requireRole('admin');
+export const requireEditorOrAdmin = requireRole('admin', 'editor');
+
+export default requireRole;

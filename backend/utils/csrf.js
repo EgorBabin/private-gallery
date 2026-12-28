@@ -3,22 +3,30 @@ import crypto from 'crypto';
 // Защита от CSRF вместо заброшенного csurf:
 // - токен = HMAC(SESSION_SECRET, id сессии): ничего не хранится, отдельная
 //   cookie не нужна, после входа (regenerate) токен автоматически меняется;
-// - для изменяющих запросов дополнительно сверяется заголовок Origin.
-// Фронтенд работает как раньше: GET /api/csrf-token и заголовок X-CSRF-Token.
+// - для изменяющих запросов дополнительно проверяются Sec-Fetch-Site и Origin
+//   (fail-closed при отсутствии/некорректности FRONTEND_URL или sessionID).
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-function expectedOrigin() {
+export function getExpectedOrigin(env = process.env) {
+    const raw = String(env?.FRONTEND_URL || '').trim();
+    if (!raw) {
+        return null;
+    }
     try {
-        return new URL(String(process.env.FRONTEND_URL || '')).origin;
+        const parsed = new URL(raw);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return null;
+        }
+        return parsed.origin;
     } catch {
         return null;
     }
 }
 
-function tokenForSession(sessionId) {
+function tokenForSession(sessionId, secret = process.env.SESSION_SECRET) {
     return crypto
-        .createHmac('sha256', String(process.env.SESSION_SECRET || ''))
+        .createHmac('sha256', String(secret || ''))
         .update(`csrf:${sessionId}`)
         .digest('base64url');
 }
@@ -31,28 +39,59 @@ function safeEqual(a, b) {
 
 export function csrfTokenHandler(req, res) {
     res.set('Cache-Control', 'no-store');
-    res.json({ csrfToken: tokenForSession(req.sessionID) });
+    if (typeof req.sessionID !== 'string' || !req.sessionID.trim()) {
+        return res.status(403).json({ error: 'Invalid session' });
+    }
+    return res.json({ csrfToken: tokenForSession(req.sessionID) });
 }
 
-export function csrfProtection(req, res, next) {
-    if (SAFE_METHODS.has(req.method)) {
+export function createCsrfProtection({ env = process.env } = {}) {
+    return function csrfProtectionMiddleware(req, res, next) {
+        if (SAFE_METHODS.has(req.method)) {
+            return next();
+        }
+
+        const fetchSite = String(req.get('sec-fetch-site') || '')
+            .trim()
+            .toLowerCase();
+        if (fetchSite === 'cross-site') {
+            return res
+                .status(403)
+                .json({ error: 'Cross-site request blocked' });
+        }
+
+        const allowedOrigin = getExpectedOrigin(env);
+        if (!allowedOrigin) {
+            return res
+                .status(403)
+                .json({ error: 'Server origin is not configured' });
+        }
+
+        const origin = req.get('origin');
+        if (origin && origin !== allowedOrigin) {
+            return res.status(403).json({ error: 'Invalid origin' });
+        }
+
+        // Без пользователя в сессии изменить ничего нельзя: такие запросы дальше
+        // получат 401 от checkSession, и фронтенд отправит на страницу входа.
+        if (!req.session?.user) {
+            return next();
+        }
+
+        if (typeof req.sessionID !== 'string' || !req.sessionID.trim()) {
+            return res.status(403).json({ error: 'Invalid CSRF token' });
+        }
+
+        if (
+            !safeEqual(
+                req.get('x-csrf-token'),
+                tokenForSession(req.sessionID, env?.SESSION_SECRET),
+            )
+        ) {
+            return res.status(403).json({ error: 'Invalid CSRF token' });
+        }
         return next();
-    }
-
-    const origin = req.get('origin');
-    const allowedOrigin = expectedOrigin();
-    if (origin && allowedOrigin && origin !== allowedOrigin) {
-        return res.status(403).json({ error: 'Invalid origin' });
-    }
-
-    // Без пользователя в сессии изменить ничего нельзя: такие запросы дальше
-    // получат 401 от checkSession, и фронтенд отправит на страницу входа.
-    if (!req.session?.user) {
-        return next();
-    }
-
-    if (!safeEqual(req.get('x-csrf-token'), tokenForSession(req.sessionID))) {
-        return res.status(403).json({ error: 'Invalid CSRF token' });
-    }
-    return next();
+    };
 }
+
+export const csrfProtection = createCsrfProtection();

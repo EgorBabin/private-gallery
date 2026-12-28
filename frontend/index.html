@@ -14,17 +14,26 @@
       href="/favicon.light.svg"
       media="(prefers-color-scheme: dark)"
     />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0f1113" />
+    <meta name="theme-color" content="#0d131c" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="%VITE_APP_NAME%" />
     <meta name="robots" content="noindex, nofollow, noarchive" />
-    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta name="referrer" content="no-referrer" />
 
-    <meta property="og:title" content="%VITE_NAME%" />
+    <meta property="og:title" content="%VITE_APP_NAME%" />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="%VITE_PROTOCOL%%VITE_DOMAIN%/" />
-    <meta property="og:image" content="/favicon.light.svg" />
-    <title> </title>
+    <meta property="og:image" content="/icon-512.png" />
+    <title>%VITE_APP_NAME%</title>
   </head>
   <body>
     <div id="root"></div>

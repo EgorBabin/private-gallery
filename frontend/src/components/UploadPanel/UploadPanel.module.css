@@ -1,0 +1,561 @@
+.wrap {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+  /* корневой шрифт проекта 2rem (32px), поэтому здесь размеры в px */
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.hiddenInput {
+  display: none;
+}
+
+/* Живая «таблетка спокойствия» состояния сервера */
+.healthPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-overlay-soft);
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.healthDot {
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.healthText {
+  overflow-wrap: anywhere;
+}
+
+.healthIdle {
+  border-color: rgba(94, 178, 174, 0.32);
+}
+
+.healthIdle .healthDot {
+  color: var(--color-success);
+}
+
+.healthBusy {
+  border-color: rgba(215, 172, 98, 0.36);
+}
+
+.healthBusy .healthDot {
+  color: var(--color-warning);
+}
+
+.healthLowDisk {
+  border-color: rgba(240, 138, 138, 0.45);
+  color: var(--color-text-primary);
+}
+
+.healthLowDisk .healthDot {
+  color: var(--color-text-danger);
+}
+
+.dropzone {
+  min-height: 124px;
+  padding: 18px 14px;
+  border: 2px dashed var(--color-upload-dropzone-border);
+  border-radius: 12px;
+  background: var(--color-background-overlay-soft);
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 6px;
+  text-align: center;
+  cursor: pointer;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
+}
+
+.dropzone:hover,
+.dropzone:focus-visible {
+  border-color: var(--accent-1);
+  outline: none;
+}
+
+.dropzoneActive {
+  border-color: var(--accent-2);
+  background: rgba(94, 178, 174, 0.08);
+}
+
+.dropzoneDisabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.dropzone .dropzoneIcon {
+  color: var(--accent-1);
+  width: 22px;
+  height: 22px;
+}
+
+.dropzoneTitle {
+  font-size: 15px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.dropzoneHint {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-secondary);
+}
+
+/* Панель счётчика отбора и EXIF-сортировки */
+.queueToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.curatedPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-overlay-soft);
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.wrap button.sortToggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.3;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    color 140ms ease,
+    background-color 140ms ease;
+}
+
+.wrap button.sortToggle svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.wrap button.sortToggle:hover:not(:disabled) {
+  border-color: var(--accent-1);
+  color: var(--color-text-primary);
+}
+
+.wrap button.sortToggleActive {
+  border-color: rgba(95, 142, 255, 0.52);
+  background: rgba(95, 142, 255, 0.14);
+  color: var(--color-text-primary);
+}
+
+/* Баннер найденных дублей */
+.duplicateBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(215, 172, 98, 0.36);
+  background: rgba(215, 172, 98, 0.08);
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-primary);
+}
+
+.duplicateBannerInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--color-warning);
+  font-weight: 500;
+}
+
+.duplicateBannerInfo svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.wrap button.duplicateRemoveBtn {
+  appearance: none;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(215, 172, 98, 0.45);
+  background: rgba(215, 172, 98, 0.16);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  line-height: 1.2;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wrap button.duplicateRemoveBtn:hover:not(:disabled) {
+  background: rgba(215, 172, 98, 0.26);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-overlay-soft);
+  transition: opacity 150ms ease;
+}
+
+.cardWarn {
+  border-color: var(--color-warning);
+}
+
+.cardDuplicate {
+  border-color: rgba(215, 172, 98, 0.45);
+}
+
+.cardSkipped {
+  opacity: 0.68;
+}
+
+.previewWrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: var(--color-background-surface-soft);
+  overflow: hidden;
+}
+
+.previewMedia {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 14px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--color-text-secondary);
+}
+
+.placeholder svg {
+  width: 22px;
+  height: 22px;
+}
+
+.wrap button.removeButton {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-overlay-strong);
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.wrap button.removeButton svg {
+  width: 14px;
+  height: 14px;
+}
+
+.videoBadge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.2;
+  font-weight: 600;
+  background: var(--color-background-overlay-strong);
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.videoBadge svg {
+  width: 12px;
+  height: 12px;
+}
+
+.duplicateBadge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 2;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 600;
+  background: rgba(20, 28, 41, 0.88);
+  color: var(--color-warning);
+  border: 1px solid rgba(215, 172, 98, 0.52);
+}
+
+.meta {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+}
+
+.nameRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.fileName {
+  font-size: 13px;
+  line-height: 1.3;
+  color: var(--color-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.fileSize {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.duplicateRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.duplicateState {
+  color: var(--color-warning);
+}
+
+.wrap button.duplicateToggleBtn {
+  appearance: none;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  font-size: 11px;
+  line-height: 1.25;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.wrap button.duplicateToggleBtn:hover:not(:disabled) {
+  border-color: var(--color-warning);
+}
+
+.warnText {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-warning);
+}
+
+.coverControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--color-border);
+}
+
+.coverStateAuto,
+.coverStateCustom {
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.coverStateAuto {
+  color: var(--color-text-secondary);
+}
+
+.coverStateCustom {
+  color: var(--accent-2);
+  font-weight: 600;
+}
+
+.coverButtons {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wrap button.coverBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.2;
+  font-weight: 500;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.wrap button.coverBtn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.wrap button.coverBtn:hover:not(:disabled) {
+  border-color: var(--accent-1);
+}
+
+.notifyRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.notifyCheckbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent-2);
+  cursor: pointer;
+}
+
+.notifyCheckbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.uploadingHint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+}
+
+.uploadButton {
+  min-width: 140px;
+  padding: 9px 16px;
+  border-radius: 10px;
+  border: 0;
+  background: linear-gradient(180deg, var(--accent-1), var(--accent-1-strong));
+  color: var(--color-text-primary);
+  font-size: 14px;
+  line-height: 1.25;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.uploadButton:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wrap button.secondaryButton {
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-size: 14px;
+  line-height: 1.25;
+  font-weight: 500;
+  color: var(--color-text-primary);
+  background: var(--color-background-surface);
+  border: 1px solid var(--color-border-strong);
+  cursor: pointer;
+}
+
+.wrap button.secondaryButton:hover:not(:disabled) {
+  border-color: var(--accent-1);
+}
+
+.wrap button.secondaryButton:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (max-width: 600px) {
+  .grid {
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  }
+}
+
+@media (pointer: coarse) {
+  .wrap button.removeButton {
+    width: 34px;
+    height: 34px;
+  }
+}

@@ -1,13 +1,23 @@
-# Контекст сборки caddy (корень репозитория): нужны только frontend и caddy.
-# .env не нужен: публичные VITE_* передаются через build args
+# Build context for caddy (repository root): only frontend and caddy are needed.
+# Secrets in .env are never copied into the image; public VITE_* values pass via build args.
 .git
 .env
 .env.*
+**/.env
+**/.env.*
 **/node_modules
 **/dist
+**/dist-ssr
 **/*.log
+**/*.pem
+**/*.key
+.vscode
+.idea
+backups
 backend
 db
-frontend/img
+docs
+scripts
+frontend/test
 README*.md
 LICENSE

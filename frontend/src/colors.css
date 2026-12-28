@@ -2,8 +2,8 @@
   /* Typography */
   --color-text-primary: #e7edf6;
   --color-text-secondary: #aab6c8;
-  --color-text-placeholder: rgba(231, 237, 246, 0.58);
-  --color-text-muted: #8692a5;
+  --color-text-placeholder: rgba(231, 237, 246, 0.62);
+  --color-text-muted: #9aa7ba;
   --color-text-inverse: #121926;
   --color-text-danger: #f08a8a;
   --color-transparent: transparent;
@@ -16,7 +16,6 @@
   --color-background-input: #101823;
   --color-background-overlay-strong: rgba(6, 10, 16, 0.78);
   --color-background-overlay-soft: rgba(6, 10, 16, 0.38);
-  --color-background-overlay-strong: rgba(6, 10, 16, 0.6);
   --color-background-overlay-hover: rgba(10, 15, 23, 0.18);
 
   /* Borders and dividers */
@@ -26,7 +25,7 @@
 
   /* Accent */
   --accent-1: #5f8eff;
-  --accent-1-strong: #4a78e6;
+  --accent-1-strong: #2f59c8;
   --accent-2: #5eb2ae;
   --muted: var(--color-text-muted);
 
@@ -104,7 +103,11 @@
 
   /* Upload */
   --color-upload-dropzone-border: rgba(231, 237, 246, 0.14);
+}
 
+/* Более высокая специфичность (html:root), чтобы runtime __insertCSS из Sileo
+   не перезаписывал токены состояний при подключении модуля */
+html:root {
   /* Sileo notifications */
   --sileo-state-success: var(--color-success);
   --sileo-state-loading: var(--color-text-secondary);
@@ -112,4 +115,16 @@
   --sileo-state-warning: var(--color-warning);
   --sileo-state-info: var(--accent-1);
   --sileo-state-action: var(--accent-1-strong);
+  --color-sileo-progress-strong: rgba(16, 23, 34, 0.92);
+  --color-sileo-progress-text: rgba(16, 23, 34, 0.76);
+  --color-sileo-progress-track: rgba(16, 23, 34, 0.14);
+  --color-sileo-progress-retry: #8f5900;
+  --color-sileo-progress-hint: rgba(16, 23, 34, 0.72);
+  --color-sileo-safe-bg: rgba(16, 185, 129, 0.12);
+  --color-sileo-safe-border: rgba(16, 185, 129, 0.3);
+  --color-sileo-safe-text: #0b5d44;
+  --color-sileo-safe-icon: #059669;
+  --color-sileo-safe-title: #065f46;
+  --color-sileo-safe-fill-start: #059669;
+  --color-sileo-safe-fill-end: #34d399;
 }

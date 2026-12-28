@@ -1,6 +1,20 @@
 .btn {
   padding: 10px 20px;
-  border: none;
+  border: 1px solid var(--color-border-strong);
   border-radius: 8px;
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
   cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
 }

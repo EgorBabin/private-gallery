@@ -28,8 +28,27 @@
 }
 
 html {
-  scroll-behavior: smooth;
   max-width: 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+:where(
+  button,
+  a,
+  [role='button'],
+  [role='checkbox'],
+  [role='switch'],
+  input,
+  select,
+  textarea
+):focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
 }
 
 body {
@@ -60,7 +79,9 @@ body {
   min-height: 100dvh;
 }
 
-svg {
+svg:where(:not([data-sileo-svg])) {
+  height: 1em;
+  width: 1em;
   height: 1cap;
   width: 1cap;
 }
@@ -78,48 +99,279 @@ h6 {
   max-width: 100%;
 }
 
-[data-sileo-toast] {
-  --sileo-width: min(94vw, 380px);
+/* Sileo 0.1.6 инжектит <style> в конец <head> с базовой специфичностью
+   ([data-sileo-*]) и размерами в rem под 16px. Так как :root { font-size: 2rem }
+   (32px), переопределяем все геометрии в px с повышенной специфичностью
+   (section[data-sileo-viewport] ...), сохраняя нативную ширину SVG 350px. */
+
+section[data-sileo-viewport] {
+  z-index: 10100;
+  gap: 12px;
+  padding: 12px;
+  max-width: calc(100vw - 24px);
+}
+
+section[data-sileo-viewport][data-position^='top']
+  [data-sileo-toast]:not([data-ready='true']) {
+  margin-bottom: calc(-1 * (var(--sileo-height) + 12px));
+}
+
+section[data-sileo-viewport][data-position^='bottom']
+  [data-sileo-toast]:not([data-ready='true']) {
+  margin-top: calc(-1 * (var(--sileo-height) + 12px));
+}
+
+section[data-sileo-viewport] [data-sileo-toast] {
+  --sileo-width: 350px;
   filter: drop-shadow(0 16px 34px rgba(3, 8, 14, 0.62));
 }
 
-[data-sileo-viewport] {
-  z-index: 1200;
-}
-
-[data-sileo-viewport] svg {
+/* Не сбрасываем width/height у [data-sileo-svg] в auto, иначе на экранах <374px
+   пропорциональное сжатие SVG обрезает высоту раскрытого тоста. */
+section[data-sileo-viewport] svg:not([data-sileo-svg]) {
   width: auto;
   height: auto;
 }
 
-[data-sileo-svg] {
-  width: 100% !important;
-  height: 100% !important;
+section[data-sileo-viewport] [data-sileo-svg] {
+  max-width: none;
   display: block;
 }
 
-[data-sileo-badge] > svg {
+@media (max-width: 373px) {
+  section[data-sileo-viewport] {
+    padding: 8px 4px;
+    max-width: 100vw;
+  }
+}
+
+@media (max-width: 357px) {
+  section[data-sileo-viewport][data-position='top-center'] {
+    transform: translateX(-50%) scale(0.88);
+    transform-origin: top center;
+  }
+}
+
+section[data-sileo-viewport] [data-sileo-header] {
+  padding: 8px;
+}
+
+section[data-sileo-viewport] [data-sileo-header-inner] {
+  gap: 8px;
+}
+
+section[data-sileo-viewport] [data-sileo-badge] > svg {
   width: 18px;
   height: 18px;
 }
 
-[data-sileo-pill],
-[data-sileo-body] {
+section[data-sileo-viewport] [data-sileo-title] {
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 600;
+  text-transform: none;
+}
+
+section[data-sileo-viewport] [data-sileo-description] {
+  padding: 12px 14px 14px;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+section[data-sileo-viewport] [data-sileo-button] {
+  height: 28px;
+  padding: 0 12px;
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+section[data-sileo-viewport] [data-sileo-pill],
+section[data-sileo-viewport] [data-sileo-body] {
   stroke-width: 1;
 }
 
-.sileoToastTitle {
-  font-size: 0.66rem;
+section[data-sileo-viewport] .sileoToastTitle {
+  font-size: 13px;
+  line-height: 16px;
   font-weight: 600;
   letter-spacing: 0.01em;
 }
 
-.sileoToastDescription {
-  font-size: 0.6rem;
-  line-height: 1.25;
+section[data-sileo-viewport] .sileoToastDescription {
+  font-size: 13px;
+  line-height: 18px;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.sileoProgressTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.sileoProgressTitleSep {
+  opacity: 0.55;
+}
+
+.sileoProgressTitlePct {
+  display: inline-block;
+  min-width: 3.5ch;
+  text-align: right;
+  font-weight: 700;
+}
+
+.sileoProgressMiniTrack {
+  position: relative;
+  display: inline-block;
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--color-sileo-progress-track);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.sileoProgressMiniFill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-1), var(--accent-2));
+  transform-origin: left center;
+  transition: transform 140ms linear;
+  will-change: transform;
+}
+
+.sileoProgressBody {
+  display: grid;
+  gap: 6px;
+  color: var(--color-sileo-progress-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.sileoProgressRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sileoProgressDetail {
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--color-sileo-progress-strong);
+}
+
+.sileoProgressFile {
+  font-size: 12px;
+  line-height: 16px;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sileoProgressMeta,
+.sileoProgressPercent {
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+.sileoProgressPercent {
+  font-weight: 700;
+  color: var(--color-sileo-progress-strong);
+}
+
+.sileoProgressRetry {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--color-sileo-progress-retry);
+}
+
+.sileoProgressHint {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-sileo-progress-hint);
+  margin-top: 2px;
+}
+
+.sileoProgressSafeBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  margin-top: 2px;
+  border-radius: 8px;
+  background: var(--color-sileo-safe-bg);
+  border: 1px solid var(--color-sileo-safe-border);
+  color: var(--color-sileo-safe-text);
+  font-size: 11.5px;
+  line-height: 15.5px;
+  font-weight: 500;
+}
+
+.sileoProgressSafeIcon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--color-sileo-safe-icon);
+}
+
+.sileoProgressTitleSafe {
+  color: var(--color-sileo-safe-title);
+}
+
+.sileoProgressMiniFillSafe,
+.sileoProgressFillSafe {
+  background: linear-gradient(
+    90deg,
+    var(--color-sileo-safe-fill-start),
+    var(--color-sileo-safe-fill-end)
+  );
+}
+
+.sileoProgressTrack {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-sileo-progress-track);
+  overflow: hidden;
+}
+
+.sileoProgressFill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-1), var(--accent-2));
+  transform-origin: left center;
+  transition: transform 140ms linear;
+  will-change: transform;
+}
+
+.sileoProgressFillIndeterminate {
+  width: 38%;
+  transition: none;
+  animation: sileo-progress-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes sileo-progress-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
 }
 
 .sileoSpin {
@@ -129,5 +381,21 @@ h6 {
 @keyframes sileo-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .sileoProgressMiniFill,
+  .sileoProgressFill {
+    transition: none;
+  }
+
+  .sileoProgressFillIndeterminate,
+  .sileoSpin {
+    animation: none;
   }
 }

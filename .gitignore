@@ -1,8 +1,18 @@
 .env
+.env.*
+!.env.example
 
-# SSL
+# Backups & database dumps
+backups/
+*.sql
+!/db/init/*.sql
+*.sql.gz
+
+# SSL / keys
 cert.pem
 key.pem
+*.pem
+*.key
 
 # FRONTEND
 

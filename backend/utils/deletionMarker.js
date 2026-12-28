@@ -13,6 +13,14 @@ const SOFT_DELETE_RETENTION_DAYS =
         ? rawRetentionDays
         : RETENTION_DAYS_DEFAULT;
 
+function isLegacyGenericDeleteMarkerEnabled() {
+    return (
+        String(process.env.GALLERY_ALLOW_LEGACY_GENERIC_DELETE_MARKER || '')
+            .trim()
+            .toLowerCase() === 'true'
+    );
+}
+
 function toUtcDateStart(inputDate) {
     const date = inputDate instanceof Date ? inputDate : new Date(inputDate);
     return new Date(
@@ -141,6 +149,10 @@ export function parseSoftDeleteBase(baseName) {
         };
     }
 
+    if (!isLegacyGenericDeleteMarkerEnabled()) {
+        return null;
+    }
+
     const genericLegacyMatch = cleanBase.match(
         SOFT_DELETE_BASE_RE_LEGACY_GENERIC,
     );
@@ -186,7 +198,7 @@ export function buildSoftDeletedBase(originalBaseName, opts = {}) {
 
     const deleteCreatedAt = opts.createdAt
         ? toUtcDateEnd(opts.createdAt)
-        : computeSoftDeleteCreatedDate(new Date(), opts.retentionDays);
+        : computeSoftDeleteCreatedDate(new Date());
     return `${SOFT_DELETE_PREFIX}${cleanBase}${SOFT_DELETE_CREATED_TAG}${formatDateToken(deleteCreatedAt)}`;
 }
 

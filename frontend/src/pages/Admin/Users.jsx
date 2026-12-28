@@ -1,13 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bell, BellOff, Globe } from 'lucide-react';
 import styles from './Admin.module.css';
 import AdminNav from './AdminNav';
+import AccountMenu from '@/components/AccountMenu/AccountMenu';
 import { useTitle } from '@/hooks/useTitle';
 import { useCsrfFetch } from '@/hooks/useCsrfFetch';
 import { useCheckSession } from '@/hooks/useCheckSession';
 import { useUnsavedGuard } from '@/hooks/useUnsavedGuard';
 import { useVibration } from '@/hooks/useVibration';
+import { applyAppConfig, translate, useI18n } from '@/i18n';
 import { parseApiResponse } from '@/utils/apiResponse';
 import { notify, notifyError } from '@/utils/notifications';
+
+const ROLE_KEYS = {
+  user: 'roles.user',
+  editor: 'roles.editor',
+  admin: 'roles.admin',
+};
+
+function roleBadgeClass(role) {
+  if (role === 'admin') return `${styles.badge} ${styles.badgeAccent}`;
+  if (role === 'editor') return `${styles.badge} ${styles.badgeEditor}`;
+  return styles.badge;
+}
 
 // Правки копятся в черновике и уходят на сервер только по кнопке
 // «Сохранить», поэтому сервер не проверяет недописанные значения.
@@ -60,7 +75,11 @@ function buildPatch(user, draft) {
 }
 
 export default function UsersPage() {
-  useTitle('Пользователи');
+  const { lang, appName, t, tp, setLanguageLocal } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  useTitle(t('admin.usersTitle'));
   const csrfFetch = useCsrfFetch();
   const vibrate = useVibration();
   const { user: currentUser } = useCheckSession();
@@ -70,8 +89,23 @@ export default function UsersPage() {
   const [rowErrors, setRowErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingLang, setSavingLang] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [adding, setAdding] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
+  const fetchAbortRef = useRef(null);
+  const fetchRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      fetchAbortRef.current?.abort();
+      fetchAbortRef.current = null;
+    };
+  }, []);
 
   const patches = useMemo(() => {
     const result = {};
@@ -91,31 +125,103 @@ export default function UsersPage() {
   useUnsavedGuard(dirtyCount > 0 || formDirty);
 
   const fetchUsers = useCallback(async () => {
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const requestId = ++fetchRequestIdRef.current;
     setLoading(true);
     try {
-      const res = await csrfFetch('/api/users');
+      const res = await csrfFetch('/api/users', { signal: controller.signal });
       const { data } = await parseApiResponse(
         res,
-        'Не удалось загрузить пользователей',
+        tRef.current('admin.loadUsersError'),
       );
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== fetchRequestIdRef.current
+      ) {
+        return;
+      }
       setUsers(Array.isArray(data?.users) ? data.users : []);
     } catch (e) {
+      if (
+        e?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        requestId !== fetchRequestIdRef.current
+      ) {
+        return;
+      }
       vibrate('false');
-      notifyError(e, 'Не удалось загрузить пользователей');
+      notifyError(e, tRef.current('admin.loadUsersError'));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === fetchRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [csrfFetch, vibrate]);
 
   useEffect(() => {
-    fetchUsers();
+    void fetchUsers();
   }, [fetchUsers]);
+
+  const handleLanguageChange = async (nextLang) => {
+    if (savingLang || nextLang === lang) return;
+    setSavingLang(true);
+    try {
+      const res = await csrfFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ language: nextLang }),
+      });
+      const { data } = await parseApiResponse(
+        res,
+        t('admin.settingsSaveError'),
+      );
+      if (!mountedRef.current) return;
+      const resolvedLang = data?.language === 'en' ? 'en' : nextLang;
+      if (data?.appName !== undefined || data?.appShortName !== undefined) {
+        applyAppConfig({
+          language: resolvedLang,
+          ...(data?.appName !== undefined ? { appName: data.appName } : {}),
+          ...(data?.appShortName !== undefined
+            ? { appShortName: data.appShortName }
+            : {}),
+        });
+      } else {
+        setLanguageLocal(resolvedLang);
+      }
+      vibrate('click');
+      notify({
+        status: 'success',
+        title: translate(resolvedLang, 'admin.settingsSaved'),
+        message: translate(
+          resolvedLang,
+          resolvedLang === 'en' ? 'admin.langEn' : 'admin.langRu',
+        ),
+      });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      vibrate('false');
+      notifyError(e, t('admin.settingsSaveError'));
+    } finally {
+      if (mountedRef.current) {
+        setSavingLang(false);
+      }
+    }
+  };
 
   const updateDraft = (user, field, value) => {
     setDrafts((prev) => ({
       ...prev,
       [user.id]: { ...(prev[user.id] || toDraft(user)), [field]: value },
     }));
+    setRowErrors((prev) => {
+      if (!(user.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[user.id];
+      return next;
+    });
   };
 
   const handleSave = async () => {
@@ -133,11 +239,25 @@ export default function UsersPage() {
         });
         const { data } = await parseApiResponse(
           res,
-          'Не удалось обновить пользователя',
+          tRef.current('admin.updateUserError'),
         );
+        if (!mountedRef.current) return;
         const updated = data?.user;
         setUsers((prev) =>
-          prev.map((u) => (String(u.id) === id && updated ? updated : u)),
+          prev.map((u) => {
+            if (String(u.id) !== id || !updated) return u;
+            const isDeactivated = updated.is_active === false;
+            return {
+              ...u,
+              ...updated,
+              pushDevices: isDeactivated
+                ? 0
+                : (updated.pushDevices ?? u.pushDevices ?? 0),
+              pushPlatforms: isDeactivated
+                ? []
+                : (updated.pushPlatforms ?? u.pushPlatforms ?? []),
+            };
+          }),
         );
         setDrafts((prev) => {
           const next = { ...prev };
@@ -146,10 +266,11 @@ export default function UsersPage() {
         });
         saved += 1;
       } catch (e) {
-        errors[id] = e?.message || 'Не удалось сохранить';
+        errors[id] = e?.message || tRef.current('admin.saveRowError');
       }
     }
 
+    if (!mountedRef.current) return;
     setRowErrors(errors);
     setSaving(false);
     const failed = Object.keys(errors).length;
@@ -157,18 +278,18 @@ export default function UsersPage() {
       vibrate('click');
       notify({
         status: 'success',
-        title: 'Сохранено',
+        title: tRef.current('common.saved'),
         message:
           saved === 1
-            ? 'Изменения пользователя сохранены'
-            : `Сохранено пользователей: ${saved}`,
+            ? tRef.current('admin.userSavedOne')
+            : tRef.current('admin.usersSavedMany', { count: saved }),
       });
     } else {
       vibrate('warn');
       notify({
         status: 'warning',
-        title: 'Сохранено не всё',
-        message: `Сохранено: ${saved}, с ошибками: ${failed}. Причина указана у пользователя.`,
+        title: tRef.current('admin.partialSaveTitle'),
+        message: tRef.current('admin.partialSaveMessage', { saved, failed }),
       });
     }
   };
@@ -179,57 +300,107 @@ export default function UsersPage() {
   };
 
   async function handleDelete(user) {
-    if (!window.confirm(`Удалить пользователя ${user.username}?`)) return;
+    if (deletingId !== null) return;
+    setDeletingId(user.id);
     try {
       const res = await csrfFetch(`/api/users/${user.id}`, {
         method: 'DELETE',
       });
-      const { message, status } = await parseApiResponse(
+      const { status } = await parseApiResponse(
         res,
-        'Не удалось удалить пользователя',
+        tRef.current('admin.deleteUserError'),
       );
+      if (!mountedRef.current) return;
       setUsers((prev) => prev.filter((u) => u.id !== user.id));
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[user.id];
         return next;
       });
-      notify({ status, message: message || 'Пользователь удалён' });
+      setRowErrors((prev) => {
+        if (!(user.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[user.id];
+        return next;
+      });
+      setConfirmDeleteId(null);
+      notify({ status, message: tRef.current('admin.userDeleted') });
     } catch (e) {
+      if (!mountedRef.current) return;
       vibrate('false');
-      notifyError(e, 'Не удалось удалить пользователя');
+      notifyError(e, tRef.current('admin.deleteUserError'));
+    } finally {
+      if (mountedRef.current) {
+        setDeletingId(null);
+      }
     }
   }
 
   async function handleAdd(e) {
     e.preventDefault();
     if (adding) return;
+
+    const trimmedUsername = form.username.trim();
+    const emails = splitEmails(form.emailText);
+    const trimmedTelegramId = form.telegramID.trim();
+    const emailInvalid = emails.some(
+      (addr) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr),
+    );
+    const telegramInvalid =
+      trimmedTelegramId.length > 0 && !/^\d{1,20}$/.test(trimmedTelegramId);
+
+    if (!trimmedUsername || emailInvalid || telegramInvalid) {
+      vibrate('warn');
+      notify({
+        status: 'warning',
+        message: tRef.current('admin.createUserError'),
+      });
+      return;
+    }
+
     setAdding(true);
     try {
       const res = await csrfFetch('/api/users', {
         method: 'POST',
         body: JSON.stringify({
-          username: form.username.trim(),
-          email: splitEmails(form.emailText),
-          telegramID: form.telegramID.trim(),
+          username: trimmedUsername,
+          email: emails,
+          telegramID: trimmedTelegramId,
           role: form.role,
         }),
       });
-      const { data, message, status } = await parseApiResponse(
+      const { data, status } = await parseApiResponse(
         res,
-        'Не удалось создать пользователя',
+        tRef.current('admin.createUserError'),
       );
-      if (data?.user) setUsers((prev) => [...prev, data.user]);
+      if (!mountedRef.current) return;
+      if (data?.user) {
+        setUsers((prev) => [
+          ...prev,
+          {
+            ...data.user,
+            pushDevices: Number(data.user.pushDevices) || 0,
+            pushPlatforms: Array.isArray(data.user.pushPlatforms)
+              ? data.user.pushPlatforms
+              : [],
+          },
+        ]);
+      }
       setForm(EMPTY_FORM);
       notify({
         status,
-        message: message || `Пользователь ${form.username} создан`,
+        message: tRef.current('admin.userCreated', {
+          username: data?.user?.username || trimmedUsername,
+        }),
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       vibrate('warn');
-      notifyError(err, 'Не удалось создать пользователя');
+      notifyError(err, tRef.current('admin.createUserError'));
     } finally {
-      setAdding(false);
+      if (mountedRef.current) {
+        setAdding(false);
+      }
     }
   }
 
@@ -241,17 +412,66 @@ export default function UsersPage() {
   return (
     <div className={styles.page}>
       <AdminNav />
-      <h1 className={styles.title}>Пользователи</h1>
+
+      <section
+        className={styles.settingsCard}
+        aria-labelledby="gallery-settings-title"
+      >
+        <div className={styles.settingsHeader}>
+          <h2 id="gallery-settings-title" className={styles.settingsTitle}>
+            <Globe className={styles.settingsIcon} aria-hidden="true" />
+            <span>{t('admin.settingsTitle')}</span>
+          </h2>
+          <div className={styles.envMeta}>
+            <span className={styles.envMetaLabel}>
+              {t('admin.appNameEnvLabel')}:
+            </span>
+            <span className={styles.envMetaValue}>{appName}</span>
+          </div>
+        </div>
+
+        <div className={styles.settingsRow}>
+          <span className={styles.settingsLabel}>
+            {t('admin.languageLabel')}
+          </span>
+          <div
+            className={styles.segmented}
+            role="group"
+            aria-label={t('admin.languageLabel')}
+          >
+            <button
+              type="button"
+              className={`${styles.segmentBtn} ${lang === 'ru' ? styles.segmentBtnActive : ''}`}
+              aria-pressed={lang === 'ru'}
+              disabled={savingLang}
+              onClick={() => handleLanguageChange('ru')}
+            >
+              {t('admin.langRu')}
+            </button>
+            <button
+              type="button"
+              className={`${styles.segmentBtn} ${lang === 'en' ? styles.segmentBtnActive : ''}`}
+              aria-pressed={lang === 'en'}
+              disabled={savingLang}
+              onClick={() => handleLanguageChange('en')}
+            >
+              {t('admin.langEn')}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <h1 className={styles.title}>{t('admin.usersTitle')}</h1>
 
       <div
         className={`${styles.saveBar} ${dirtyCount > 0 ? styles.saveBarDirty : ''}`}
       >
         <span className={styles.saveBarText}>
           {saving
-            ? 'Сохраняем…'
+            ? t('common.saving')
             : dirtyCount > 0
-              ? `Несохранённые изменения: ${dirtyCount}`
-              : 'Все изменения сохранены'}
+              ? t('admin.unsavedChanges', { count: dirtyCount })
+              : t('admin.allChangesSaved')}
         </span>
         <div className={styles.actions}>
           <button
@@ -260,7 +480,7 @@ export default function UsersPage() {
             onClick={handleDiscard}
             disabled={dirtyCount === 0 || saving}
           >
-            Отменить
+            {t('common.cancelAction')}
           </button>
           <button
             type="button"
@@ -268,13 +488,13 @@ export default function UsersPage() {
             onClick={handleSave}
             disabled={dirtyCount === 0 || saving}
           >
-            Сохранить
+            {t('common.save')}
           </button>
         </div>
       </div>
 
       {loading ? (
-        <p className={styles.empty}>Загрузка…</p>
+        <p className={styles.empty}>{t('common.loading')}</p>
       ) : (
         <div className={styles.cards}>
           {users.map((user) => {
@@ -282,6 +502,18 @@ export default function UsersPage() {
             const patch = patches[user.id];
             const error = rowErrors[user.id];
             const isSelf = Number(currentUser?.id) === Number(user.id);
+            const pushDevices = Number(user.pushDevices) || 0;
+            const pushPlatforms = Array.isArray(user.pushPlatforms)
+              ? user.pushPlatforms.filter(Boolean)
+              : [];
+            const pushPlatformsText = pushPlatforms.join(', ');
+            const pushBadgeTitle =
+              pushDevices > 0
+                ? `${t('admin.notificationsLabel')}: ${tp('admin.devicesCount', pushDevices)}${pushPlatformsText ? ` (${pushPlatformsText})` : ''}`
+                : `${t('admin.notificationsLabel')}: ${t('admin.notificationsOff')}`;
+            const roleLabel = ROLE_KEYS[draft.role]
+              ? t(ROLE_KEYS[draft.role])
+              : draft.role;
             const cardClass = [
               styles.card,
               patch ? styles.cardDirty : '',
@@ -296,75 +528,105 @@ export default function UsersPage() {
                     #{user.id} {user.username}
                   </span>
                   <div className={styles.badges}>
+                    <span className={roleBadgeClass(draft.role)}>
+                      {roleLabel}
+                    </span>
+                    {pushDevices > 0 ? (
+                      <span
+                        className={`${styles.badge} ${styles.badgeOk}`}
+                        title={pushBadgeTitle}
+                      >
+                        <Bell className={styles.badgeIcon} aria-hidden="true" />
+                        <span>
+                          {pushDevices}
+                          {pushPlatformsText ? ` · ${pushPlatformsText}` : ''}
+                        </span>
+                      </span>
+                    ) : (
+                      <span
+                        className={`${styles.badge} ${styles.badgeMuted}`}
+                        title={pushBadgeTitle}
+                      >
+                        <BellOff
+                          className={styles.badgeIcon}
+                          aria-hidden="true"
+                        />
+                        <span>{t('admin.pushOffBadge')}</span>
+                      </span>
+                    )}
                     {isSelf && (
                       <span className={`${styles.badge} ${styles.badgeAccent}`}>
-                        это вы
+                        {t('admin.badgeYou')}
                       </span>
                     )}
                     {patch && (
                       <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                        изменён
+                        {t('admin.badgeChanged')}
                       </span>
                     )}
                   </div>
                 </div>
 
                 <label className={fieldClass(patch, 'username')}>
-                  Имя
+                  {t('admin.fieldName')}
                   <input
                     className={styles.input}
                     value={draft.username}
+                    disabled={saving}
                     onChange={(e) =>
                       updateDraft(user, 'username', e.target.value)
                     }
                   />
                 </label>
                 <label className={fieldClass(patch, 'email')}>
-                  Email (через запятую: Google, Яндекс)
+                  {t('admin.fieldEmailHint')}
                   <input
                     className={styles.input}
                     inputMode="email"
                     value={draft.emailText}
+                    disabled={saving}
                     onChange={(e) =>
                       updateDraft(user, 'emailText', e.target.value)
                     }
                   />
                 </label>
                 <label className={fieldClass(patch, 'telegramID')}>
-                  Telegram ID
+                  {t('admin.fieldTelegramId')}
                   <input
                     className={styles.input}
                     inputMode="numeric"
                     value={draft.telegramID}
+                    disabled={saving}
                     onChange={(e) =>
                       updateDraft(user, 'telegramID', e.target.value)
                     }
                   />
                 </label>
                 <label className={fieldClass(patch, 'role')}>
-                  Роль
+                  {t('admin.fieldRole')}
                   <select
                     className={styles.select}
                     value={draft.role}
-                    disabled={isSelf}
+                    disabled={isSelf || saving}
                     onChange={(e) => updateDraft(user, 'role', e.target.value)}
                   >
-                    <option value="user">user</option>
-                    <option value="admin">admin</option>
+                    <option value="user">{t('roles.userWithCode')}</option>
+                    <option value="editor">{t('roles.editorWithCode')}</option>
+                    <option value="admin">{t('roles.adminWithCode')}</option>
                   </select>
                 </label>
                 <label className={fieldClass(patch, 'is_active')}>
-                  Доступ
+                  {t('admin.fieldAccess')}
                   <select
                     className={styles.select}
                     value={draft.isActive ? 'on' : 'off'}
-                    disabled={isSelf}
+                    disabled={isSelf || saving}
                     onChange={(e) =>
                       updateDraft(user, 'isActive', e.target.value === 'on')
                     }
                   >
-                    <option value="on">может входить</option>
-                    <option value="off">отключён</option>
+                    <option value="on">{t('admin.accessActive')}</option>
+                    <option value="off">{t('admin.accessDisabled')}</option>
                   </select>
                 </label>
 
@@ -372,13 +634,44 @@ export default function UsersPage() {
 
                 {!isSelf && (
                   <div className={styles.actions}>
-                    <button
-                      type="button"
-                      className={`${styles.button} ${styles.buttonDanger}`}
-                      onClick={() => handleDelete(user)}
-                    >
-                      Удалить
-                    </button>
+                    {confirmDeleteId === user.id ? (
+                      <div className={styles.inlineConfirm} role="group">
+                        <span className={styles.inlineConfirmText}>
+                          {t('admin.confirmDeletePrompt', {
+                            username: user.username,
+                          })}
+                        </span>
+                        <div className={styles.inlineConfirmBtns}>
+                          <button
+                            type="button"
+                            className={`${styles.button} ${styles.buttonSm}`}
+                            onClick={() => setConfirmDeleteId(null)}
+                            disabled={deletingId === user.id}
+                          >
+                            {t('common.cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            className={`${styles.button} ${styles.buttonDanger} ${styles.buttonSm}`}
+                            onClick={() => handleDelete(user)}
+                            disabled={deletingId === user.id}
+                          >
+                            {deletingId === user.id
+                              ? t('admin.deleting')
+                              : t('common.delete')}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`${styles.button} ${styles.buttonDanger}`}
+                        onClick={() => setConfirmDeleteId(user.id)}
+                        disabled={deletingId !== null}
+                      >
+                        {t('common.delete')}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -388,12 +681,14 @@ export default function UsersPage() {
       )}
 
       <section className={styles.section}>
-        <h2 className={styles.sectionTitle}>Добавить пользователя</h2>
+        <h2 className={styles.sectionTitle}>{t('admin.addUserTitle')}</h2>
         <form className={styles.addForm} onSubmit={handleAdd}>
           <label className={styles.field}>
-            Имя
+            {t('admin.fieldName')}
             <input
               className={styles.input}
+              required
+              disabled={adding}
               value={form.username}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, username: e.target.value }))
@@ -401,10 +696,11 @@ export default function UsersPage() {
             />
           </label>
           <label className={styles.field}>
-            Email (через запятую)
+            {t('admin.fieldEmailSimple')}
             <input
               className={styles.input}
               inputMode="email"
+              disabled={adding}
               value={form.emailText}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, emailText: e.target.value }))
@@ -412,10 +708,11 @@ export default function UsersPage() {
             />
           </label>
           <label className={styles.field}>
-            Telegram ID
+            {t('admin.fieldTelegramId')}
             <input
               className={styles.input}
               inputMode="numeric"
+              disabled={adding}
               value={form.telegramID}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, telegramID: e.target.value }))
@@ -423,27 +720,36 @@ export default function UsersPage() {
             />
           </label>
           <label className={styles.field}>
-            Роль
+            {t('admin.fieldRole')}
             <select
               className={styles.select}
+              disabled={adding}
               value={form.role}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, role: e.target.value }))
               }
             >
-              <option value="user">user</option>
-              <option value="admin">admin</option>
+              <option value="user">{t('roles.userWithCode')}</option>
+              <option value="editor">{t('roles.editorWithCode')}</option>
+              <option value="admin">{t('roles.adminWithCode')}</option>
             </select>
           </label>
           <button
             type="submit"
             className={`${styles.button} ${styles.buttonPrimary}`}
-            disabled={adding || !formDirty}
+            disabled={adding || !form.username.trim()}
           >
-            {adding ? 'Добавляем…' : 'Добавить'}
+            {adding ? t('common.adding') : t('common.add')}
           </button>
         </form>
       </section>
+
+      <footer className={styles.adminFooter}>
+        <span className={styles.adminFooterHint}>
+          {t('account.currentAccount')}
+        </span>
+        <AccountMenu placement="up" showName />
+      </footer>
     </div>
   );
 }

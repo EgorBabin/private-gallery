@@ -1,12 +1,20 @@
 import path from 'path';
 import { deleteFromS3, listObjects } from '../utils/s3Client.js';
 import { syncCardByPath } from '../utils/galleryCardSync.js';
+import { deleteMediaMetadataKeys } from '../utils/mediaDimensions.js';
 import { parseSoftDeleteBase } from '../utils/deletionMarker.js';
+import {
+    acquireFolderSweepLock,
+    getFoldersWithActiveJobs,
+    releaseFolderSweepLock,
+    touchJobLock,
+} from '../utils/jobQueue.js';
 // общий список форматов: иначе оригиналы HEIC/RAW не удалялись бы
 import { MEDIA_FILE_RE } from '../utils/sourceDecoder.js';
 
 const PREVIEW_ROOT = 'preview/';
 const ORIGINAL_ROOT = 'original_photo/';
+const ORIGINAL_VIDEO_ROOT = 'original_video/';
 const SCREEN_DIRS = ['screen-1280', 'screen-1920', 'screen-2560'];
 const VIDEO_DIRS = ['video_1440', 'video_1080', 'video_720'];
 const CARD_PATH_RE = /^\d{1,4}\/[A-Za-z]+$/;
@@ -42,7 +50,7 @@ function stripExt(name) {
     return ext ? name.slice(0, -ext.length) : name;
 }
 
-function isFileObject(obj, prefix) {
+export function isFileObject(obj, prefix) {
     const key = String(obj?.Key || '');
     if (!key || key.endsWith('/')) {
         return false;
@@ -72,13 +80,13 @@ function extractFolderPathFromPreviewKey(key) {
     if (!CARD_PATH_RE.test(folderPath)) {
         return null;
     }
-    return folderPath;
+    return folderPath.toLowerCase();
 }
 
 function parseDeleteBaseFromPreviewKey(key, folderPath) {
     const cleanKey = sanitizeKey(key);
     const prefix = `${PREVIEW_ROOT}${folderPath}/`;
-    if (!cleanKey.startsWith(prefix)) {
+    if (!cleanKey.toLowerCase().startsWith(prefix.toLowerCase())) {
         return null;
     }
 
@@ -99,12 +107,12 @@ function parseDeleteBaseFromPreviewKey(key, folderPath) {
     };
 }
 
-async function listAllObjectsForPrefix(prefix) {
+async function listAllObjectsForPrefix(prefix, listFn = listObjects) {
     const output = [];
     let continuationToken = null;
 
     do {
-        const page = await listObjects(prefix, 1000, continuationToken);
+        const page = await listFn(prefix, 1000, continuationToken);
         output.push(...(page.Contents || []));
         continuationToken = page.IsTruncated
             ? page.NextContinuationToken || null
@@ -138,7 +146,7 @@ async function mapWithConcurrency(items, limit, mapper) {
     return results;
 }
 
-function dueDeleteGroupsFromPreviewObjects(previewObjects, now) {
+export function dueDeleteGroupsFromPreviewObjects(previewObjects, now) {
     const dueByFolder = new Map();
 
     for (const obj of previewObjects) {
@@ -169,18 +177,29 @@ function dueDeleteGroupsFromPreviewObjects(previewObjects, now) {
     return dueByFolder;
 }
 
-async function collectKeysToDeleteForFolder(folderPath, dueBaseSet) {
+/**
+ * Группирует ключи для удаления по deleteBase: сначала удаляются все не-preview
+ * варианты (original_video/, original_photo/, video_*, screen-*), и ТОЛЬКО если
+ * все они успешно удалены — удаляется preview/ (иначе preview-маркер сохраняется,
+ * чтобы следующий проход повторил очистку и не оставлял многогигабайтных сирот).
+ */
+async function collectKeysByBaseForFolder(
+    folderPath,
+    dueBaseSet,
+    listFn = listObjects,
+) {
     const prefixes = [
         `${PREVIEW_ROOT}${folderPath}/`,
         ...SCREEN_DIRS.map((dir) => `${dir}/${folderPath}/`),
         `${ORIGINAL_ROOT}${folderPath}/`,
+        `${ORIGINAL_VIDEO_ROOT}${folderPath}/`,
         ...VIDEO_DIRS.map((dir) => `${dir}/${folderPath}/`),
     ];
-    const keys = new Set();
+    const groups = new Map();
 
     const listed = await Promise.all(
         prefixes.map(async (prefix) => {
-            const objects = await listAllObjectsForPrefix(prefix);
+            const objects = await listAllObjectsForPrefix(prefix, listFn);
             return objects.filter((obj) => isFileObject(obj, prefix));
         }),
     );
@@ -194,53 +213,274 @@ async function collectKeysToDeleteForFolder(folderPath, dueBaseSet) {
 
             const baseWithExt = path.posix.basename(cleanKey);
             const baseNoExt = stripExt(baseWithExt);
-            if (dueBaseSet.has(baseNoExt)) {
-                keys.add(cleanKey);
+            if (!dueBaseSet.has(baseNoExt)) {
+                continue;
             }
+            const entry = groups.get(baseNoExt) || {
+                previewKeys: [],
+                variantKeys: [],
+            };
+            if (cleanKey.startsWith(PREVIEW_ROOT)) {
+                entry.previewKeys.push(cleanKey);
+            } else {
+                entry.variantKeys.push(cleanKey);
+            }
+            groups.set(baseNoExt, entry);
         }
     }
 
-    return Array.from(keys.values());
+    return groups;
 }
 
-async function deleteKeys(keys) {
+async function deleteKeysTracked(keys, deleteFn = deleteFromS3) {
+    const succeeded = [];
+    const failed = [];
     await mapWithConcurrency(keys, DELETE_CONCURRENCY, async (key) => {
         try {
-            await deleteFromS3(key);
+            await deleteFn(key);
+            succeeded.push(key);
         } catch (err) {
+            failed.push(key);
             console.error('Failed to delete expired soft-delete key', key, err);
         }
     });
+    return { succeeded, failed };
 }
 
-export async function sweepExpiredSoftDeletedMedia(now = new Date()) {
-    const previewObjects = await listAllObjectsForPrefix(PREVIEW_ROOT);
+export async function sweepExpiredSoftDeletedMedia(
+    now = new Date(),
+    deps = {},
+) {
+    const listFn = deps.listObjects || listObjects;
+    const deleteFn = deps.deleteFromS3 || deleteFromS3;
+    const syncFn = deps.syncCardByPath || syncCardByPath;
+    const deleteMetadata =
+        deps.deleteMediaMetadataKeys || deleteMediaMetadataKeys;
+    const getBusyFolders =
+        deps.getFoldersWithActiveJobs || getFoldersWithActiveJobs;
+    const runExclusive =
+        typeof deps.runExclusive === 'function'
+            ? deps.runExclusive
+            : (fn) => fn();
+    const isStopped =
+        typeof deps.isStopped === 'function' ? deps.isStopped : () => false;
+    const signal = deps.signal || null;
+    const useDbSweepLock =
+        deps.acquireFolderSweepLock !== undefined || !deps.listObjects;
+    const acquireLock = deps.acquireFolderSweepLock || acquireFolderSweepLock;
+    const releaseLock = deps.releaseFolderSweepLock || releaseFolderSweepLock;
+    const touchLock = deps.touchJobLock || touchJobLock;
+
+    // Сканируем preview/ ВНЕ глобального мьютекса воркера, чтобы не блокировать очередь загрузок
+    const previewObjects = await listAllObjectsForPrefix(PREVIEW_ROOT, listFn);
+    if (isStopped() || signal?.aborted) {
+        return {
+            scannedPreviewObjects: previewObjects.length,
+            foldersWithDueGroups: 0,
+            dueGroups: 0,
+            deletedKeys: 0,
+            failedDeletes: 0,
+            syncedFolders: 0,
+            skippedFolders: 0,
+        };
+    }
+
     const dueByFolder = dueDeleteGroupsFromPreviewObjects(previewObjects, now);
 
     let dueGroups = 0;
     let deletedKeys = 0;
+    let failedDeletes = 0;
     let syncedFolders = 0;
+    let skippedFolders = 0;
+
+    if (dueByFolder.size === 0) {
+        return {
+            scannedPreviewObjects: previewObjects.length,
+            foldersWithDueGroups: 0,
+            dueGroups: 0,
+            deletedKeys: 0,
+            failedDeletes: 0,
+            syncedFolders: 0,
+            skippedFolders: 0,
+        };
+    }
+
+    const rawBusyInitial = await getBusyFolders();
+    const busyFolders = new Set(
+        [...(rawBusyInitial || [])].map((f) => String(f).trim().toLowerCase()),
+    );
 
     for (const [folderPath, dueBaseSet] of dueByFolder.entries()) {
+        if (isStopped() || signal?.aborted) {
+            break;
+        }
         dueGroups += dueBaseSet.size;
-        const keys = await collectKeysToDeleteForFolder(folderPath, dueBaseSet);
-        if (keys.length === 0) {
+
+        if (busyFolders.has(folderPath)) {
+            skippedFolders += 1;
+            console.warn(
+                '[soft-delete-sweeper] Skipping folder with active queue job:',
+                folderPath,
+            );
             continue;
         }
 
-        await deleteKeys(keys);
-        deletedKeys += keys.length;
+        await runExclusive(async () => {
+            if (isStopped() || signal?.aborted) {
+                return;
+            }
 
-        try {
-            await syncCardByPath(folderPath);
-            syncedFolders += 1;
-        } catch (syncErr) {
-            console.error(
-                'Failed to sync card after expired media cleanup',
-                folderPath,
-                syncErr,
-            );
-        }
+            // Атомарная межпроцессная блокировка (общий PG advisory lock + строка в public.jobs):
+            // исключает TOCTOU-гонку между sweeper в photo-worker и HTTP restore в backend.
+            let sweepLock = null;
+            let lockHeartbeat = null;
+            if (useDbSweepLock) {
+                sweepLock = await acquireLock(folderPath);
+                if (!sweepLock?.acquired) {
+                    skippedFolders += 1;
+                    console.warn(
+                        '[soft-delete-sweeper] Deferring deletion; folder locked by active job:',
+                        folderPath,
+                        sweepLock?.activeJobType || '',
+                    );
+                    return;
+                }
+                if (sweepLock.id) {
+                    lockHeartbeat = setInterval(() => {
+                        touchLock(sweepLock.id, sweepLock.lockToken).catch(
+                            () => {},
+                        );
+                    }, 60 * 1000);
+                    if (typeof lockHeartbeat.unref === 'function') {
+                        lockHeartbeat.unref();
+                    }
+                }
+            }
+
+            try {
+                const groups = await collectKeysByBaseForFolder(
+                    folderPath,
+                    dueBaseSet,
+                    listFn,
+                );
+                if (groups.size === 0) {
+                    return;
+                }
+
+                // Повторная проверка при мокированных тестах без DB-блокировки
+                if (!useDbSweepLock) {
+                    const busyNowRaw = await getBusyFolders();
+                    const busyNow = new Set(
+                        [...(busyNowRaw || [])].map((f) =>
+                            String(f).trim().toLowerCase(),
+                        ),
+                    );
+                    if (busyNow.has(folderPath)) {
+                        skippedFolders += 1;
+                        console.warn(
+                            '[soft-delete-sweeper] Deferring deletion for folder with newly queued job:',
+                            folderPath,
+                        );
+                        return;
+                    }
+                }
+
+                // Фаза 1: удаляем все не-preview варианты по каждой группе
+                const previewKeysReadyToDelete = [];
+                let folderDeleted = 0;
+
+                for (const [, group] of groups.entries()) {
+                    if (isStopped() || signal?.aborted) {
+                        break;
+                    }
+                    if (group.variantKeys.length > 0) {
+                        const res = await deleteKeysTracked(
+                            group.variantKeys,
+                            deleteFn,
+                        );
+                        folderDeleted += res.succeeded.length;
+                        failedDeletes += res.failed.length;
+                        if (res.failed.length > 0) {
+                            // Варианты удалились не полностью — оставляем preview/,
+                            // чтобы следующий проход повторил очистку без сирот!
+                            continue;
+                        }
+                    }
+                    previewKeysReadyToDelete.push(...group.previewKeys);
+                }
+
+                // Фаза 2: удаляем preview/ только для полностью очищенных групп
+                let deletedPreviewKeys = [];
+                if (previewKeysReadyToDelete.length > 0) {
+                    const prevRes = await deleteKeysTracked(
+                        previewKeysReadyToDelete,
+                        deleteFn,
+                    );
+                    folderDeleted += prevRes.succeeded.length;
+                    failedDeletes += prevRes.failed.length;
+                    deletedPreviewKeys = prevRes.succeeded;
+                }
+
+                deletedKeys += folderDeleted;
+
+                if (deletedPreviewKeys.length > 0) {
+                    try {
+                        await deleteMetadata(deletedPreviewKeys);
+                    } catch (metaErr) {
+                        console.error(
+                            'Failed to prune media_metadata after expired media cleanup',
+                            folderPath,
+                            metaErr.message,
+                        );
+                    }
+                }
+
+                if (folderDeleted > 0) {
+                    try {
+                        await syncFn(folderPath);
+                        syncedFolders += 1;
+                    } catch (syncErr) {
+                        console.error(
+                            'Failed to sync card after expired media cleanup',
+                            folderPath,
+                            syncErr,
+                        );
+                    }
+                }
+            } finally {
+                if (lockHeartbeat) {
+                    clearInterval(lockHeartbeat);
+                }
+                if (sweepLock?.id) {
+                    const releaseAttempts = 3;
+                    for (
+                        let relAttempt = 1;
+                        relAttempt <= releaseAttempts;
+                        relAttempt += 1
+                    ) {
+                        try {
+                            await releaseLock(
+                                sweepLock.id,
+                                sweepLock.lockToken,
+                            );
+                            break;
+                        } catch (relErr) {
+                            if (relAttempt >= releaseAttempts) {
+                                console.error(
+                                    '[soft-delete-sweeper] Failed to release folder sweep lock after retries:',
+                                    folderPath,
+                                    relErr.message,
+                                );
+                            } else {
+                                await new Promise((resolve) =>
+                                    setTimeout(resolve, 150 * relAttempt),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     return {
@@ -248,14 +488,28 @@ export async function sweepExpiredSoftDeletedMedia(now = new Date()) {
         foldersWithDueGroups: dueByFolder.size,
         dueGroups,
         deletedKeys,
+        failedDeletes,
         syncedFolders,
+        skippedFolders,
     };
 }
 
-export function startSoftDeleteSweeper() {
+export function startSoftDeleteSweeper(options = {}) {
+    const runExclusive =
+        typeof options?.runExclusive === 'function'
+            ? options.runExclusive
+            : (fn) => fn();
+    const initialDelayMs =
+        Number.isFinite(Number(options?.initialDelayMs)) &&
+        Number(options?.initialDelayMs) > 0
+            ? Math.floor(Number(options.initialDelayMs))
+            : 0;
+    const deps = options?.deps || {};
     let timer = null;
+    let startTimer = null;
     let activeRun = null;
     let stopped = false;
+    const abortController = new AbortController();
 
     const runOnce = async () => {
         if (stopped || activeRun) {
@@ -264,13 +518,20 @@ export function startSoftDeleteSweeper() {
 
         activeRun = (async () => {
             try {
-                const result = await sweepExpiredSoftDeletedMedia(new Date());
+                const result = await sweepExpiredSoftDeletedMedia(new Date(), {
+                    ...deps,
+                    runExclusive,
+                    isStopped: () => stopped,
+                    signal: abortController.signal,
+                });
                 console.log('[soft-delete-sweeper] scan result', result);
             } catch (err) {
-                console.error(
-                    '[soft-delete-sweeper] cleanup iteration failed',
-                    err,
-                );
+                if (!stopped && err?.name !== 'AbortError') {
+                    console.error(
+                        '[soft-delete-sweeper] cleanup iteration failed',
+                        err,
+                    );
+                }
             } finally {
                 activeRun = null;
             }
@@ -286,10 +547,27 @@ export function startSoftDeleteSweeper() {
         timer.unref();
     }
 
-    void runOnce();
+    if (initialDelayMs > 0) {
+        startTimer = setTimeout(() => {
+            startTimer = null;
+            if (!stopped) {
+                void runOnce();
+            }
+        }, initialDelayMs);
+        if (typeof startTimer.unref === 'function') {
+            startTimer.unref();
+        }
+    } else {
+        void runOnce();
+    }
 
     return async function stopSweeper() {
         stopped = true;
+        abortController.abort();
+        if (startTimer) {
+            clearTimeout(startTimer);
+            startTimer = null;
+        }
         if (timer) {
             clearInterval(timer);
             timer = null;

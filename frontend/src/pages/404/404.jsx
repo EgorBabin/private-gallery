@@ -1,19 +1,28 @@
 import { Link } from 'react-router-dom';
+import { ArrowLeft } from 'lucide-react';
 import { useTitle } from '@/hooks/useTitle';
-import { Frown } from 'lucide-react';
-// import styles from './404.module.css'
+import { useI18n } from '@/i18n';
+import styles from './404.module.css';
 
 export default function NotFound() {
-  useTitle('Не найдено - 404');
+  const { t } = useI18n();
+  useTitle(t('notFound.pageTitle'));
+
   return (
-    <>
-      <h1>404</h1>
-      <h2>
-        Мы не нашли страничку по вашему запросу <Frown />
-      </h2>
-      <h3>
-        Вернуться на <Link to="/">Главная</Link>
-      </h3>
-    </>
+    <main className={styles.page}>
+      <section className={styles.card} aria-labelledby="not-found-title">
+        <div className={styles.code} aria-hidden="true">
+          404
+        </div>
+        <h1 id="not-found-title" className={styles.title}>
+          {t('notFound.title')}
+        </h1>
+        <p className={styles.subtitle}>{t('notFound.subtitle')}</p>
+        <Link to="/" className={styles.backButton}>
+          <ArrowLeft className={styles.backIcon} aria-hidden="true" />
+          <span>{t('common.backToGallery')}</span>
+        </Link>
+      </section>
+    </main>
   );
 }

@@ -1,4 +1,5 @@
 import Redis from 'ioredis';
+import { formatSafeError } from './logger.js';
 
 const redisUrl = process.env.REDIS_URL || null;
 
@@ -32,7 +33,7 @@ try {
             if (!lastErrorLogged) {
                 console.warn(
                     '[Redis] Connection error, cache disabled until reconnect:',
-                    err.message,
+                    formatSafeError(err),
                 );
                 lastErrorLogged = true;
             }
@@ -44,12 +45,16 @@ try {
         });
     }
 } catch (err) {
-    console.warn('[Redis] Failed to initialize client:', err.message);
+    console.warn('[Redis] Failed to initialize client:', formatSafeError(err));
     client = null;
 }
 
 export function getRedisClient() {
     return client && client.status === 'ready' ? client : null;
+}
+
+export function getRawRedisClient() {
+    return client;
 }
 
 export default getRedisClient;

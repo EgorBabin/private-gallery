@@ -95,7 +95,7 @@
 }
 
 .telegram {
-  background: var(--color-login-btn-telegram);
+  background: #336871;
   box-shadow: 0 6px 16px var(--color-button-shadow-telegram);
 }
 

@@ -1,19 +1,25 @@
+/* Корневой шрифт проекта 2rem (32px), поэтому все размеры здесь строго в px */
 .main {
   box-sizing: border-box;
   min-height: 70dvh;
-  width: min(100%, 1200px);
-  padding: clamp(12px, 2vw, 24px);
-  margin: 0 auto 8%;
+  width: min(100%, 1160px);
+  padding: calc(16px + env(safe-area-inset-top, 0px))
+    calc(16px + env(safe-area-inset-right, 0px))
+    calc(120px + env(safe-area-inset-bottom, 0px))
+    calc(16px + env(safe-area-inset-left, 0px));
+  margin: 0 auto;
   display: block;
   color: var(--color-text-primary);
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 .mainRoot {
-  max-width: 1200px;
+  max-width: 1160px;
 }
 
 .mainFolder {
-  max-width: 920px;
+  max-width: 960px;
 }
 
 .managerSection,
@@ -21,13 +27,13 @@
   width: 100%;
   box-sizing: border-box;
   border: 1px solid var(--color-border);
-  border-radius: 12px;
+  border-radius: 14px;
   background: linear-gradient(
     180deg,
     var(--color-panel-top-glow),
     var(--color-panel-bottom-glow)
   );
-  padding: clamp(12px, 2vw, 16px);
+  padding: 18px;
   box-shadow: 0 8px 28px var(--color-panel-shadow);
 }
 
@@ -35,90 +41,392 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 12px;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
 }
 
-.sectionHead h1 {
+.sectionHead h1,
+.folderHeader h1 {
   margin: 0;
-  font-size: 1.1rem;
+  font-size: 22px;
+  line-height: 1.25;
+  font-weight: 700;
 }
 
+/* --- Форма создания альбома --- */
 .createForm {
   display: grid;
   gap: 10px;
-  margin-bottom: 14px;
+  padding: 14px;
+  margin-bottom: 18px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-overlay-soft);
+}
+
+.createFormHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .createForm h2 {
   margin: 0;
-  font-size: 1rem;
+  font-size: 16px;
+  line-height: 1.3;
   font-weight: 600;
 }
 
-.grid {
+.createGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) 128px;
   gap: 10px;
 }
 
-.wide {
-  grid-column: span 2;
-}
-
-.createForm label,
-.table label {
-  display: grid;
-  gap: 6px;
-  font-size: 0.86rem;
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
   color: var(--color-text-secondary);
 }
 
 .main input[type='text'],
 .main input[type='number'] {
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
-  border-radius: 8px;
-  border: 1px solid var(--color-border-strong);
+  border-radius: 9px;
+  border: 1px solid var(--color-users-border);
   background: var(--color-users-bg-field);
   color: var(--color-text-primary);
   padding: 8px 10px;
+  font-size: 14px;
+  line-height: 1.3;
 }
 
-.main button {
+.main input[type='text']:focus,
+.main input[type='number']:focus {
+  outline: none;
+  border-color: var(--accent-1);
+}
+
+.slugPreview {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.slugPreview code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  background: rgba(231, 237, 246, 0.06);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.createActions {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+/* --- Кнопки --- */
+.primaryBtn,
+.secondaryBtn,
+.dangerBtn,
+.backBtn,
+.urlToggleBtn,
+.iconBtn,
+.batchGhostBtn {
   appearance: none;
-  border: 0;
-  border-radius: 8px;
-  padding: 8px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 9px;
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.primaryBtn svg,
+.secondaryBtn svg,
+.dangerBtn svg,
+.backBtn svg,
+.urlToggleBtn svg,
+.iconBtn svg,
+.batchGhostBtn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.primaryBtn {
+  padding: 8px 14px;
+  border: 1px solid rgba(95, 142, 255, 0.5);
   color: var(--color-text-primary);
   background: linear-gradient(180deg, var(--accent-1), var(--accent-1-strong));
-  cursor: pointer;
-  font-weight: 600;
 }
 
-.main button:disabled {
-  opacity: 0.6;
+.secondaryBtn,
+.backBtn {
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-strong);
+  color: var(--color-text-primary);
+  background: var(--color-background-surface);
+}
+
+.secondaryBtn:hover:not(:disabled),
+.backBtn:hover:not(:disabled) {
+  border-color: var(--accent-1);
+}
+
+.secondaryBtnActive {
+  border-color: var(--accent-1);
+  background: rgba(95, 142, 255, 0.16);
+}
+
+.dangerBtn {
+  padding: 8px 12px;
+  border: 1px solid rgba(240, 138, 138, 0.35);
+  color: var(--color-text-danger);
+  background: rgba(163, 74, 74, 0.18);
+}
+
+.dangerBtn:hover:not(:disabled) {
+  background: rgba(163, 74, 74, 0.32);
+  border-color: rgba(240, 138, 138, 0.6);
+}
+
+.urlToggleBtn {
+  padding: 5px 9px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.urlToggleBtn:hover:not(:disabled) {
+  border-color: var(--accent-1);
+  color: var(--color-text-primary);
+}
+
+.urlToggleBtnActive {
+  border-color: var(--accent-1);
+  color: var(--color-text-primary);
+  background: rgba(95, 142, 255, 0.14);
+}
+
+.iconBtn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface-soft);
+  color: var(--color-text-secondary);
+}
+
+.iconBtn:hover:not(:disabled) {
+  border-color: var(--accent-1);
+  color: var(--color-text-primary);
+}
+
+.batchGhostBtn {
+  padding: 5px 9px;
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.batchGhostBtn:hover:not(:disabled) {
+  color: var(--color-text-primary);
+  border-color: var(--color-border-strong);
+}
+
+.primaryBtn:disabled,
+.secondaryBtn:disabled,
+.dangerBtn:disabled,
+.backBtn:disabled,
+.urlToggleBtn:disabled,
+.iconBtn:disabled,
+.batchGhostBtn:disabled {
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
-.status {
-  margin: 8px 0;
-  color: var(--accent-2);
-  font-size: 0.92rem;
+/* --- Адаптивные карточки альбомов (/edit) --- */
+.albumCardsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
+  gap: 12px;
 }
 
-.tableWrap {
+.albumCard {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.albumCardHead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.albumThumbWrap {
+  width: 68px;
+  height: 52px;
+  border-radius: 8px;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface-soft);
+}
+
+.albumThumb {
   width: 100%;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
+.albumThumbEmpty {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted);
+}
+
+.albumThumbEmpty svg {
+  width: 18px;
+  height: 18px;
+}
+
+.albumHeadMeta {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.albumCardPath {
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.albumCounts {
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.albumOrderBtns {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.albumCardFields {
+  display: grid;
+  gap: 8px;
+}
+
+.albumFieldRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.cardUrlToggle {
+  height: 36px;
+}
+
+.albumCardActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-border);
+}
+
+.albumCardActions > button {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.inlineConfirm {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(240, 138, 138, 0.35);
+  background: rgba(163, 74, 74, 0.14);
+}
+
+.inlineConfirmText {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--color-text-primary);
+  min-width: 0;
+  flex: 1 1 140px;
+  overflow-wrap: anywhere;
+}
+
+.inlineConfirmBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.inlineConfirmBtns > button {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+/* --- Корзина на корневом экране --- */
 .rootPendingSection {
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 20px;
+  padding-top: 16px;
   border-top: 1px solid var(--color-border);
   display: grid;
-  gap: 10px;
+  gap: 12px;
 }
 
 .rootPendingHead {
@@ -131,12 +439,13 @@
 
 .rootPendingHead h2 {
   margin: 0;
-  font-size: 1rem;
+  font-size: 16px;
+  line-height: 1.3;
 }
 
 .rootPendingGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
   gap: 10px;
 }
 
@@ -149,22 +458,29 @@
   background: var(--color-background-overlay-soft);
 }
 
+.rootPendingMediaWrap {
+  position: relative;
+  width: 100%;
+}
+
 .rootPendingImage {
   width: 100%;
   aspect-ratio: 4 / 3;
   border-radius: 8px;
   object-fit: cover;
-  opacity: 0.52;
+  opacity: 0.56;
+  display: block;
 }
 
 .rootPendingMeta {
   display: grid;
-  gap: 4px;
+  gap: 3px;
 }
 
 .rootPendingMeta p {
   margin: 0;
-  font-size: 0.82rem;
+  font-size: 12px;
+  line-height: 1.35;
   color: var(--color-text-secondary);
   word-break: break-word;
 }
@@ -173,159 +489,46 @@
   color: var(--color-text-primary);
 }
 
-.rootPendingOpenButton {
-  width: 100%;
-}
-
-.table {
-  width: 100%;
-  border-collapse: collapse;
-  min-width: 760px;
-}
-
-.table th,
-.table td {
-  border-top: 1px solid var(--color-border-strong);
-  padding: 8px;
-  vertical-align: top;
-  font-size: 0.88rem;
-}
-
-.table th {
-  text-align: left;
-  font-size: 0.8rem;
-  color: var(--color-text-secondary);
-  letter-spacing: 0.02em;
-}
-
-.pathFields {
-  display: grid;
-  grid-template-columns: 64px 16px minmax(110px, 1fr);
-  align-items: center;
-  gap: 4px;
-}
-
-.pathFields span {
-  text-align: center;
-  color: var(--color-text-secondary);
-}
-
-.sortField {
-  display: grid;
-  grid-template-columns: 32px minmax(60px, 1fr) 32px;
-  align-items: center;
-  gap: 4px;
-}
-
-.inlinePreview {
-  display: block;
-  margin-top: 8px;
-  width: 80px;
-  height: 60px;
-  object-fit: cover;
-  border-radius: 6px;
-  border: 1px solid var(--color-border);
-}
-
-.actions {
+/* --- Редактирование конкретного альбома --- */
+.folderTopBar {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
-  gap: 6px;
+  margin-bottom: 12px;
 }
 
-.uploadSection h2 {
-  margin: 0 0 10px 0;
-  font-size: 1rem;
+.folderHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
 }
 
 .helpText {
-  margin: 6px 0;
+  margin: 4px 0 0;
   color: var(--color-text-secondary);
-  font-size: 0.92rem;
+  font-size: 13px;
+  line-height: 1.35;
 }
 
-.container {
-  width: 100%;
-  margin-top: 10px;
-  height: min(52dvh, 420px);
-  border: 1px solid var(--color-border);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 10px;
-  background: linear-gradient(
-    180deg,
-    var(--color-panel-top-glow),
-    var(--color-background-overlay-soft)
-  );
-}
-
-.img {
-  max-width: 100%;
-  max-height: 100%;
-  border-radius: 8px;
-  object-fit: contain;
-}
-
-.item {
-  margin-top: 10px;
-  min-height: 180px;
-  border: 2px dashed var(--color-upload-dropzone-border);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-text-secondary);
-}
-
-.fileLabel {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  margin: 10px 0 6px;
-  color: var(--color-text-primary);
-  user-select: none;
-}
-
-.selectedFilesGrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-  gap: 10px;
+.activeUploadNotice {
+  padding: 10px 12px;
   margin-bottom: 10px;
-}
-
-.selectedFileItem {
-  position: relative;
   border-radius: 10px;
-  overflow: hidden;
-  border: 1px solid var(--color-border);
-  background: var(--color-background-overlay-soft);
-}
-
-.selectedFilePreview {
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  object-fit: cover;
-  display: block;
-}
-
-.selectedFilePlaceholder {
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  color: var(--color-text-secondary);
-  background: var(--color-background-surface-soft);
+  border: 1px solid rgba(95, 142, 255, 0.36);
+  background: rgba(95, 142, 255, 0.1);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
 .reorderSection {
-  margin-top: 18px;
-  padding-top: 14px;
+  margin-top: 20px;
+  padding-top: 16px;
   border-top: 1px solid var(--color-border);
   display: grid;
   gap: 10px;
@@ -335,13 +538,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .reorderHead h3 {
   margin: 0;
-  font-size: 0.98rem;
+  font-size: 16px;
+  line-height: 1.3;
+  font-weight: 600;
 }
 
 .reorderActions {
@@ -351,42 +556,61 @@
   flex-wrap: wrap;
 }
 
+.batchBar {
+  position: sticky;
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(95, 142, 255, 0.45);
+  background: rgba(20, 28, 41, 0.96);
+  box-shadow: 0 10px 26px rgba(2, 6, 12, 0.48);
+}
+
+.batchBarLeft,
+.batchBarRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batchCount {
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
 .reorderHint {
   margin: 0;
   color: var(--accent-2);
-  font-size: 0.9rem;
-}
-
-.reorderStatus {
-  margin: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  font-size: 0.82rem;
+  font-size: 13px;
   line-height: 1.35;
-  background: var(--color-background-overlay-soft);
-  word-break: break-all;
-}
-
-.reorderStatus span {
-  opacity: 0.8;
 }
 
 .reorderEmpty {
-  min-height: 110px;
+  min-height: 96px;
   border: 1px dashed var(--color-border-strong);
   border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--color-text-secondary);
-  padding: 12px;
+  padding: 14px;
+  font-size: 13px;
   text-align: center;
 }
 
 .reorderGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
   gap: 8px;
 }
 
@@ -400,6 +624,12 @@
   background: var(--color-background-overlay-soft);
   cursor: grab;
   touch-action: manipulation;
+  content-visibility: auto;
+  contain-intrinsic-size: 132px 132px;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    transform 120ms ease;
 }
 
 .reorderCardDragging {
@@ -415,6 +645,19 @@
   cursor: default;
 }
 
+.reorderCardSelectable {
+  cursor: pointer;
+}
+
+.reorderCardSelectable:active {
+  cursor: pointer;
+}
+
+.reorderCardSelected {
+  border-color: var(--accent-1);
+  box-shadow: 0 0 0 2px rgba(95, 142, 255, 0.55);
+}
+
 .reorderCardPendingDelete {
   border-color: var(--color-border-strong);
 }
@@ -426,20 +669,57 @@
   z-index: 2;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
+  gap: 3px;
+  padding: 3px 6px;
   border-radius: 999px;
-  font-size: 0.72rem;
-  background: var(--color-background-overlay-soft);
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(16, 23, 34, 0.84);
   color: var(--color-text-primary);
   border: 1px solid var(--color-border);
-  backdrop-filter: blur(3px);
   pointer-events: none;
 }
 
+.reorderHandle svg {
+  width: 13px;
+  height: 13px;
+}
+
 .reorderHandle span {
-  min-width: 16px;
+  min-width: 14px;
   text-align: center;
+}
+
+.selectBadge {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 3;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 2px solid rgba(231, 237, 246, 0.85);
+  background: rgba(16, 23, 34, 0.72);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.selectBadge svg {
+  width: 14px;
+  height: 14px;
+}
+
+.selectBadgeChecked {
+  border-color: var(--accent-1);
+  background: var(--accent-1);
 }
 
 .reorderDeleteBadge {
@@ -451,43 +731,94 @@
   align-items: center;
   gap: 4px;
   max-width: calc(100% - 44px);
-  padding: 4px 6px;
+  padding: 3px 7px;
   border-radius: 999px;
-  font-size: 0.7rem;
-  background: var(--color-background-overlay-soft);
+  font-size: 11px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  background: rgba(16, 23, 34, 0.86);
   color: var(--color-text-primary);
   border: 1px solid var(--color-border-strong);
-  backdrop-filter: blur(3px);
   pointer-events: none;
 }
 
-.reorderDeleteBadge span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.reorderDeleteBadge svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
 }
 
-.main button.reorderActionButton {
+.reorderActionButton {
   position: absolute;
   top: 6px;
   right: 6px;
   z-index: 3;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--color-border-strong);
+  color: var(--color-text-primary);
+  cursor: pointer;
 }
 
-.main button.reorderActionDelete {
-  background: var(--color-background-overlay-soft);
+.reorderActionButton svg {
+  width: 14px;
+  height: 14px;
 }
 
-.main button.reorderActionRestore {
+.reorderActionDelete {
+  background: rgba(16, 23, 34, 0.8);
+}
+
+.reorderActionDelete:hover:not(:disabled) {
+  background: rgba(163, 74, 74, 0.88);
+  border-color: rgba(240, 138, 138, 0.6);
+}
+
+.reorderActionRestore {
   background: linear-gradient(180deg, var(--accent-1), var(--accent-1-strong));
+}
+
+.coverStarButton {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 3;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--color-border-strong);
+  background: rgba(16, 23, 34, 0.78);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.coverStarButton svg {
+  width: 14px;
+  height: 14px;
+}
+
+.coverStarButton:hover:not(:disabled) {
+  border-color: var(--color-warning);
+  color: var(--color-warning);
+}
+
+.coverStarButtonActive {
+  border-color: rgba(215, 172, 98, 0.72);
+  background: rgba(20, 28, 41, 0.92);
+  color: var(--color-warning);
 }
 
 .reorderImage {
@@ -498,18 +829,19 @@
 }
 
 .reorderImagePendingDelete {
-  opacity: 0.75;
+  opacity: 0.65;
 }
 
 .reorderVideoBadge {
   position: absolute;
   right: 6px;
   bottom: 6px;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 999px;
   border: 1px solid var(--color-border);
-  background: var(--color-background-overlay-soft);
+  background: rgba(16, 23, 34, 0.82);
+  color: var(--color-text-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -517,28 +849,14 @@
   pointer-events: none;
 }
 
-.reorderPendingInfo {
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 6px;
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  border: 1px solid var(--color-border-strong);
-  background: var(--color-background-overlay-soft);
-  backdrop-filter: blur(3px);
-  font-size: 0.7rem;
-  color: var(--color-text-primary);
-  pointer-events: none;
+.reorderVideoBadge svg {
+  width: 13px;
+  height: 13px;
 }
 
 .pendingDeleteSection {
-  margin-top: 4px;
-  padding-top: 10px;
+  margin-top: 8px;
+  padding-top: 12px;
   border-top: 1px dashed var(--color-border-strong);
   display: grid;
   gap: 8px;
@@ -547,33 +865,43 @@
 .pendingDeleteTitle {
   margin: 0;
   color: var(--color-text-secondary);
-  font-size: 0.84rem;
+  font-size: 13px;
+  line-height: 1.35;
 }
 
-@media (max-width: 1200px) {
-  .table {
-    min-width: 700px;
-  }
-}
-
-@media (max-width: 700px) {
+@media (max-width: 640px) {
   .main {
-    padding: 10px;
+    padding: 10px 10px 110px;
   }
 
-  .grid {
+  .managerSection,
+  .uploadSection {
+    padding: 14px 12px;
+  }
+
+  .createGrid {
     grid-template-columns: 1fr;
   }
 
-  .wide {
-    grid-column: span 1;
-  }
-
-  .table {
-    min-width: 640px;
-  }
-
   .reorderGrid {
-    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .albumFieldRow {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .cardUrlToggle {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (pointer: coarse) {
+  .reorderActionButton,
+  .coverStarButton {
+    width: 34px;
+    height: 34px;
   }
 }

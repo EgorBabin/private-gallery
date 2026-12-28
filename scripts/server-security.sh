@@ -5,13 +5,17 @@
 # What it does:
 #   1. System upgrade (apt full-upgrade, deferring reboot until the end)
 #   2. Create a sudo user with an auto-generated strong password
-#   3. Configure SSH public keys (copy from root and/or paste manually, validated)
-#   4. Harden SSH (00-hardening.conf, sshd -t rollback guard, disables root and
-#      password login ONLY after verifying a valid authorized_keys file)
-#   5. Configure UFW firewall (deny incoming, limit SSH, optional 80/443+HTTP/3)
-#   6. Configure Fail2ban (auto-detects backend = systemd on Debian 12 / Ubuntu 24.04)
-#   7. Enable unattended security upgrades (non-interactive)
-#   8. Configure swap + vm.swappiness=10 (idempotent, with dd fallback)
+#   3. Configure SSH public keys (strips cloud-init forced-command lockout
+#      options before installing; validates every key with ssh-keygen -lf)
+#   4. Harden SSH (top-of-file Include + 00-00-hardening.conf, sshd -t and
+#      effective sshd -T rollback guard, AllowGroups/AuthorizedKeysFile checks)
+#   5. Configure UFW firewall (auto-detects active SSH ports via sshd -T,
+#      limits SSH, optional 80/443+HTTP/3)
+#   6. Configure Fail2ban (verifies python3-systemd before enabling systemd
+#      backend, sets banaction = ufw and detected SSH ports)
+#   7. Enable unattended security upgrades + unused kernel/dependency cleanup
+#   8. Configure swap + vm.swappiness=10 (umask 077, free-space guard, Btrfs/XFS
+#      dd retry fallback)
 #   9. Limit systemd-journald log size to 100M
 #  10. Run automated self-checks and print a summary with credentials & SSH tests
 #
@@ -43,9 +47,13 @@ section() { printf "\n${C_BOLD}${C_CYAN}==> %s${C_RESET}\n" "$*"; }
 # --- Global state & cleanup ---------------------------------------------------
 TMP_DIR=""
 SSH_KEYS_STAGING=""
+SSH_PORTS=()
+SSH_PORTS_CSV="22"
 CHECKS_PASSED=0
 CHECKS_WARNED=0
 CHECKS_FAILED=0
+
+SSH_KEY_TYPES_RE='(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)'
 
 cleanup() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
@@ -111,11 +119,61 @@ validate_username() {
   [[ "$name" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]
 }
 
+# Extract a clean bare OpenSSH public key (stripping leading forced-command or
+# cloud-init options such as `command="echo 'Please login as ubuntu...';exit 142"`).
+extract_clean_ssh_key_line() {
+  local raw_line="$1"
+  raw_line="${raw_line//$'\r'/}"
+  # Trim leading/trailing whitespace
+  raw_line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+  raw_line="${raw_line%"${raw_line##*[![:space:]]}"}"
+
+  if [[ -z "$raw_line" || "$raw_line" =~ ^# ]]; then
+    return 1
+  fi
+
+  # Reject lines containing control characters
+  if [[ "$raw_line" == *$'\n'* ]]; then
+    return 1
+  fi
+
+  if [[ "$raw_line" =~ ^${SSH_KEY_TYPES_RE}[[:space:]]+[^[:space:]]+([[:space:]].*)?$ ]]; then
+    printf '%s' "$raw_line"
+    return 0
+  fi
+
+  # Key line has leading authorized_keys options (e.g. cloud-init `command="..."`)
+  if [[ "$raw_line" =~ [[:space:]]+(${SSH_KEY_TYPES_RE}[[:space:]]+[^[:space:]]+([[:space:]].*)?)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+
+  return 1
+}
+
+line_has_ssh_key_options() {
+  local raw_line="$1"
+  raw_line="${raw_line//$'\r'/}"
+  raw_line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+  if [[ -z "$raw_line" || "$raw_line" =~ ^# ]]; then
+    return 1
+  fi
+  # Has options if it does NOT start directly with a standard SSH key type
+  ! [[ "$raw_line" =~ ^${SSH_KEY_TYPES_RE}[[:space:]]+ ]]
+}
+
 validate_ssh_key_line() {
   local key_line="$1"
   local tmp_key_file="${TMP_DIR}/check_key.pub"
   key_line="${key_line//$'\r'/}"
-  if [[ -z "$key_line" || "$key_line" =~ ^[[:space:]]*# ]]; then
+  key_line="${key_line#"${key_line%%[![:space:]]*}"}"
+  key_line="${key_line%"${key_line##*[![:space:]]}"}"
+
+  if [[ -z "$key_line" || "$key_line" =~ ^# ]]; then
+    return 1
+  fi
+  # Strictly require clean bare keys (no leading `command=...` forced-command options)
+  if ! [[ "$key_line" =~ ^${SSH_KEY_TYPES_RE}[[:space:]]+[^[:space:]]+ ]]; then
     return 1
   fi
   printf '%s\n' "$key_line" > "$tmp_key_file"
@@ -136,6 +194,46 @@ validate_ssh_key_file() {
     fi
   done < "$file_path"
   [[ "$valid_count" -gt 0 ]]
+}
+
+# Check if a key file has at least one extractable valid key (even if cloud-init wrapped it)
+file_has_extractable_ssh_keys() {
+  local file_path="$1"
+  [[ -s "$file_path" ]] || return 1
+  local line=""
+  local clean=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if clean="$(extract_clean_ssh_key_line "$line")" && validate_ssh_key_line "$clean"; then
+      return 0
+    fi
+  done < "$file_path"
+  return 1
+}
+
+# Import clean bare SSH keys from source file into destination staging file,
+# stripping any cloud-init forced-command options that would cause SSH lockout.
+import_clean_ssh_keys_from_file() {
+  local src_file="$1"
+  local dst_file="$2"
+  local imported=0
+  local stripped_opts=0
+  local line=""
+  local clean=""
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if clean="$(extract_clean_ssh_key_line "$line")" && validate_ssh_key_line "$clean"; then
+      if line_has_ssh_key_options "$line"; then
+        stripped_opts=$((stripped_opts + 1))
+      fi
+      printf '%s\n' "$clean" >> "$dst_file"
+      imported=$((imported + 1))
+    fi
+  done < "$src_file"
+
+  if [[ "$stripped_opts" -gt 0 ]]; then
+    warn "Stripped leading authorized_keys options (e.g. cloud-init forced command=) from ${stripped_opts} key(s) in ${src_file} to prevent SSH lockout."
+  fi
+  [[ "$imported" -gt 0 ]]
 }
 
 generate_strong_password() {
@@ -207,6 +305,46 @@ detect_ssh_service() {
   fi
 }
 
+# Run `sshd -T` with `-C` connection context so configs containing `Match` blocks
+# do not fail and cause silent fallback to port 22 or spurious rollback.
+run_sshd_test_config() {
+  local test_user="${USERNAME:-root}"
+  local out=""
+  if out="$(sshd -T -C "user=${test_user},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null)" && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if out="$(sshd -T -C "user=${test_user},host=localhost,addr=127.0.0.1" 2>/dev/null)" && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  sshd -T 2>/dev/null || true
+}
+
+# Detect all configured SSH ports via `sshd -T` so custom-port VPSes are never locked out
+detect_ssh_ports() {
+  SSH_PORTS=()
+  local p=""
+  local port_list=""
+
+  if command -v sshd >/dev/null 2>&1; then
+    mkdir -p /run/sshd 2>/dev/null || true
+    port_list="$(run_sshd_test_config | awk '$1=="port" && $2 ~ /^[0-9]+$/ {print $2}' | sort -nu || true)"
+  fi
+
+  while IFS= read -r p; do
+    if [[ "$p" =~ ^[0-9]+$ ]] && [[ "$p" -ge 1 && "$p" -le 65535 ]]; then
+      SSH_PORTS+=("$p")
+    fi
+  done <<< "$port_list"
+
+  if [[ "${#SSH_PORTS[@]}" -eq 0 ]]; then
+    SSH_PORTS=(22)
+  fi
+
+  SSH_PORTS_CSV="$(IFS=','; printf '%s' "${SSH_PORTS[*]}")"
+}
+
 check_port_spec() {
   local spec="$1"
   # Allowed formats: 8080, 8080/tcp, 51820/udp, 3000:3010/tcp
@@ -274,6 +412,8 @@ preflight_checks() {
   SSH_KEYS_STAGING="${TMP_DIR}/authorized_keys"
   : > "$SSH_KEYS_STAGING"
   chmod 600 "$SSH_KEYS_STAGING"
+
+  detect_ssh_ports
 }
 
 # --- Interactive prompts ------------------------------------------------------
@@ -314,34 +454,57 @@ collect_inputs() {
   # 3. SSH public keys
   section "SSH key setup for user '${USERNAME}'"
   local root_keys_valid=false
-  if [[ -s /root/.ssh/authorized_keys ]] && validate_ssh_key_file /root/.ssh/authorized_keys; then
+  if [[ -s /root/.ssh/authorized_keys ]] && file_has_extractable_ssh_keys /root/.ssh/authorized_keys; then
     root_keys_valid=true
     info "Found existing SSH key(s) in /root/.ssh/authorized_keys:"
     ssh-keygen -lf /root/.ssh/authorized_keys 2>/dev/null | sed 's/^/    /' || true
   fi
 
+  local sudo_user_keys_file=""
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${SUDO_USER}" != "$USERNAME" ]]; then
+    local sudo_user_home=""
+    sudo_user_home="$(getent passwd "${SUDO_USER}" | cut -d: -f6 || true)"
+    if [[ -n "$sudo_user_home" && -s "${sudo_user_home}/.ssh/authorized_keys" ]] && file_has_extractable_ssh_keys "${sudo_user_home}/.ssh/authorized_keys"; then
+      sudo_user_keys_file="${sudo_user_home}/.ssh/authorized_keys"
+      info "Found existing SSH key(s) in ${sudo_user_keys_file}:"
+      ssh-keygen -lf "$sudo_user_keys_file" 2>/dev/null | sed 's/^/    /' || true
+    fi
+  fi
+
   local existing_user_keys=false
-  if [[ "$USER_EXISTS" == true && -s "/home/${USERNAME}/.ssh/authorized_keys" ]] && validate_ssh_key_file "/home/${USERNAME}/.ssh/authorized_keys"; then
-    existing_user_keys=true
-    info "User '${USERNAME}' already has valid SSH key(s):"
-    ssh-keygen -lf "/home/${USERNAME}/.ssh/authorized_keys" 2>/dev/null | sed 's/^/    /' || true
-    cat "/home/${USERNAME}/.ssh/authorized_keys" >> "$SSH_KEYS_STAGING"
-    printf '\n' >> "$SSH_KEYS_STAGING"
+  if [[ "$USER_EXISTS" == true ]]; then
+    local existing_home=""
+    existing_home="$(getent passwd "$USERNAME" | cut -d: -f6 || true)"
+    if [[ -n "$existing_home" && -s "${existing_home}/.ssh/authorized_keys" ]] && file_has_extractable_ssh_keys "${existing_home}/.ssh/authorized_keys"; then
+      existing_user_keys=true
+      info "User '${USERNAME}' already has valid SSH key(s) in ${existing_home}/.ssh/authorized_keys:"
+      ssh-keygen -lf "${existing_home}/.ssh/authorized_keys" 2>/dev/null | sed 's/^/    /' || true
+      import_clean_ssh_keys_from_file "${existing_home}/.ssh/authorized_keys" "$SSH_KEYS_STAGING" || true
+    fi
+  fi
+
+  local source_keys_file=""
+  local source_keys_label=""
+  if [[ -n "$sudo_user_keys_file" ]]; then
+    source_keys_file="$sudo_user_keys_file"
+    source_keys_label="$sudo_user_keys_file"
+  elif [[ "$root_keys_valid" == true ]]; then
+    source_keys_file="/root/.ssh/authorized_keys"
+    source_keys_label="/root/.ssh/authorized_keys"
   fi
 
   local need_manual_key=false
-  if [[ "$root_keys_valid" == true ]]; then
+  if [[ -n "$source_keys_file" ]]; then
     printf "\nChoose SSH key source for '%s':\n" "$USERNAME" >/dev/tty
-    printf "  1) Copy key(s) from /root/.ssh/authorized_keys (recommended)\n" >/dev/tty
+    printf "  1) Copy key(s) from %s (recommended; strips any forced-command options)\n" "$source_keys_label" >/dev/tty
     printf "  2) Paste a public SSH key manually\n" >/dev/tty
-    printf "  3) Copy root key(s) AND add another key manually\n" >/dev/tty
+    printf "  3) Copy key(s) from %s AND add another key manually\n" "$source_keys_label" >/dev/tty
     local key_choice=""
     while true; do
       prompt_read "Choice (1/2/3)" key_choice "1"
       case "$key_choice" in
         1)
-          cat /root/.ssh/authorized_keys >> "$SSH_KEYS_STAGING"
-          printf '\n' >> "$SSH_KEYS_STAGING"
+          import_clean_ssh_keys_from_file "$source_keys_file" "$SSH_KEYS_STAGING" || true
           break
           ;;
         2)
@@ -350,8 +513,7 @@ collect_inputs() {
           break
           ;;
         3)
-          cat /root/.ssh/authorized_keys >> "$SSH_KEYS_STAGING"
-          printf '\n' >> "$SSH_KEYS_STAGING"
+          import_clean_ssh_keys_from_file "$source_keys_file" "$SSH_KEYS_STAGING" || true
           need_manual_key=true
           break
           ;;
@@ -374,10 +536,15 @@ collect_inputs() {
 
   if [[ "$need_manual_key" == true ]]; then
     local pasted_key=""
+    local clean_pasted=""
     while true; do
       prompt_read "Paste your public SSH key (starts with ssh-ed25519 / ssh-rsa / ecdsa-...)" pasted_key ""
-      if validate_ssh_key_line "$pasted_key"; then
-        printf '%s\n' "${pasted_key//$'\r'/}" >> "$SSH_KEYS_STAGING"
+      if line_has_ssh_key_options "$pasted_key"; then
+        warn "Do not paste authorized_keys options (such as command=...). Paste only the public key starting with ssh-ed25519 / ssh-rsa / ecdsa-..."
+        continue
+      fi
+      if clean_pasted="$(extract_clean_ssh_key_line "$pasted_key")" && validate_ssh_key_line "$clean_pasted"; then
+        printf '%s\n' "$clean_pasted" >> "$SSH_KEYS_STAGING"
         ok "SSH key validated and added."
         if ! prompt_yes_no "Add another public SSH key?" "n"; then
           break
@@ -400,6 +567,7 @@ collect_inputs() {
 
   # 4. Firewall (UFW)
   section "Firewall (UFW)"
+  info "Detected SSH port(s) from sshd: ${SSH_PORTS_CSV}"
   OPEN_WEB_PORTS=true
   if ! prompt_yes_no "Open web ports 80/tcp, 443/tcp, and 443/udp (HTTP/HTTPS/HTTP3)?" "y"; then
     OPEN_WEB_PORTS=false
@@ -444,21 +612,34 @@ collect_inputs() {
   else
     local ram_mb=""
     ram_mb="$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)"
+    local free_mb=""
+    free_mb="$(df -Pm / | awk 'NR==2 {print $4}' 2>/dev/null || echo 0)"
     local default_swap="1G"
     if [[ "$ram_mb" -le 2048 ]]; then
       default_swap="2G"
     fi
-    info "Detected RAM: ~${ram_mb} MB."
+    info "Detected RAM: ~${ram_mb} MB; free disk on /: ~${free_mb} MB."
     while true; do
-      prompt_read "Swap size (e.g. 1G, 2G, or 0 to skip)" SWAP_SIZE "$default_swap"
+      prompt_read "Swap size (e.g. 1G, 2G, 512M, or 0 to skip)" SWAP_SIZE "$default_swap"
       if [[ "$SWAP_SIZE" == "0" || "${SWAP_SIZE,,}" == "no" || "${SWAP_SIZE,,}" == "skip" ]]; then
         CONFIGURE_SWAP=false
         break
-      elif [[ "$SWAP_SIZE" =~ ^[0-9]+[GM]$ ]]; then
+      elif [[ "$SWAP_SIZE" =~ ^([1-9][0-9]*)([GM])$ ]]; then
+        local req_num="${BASH_REMATCH[1]}"
+        local req_unit="${BASH_REMATCH[2]}"
+        local req_mb="$req_num"
+        if [[ "$req_unit" == "G" ]]; then
+          req_mb=$(( req_num * 1024 ))
+        fi
+        # Ensure at least 1024 MB remains free and swap is <= 50% of free space
+        if [[ "$free_mb" -gt 0 ]] && (( req_mb > free_mb / 2 || free_mb - req_mb < 1024 )); then
+          warn "Requested swap (${req_mb} MB) is too large for available free space (~${free_mb} MB on /). Choose a smaller size or 0."
+          continue
+        fi
         CONFIGURE_SWAP=true
         break
       else
-        warn "Use a size like 1G, 2G, 512M, or 0."
+        warn "Use a positive size like 1G, 2G, 512M, or 0 to skip."
       fi
     done
   fi
@@ -468,13 +649,14 @@ collect_inputs() {
   printf "  OS:                %s\n" "$OS_PRETTY"
   printf "  User:              %s (%s)\n" "$USERNAME" "$([[ "$USER_EXISTS" == true ]] && echo "existing" || echo "will be created")"
   printf "  Sudo password:     %s\n" "$([[ "$RESET_PASSWORD" == true ]] && echo "auto-generated (shown at the end)" || echo "unchanged")"
-  printf "  SSH keys:          %d valid key(s)\n" "$(wc -l < "$SSH_KEYS_STAGING")"
-  printf "  SSH hardening:     PermitRootLogin=no, PasswordAuth=no, AllowUsers=%s\n" "$USERNAME"
-  printf "  UFW firewall:      OpenSSH (limit)%s%s\n" \
+  printf "  SSH keys:          %d clean valid key(s)\n" "$(wc -l < "$SSH_KEYS_STAGING")"
+  printf "  SSH hardening:     PermitRootLogin=no, PasswordAuth=no, AllowUsers=%s (port: %s)\n" "$USERNAME" "$SSH_PORTS_CSV"
+  printf "  UFW firewall:      SSH port(s) %s (limit)%s%s\n" \
+    "$SSH_PORTS_CSV" \
     "$([[ "$OPEN_WEB_PORTS" == true ]] && echo ", 80/tcp, 443/tcp, 443/udp" || echo "")" \
     "$([[ "${#EXTRA_PORTS[@]}" -gt 0 ]] && echo ", ${EXTRA_PORTS[*]}" || echo "")"
-  printf "  Fail2ban:          sshd jail (auto-detected backend)\n"
-  printf "  Security updates:  unattended-upgrades (04:00 auto-reboot: %s)\n" "$([[ "$ENABLE_AUTO_REBOOT" == true ]] && echo "yes" || echo "no")"
+  printf "  Fail2ban:          sshd jail (port %s, banaction=ufw)\n" "$SSH_PORTS_CSV"
+  printf "  Security updates:  unattended-upgrades + unused kernel cleanup (04:00 auto-reboot: %s)\n" "$([[ "$ENABLE_AUTO_REBOOT" == true ]] && echo "yes" || echo "no")"
   printf "  Swap:              %s\n" "$([[ "$CONFIGURE_SWAP" == true ]] && echo "${SWAP_SIZE} + vm.swappiness=10" || echo "skip")"
   printf "  Journald:          SystemMaxUse=100M\n\n"
 
@@ -525,7 +707,9 @@ step_setup_user() {
 step_setup_ssh_keys() {
   section "3/9. Installing SSH authorized_keys"
   local user_home=""
+  local user_group=""
   user_home="$(getent passwd "$USERNAME" | cut -d: -f6)"
+  user_group="$(id -gn "$USERNAME")"
   if [[ -z "$user_home" || ! -d "$user_home" ]]; then
     err "Home directory not found for user '${USERNAME}'."
     exit 1
@@ -536,15 +720,15 @@ step_setup_ssh_keys() {
 
   mkdir -p "$ssh_dir"
   chmod 700 "$ssh_dir"
-  install -m 600 -o "$USERNAME" -g "$USERNAME" "$SSH_KEYS_STAGING" "$auth_keys"
-  chown "${USERNAME}:${USERNAME}" "$ssh_dir"
+  install -m 600 -o "$USERNAME" -g "$user_group" "$SSH_KEYS_STAGING" "$auth_keys"
+  chown "${USERNAME}:${user_group}" "$ssh_dir"
 
   if ! validate_ssh_key_file "$auth_keys"; then
     err "Critical error: ${auth_keys} failed validation! Aborting before SSH hardening."
     exit 1
   fi
 
-  ok "SSH keys installed in ${auth_keys} (mode 600)."
+  ok "SSH keys installed in ${auth_keys} (mode 600, owner ${USERNAME}:${user_group})."
 }
 
 step_harden_ssh() {
@@ -555,30 +739,44 @@ step_harden_ssh() {
 
   # Final anti-lockout guard
   if ! validate_ssh_key_file "$auth_keys"; then
-    err "Stop: '${USERNAME}' has no valid SSH key. Refusing to disable root/password login."
+    err "Stop: '${USERNAME}' has no valid clean SSH key. Refusing to disable root/password login."
     exit 1
   fi
 
   local sshd_main="/etc/ssh/sshd_config"
   local sshd_dir="/etc/ssh/sshd_config.d"
-  local hardening_file="${sshd_dir}/00-hardening.conf"
+  local hardening_file="${sshd_dir}/00-00-hardening.conf"
+  local legacy_hardening_file="${sshd_dir}/00-hardening.conf"
   local backup_main="${TMP_DIR}/sshd_config.bak"
 
   mkdir -p "$sshd_dir"
   cp "$sshd_main" "$backup_main"
 
-  if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$sshd_main"; then
-    warn "Include /etc/ssh/sshd_config.d/*.conf not found in ${sshd_main} — prepending it."
+  # OpenSSH uses first-match-wins: Include MUST appear ONCE and BEFORE any other
+  # directive in /etc/ssh/sshd_config (deduplicating any lower Include prevents
+  # duplicate-Subsystem errors from drop-ins during `sshd -t`).
+  local first_directive=""
+  first_directive="$(awk '!/^[[:space:]]*(#|$)/ {print; exit}' "$sshd_main" || true)"
+  local include_count=0
+  include_count="$(awk 'tolower($1)=="include" && $2=="/etc/ssh/sshd_config.d/*.conf" && (NF==2 || $3 ~ /^#/) {c++} END {print c+0}' "$sshd_main" || echo 0)"
+  if ! [[ "${first_directive,,}" =~ ^[[:space:]]*include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$) ]] || [[ "$include_count" -gt 1 ]]; then
+    info "Ensuring a single 'Include /etc/ssh/sshd_config.d/*.conf' is at the top of ${sshd_main} (OpenSSH first-match-wins)."
     {
       printf 'Include /etc/ssh/sshd_config.d/*.conf\n\n'
-      cat "$backup_main"
+      awk '!(tolower($1)=="include" && $2=="/etc/ssh/sshd_config.d/*.conf" && (NF==2 || $3 ~ /^#/))' "$backup_main"
     } > "$sshd_main"
+  fi
+
+  # Remove old filename if upgrading from an earlier run of this script
+  if [[ -f "$legacy_hardening_file" ]] && grep -q '^# Managed by server-security.sh' "$legacy_hardening_file" 2>/dev/null; then
+    rm -f "$legacy_hardening_file"
   fi
 
   cat > "$hardening_file" <<EOF
 # Managed by server-security.sh
 PermitRootLogin no
 PasswordAuthentication no
+PermitEmptyPasswords no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 AllowUsers ${USERNAME}
@@ -592,12 +790,57 @@ EOF
   mkdir -p /run/sshd
   chmod 0755 /run/sshd
 
-  if ! sshd -t; then
-    err "sshd -t failed! Rolling back SSH configuration changes..."
+  rollback_ssh() {
+    err "$1 — rolling back SSH configuration changes!"
     rm -f "$hardening_file"
     cp "$backup_main" "$sshd_main"
     exit 1
+  }
+
+  if ! sshd -t; then
+    rollback_ssh "sshd -t syntax validation failed"
   fi
+
+  # Verify effective runtime config with sshd -T (-C) BEFORE reloading sshd
+  local eff=""
+  eff="$(run_sshd_test_config)"
+  get_eff() {
+    printf '%s\n' "$eff" | awk -v k="$1" '$1==k {$1=""; sub(/^ /,""); print; exit}'
+  }
+
+  # Anti-lockout check: ensure AuthorizedKeysFile includes standard .ssh/authorized_keys
+  local eff_akf=""
+  eff_akf="$(get_eff authorizedkeysfile)"
+  if [[ -n "$eff_akf" && " ${eff_akf} " != *" .ssh/authorized_keys "* && " ${eff_akf} " != *" %h/.ssh/authorized_keys "* ]]; then
+    rollback_ssh "Custom AuthorizedKeysFile detected ('${eff_akf}'); refusing to lock out '${USERNAME}'"
+  fi
+
+  # Anti-lockout check: if AllowGroups is set, ensure USERNAME belongs to one of those groups
+  local eff_allowgroups=""
+  eff_allowgroups="$(get_eff allowgroups)"
+  if [[ -n "$eff_allowgroups" ]]; then
+    local user_groups=""
+    user_groups=" $(id -nG "$USERNAME") "
+    local matched_group=false
+    local g=""
+    for g in $eff_allowgroups; do
+      if [[ "$user_groups" == *" ${g} "* ]]; then
+        matched_group=true
+        break
+      fi
+    done
+    if [[ "$matched_group" == false ]]; then
+      rollback_ssh "sshd AllowGroups ('${eff_allowgroups}') excludes '${USERNAME}'; add '${USERNAME}' to an allowed group first"
+    fi
+  fi
+
+  # Verify hardening actually took effect (not shadowed by an earlier directive)
+  if [[ "$(get_eff permitrootlogin)" != "no" || "$(get_eff passwordauthentication)" != "no" || "$(get_eff pubkeyauthentication)" != "yes" ]]; then
+    rollback_ssh "Effective sshd -T directives did not apply hardening (check earlier drop-in files in ${sshd_dir})"
+  fi
+
+  # Refresh detected SSH ports after config validation
+  detect_ssh_ports
 
   local ssh_svc=""
   ssh_svc="$(detect_ssh_service)"
@@ -609,7 +852,7 @@ EOF
   else
     systemctl restart "${ssh_svc}.service"
   fi
-  ok "SSH hardening applied (${hardening_file}); service '${ssh_svc}' reloaded."
+  ok "SSH hardening applied (${hardening_file}); service '${ssh_svc}' reloaded (port: ${SSH_PORTS_CSV})."
 }
 
 step_setup_ufw() {
@@ -620,11 +863,10 @@ step_setup_ufw() {
   ufw default deny incoming
   ufw default allow outgoing
 
-  if ufw app list 2>/dev/null | grep -qw 'OpenSSH'; then
-    ufw limit OpenSSH
-  else
-    ufw limit 22/tcp
-  fi
+  local sp=""
+  for sp in "${SSH_PORTS[@]}"; do
+    ufw limit "${sp}/tcp" comment "SSH"
+  done
 
   if [[ "$OPEN_WEB_PORTS" == true ]]; then
     ufw allow 80/tcp
@@ -638,7 +880,8 @@ step_setup_ufw() {
   done
 
   ufw --force enable
-  ok "UFW firewall enabled."
+  ok "UFW firewall enabled (SSH rate-limited on port(s): ${SSH_PORTS_CSV})."
+  info "Note: Docker published container ports bypass UFW INPUT rules; bind internal services to 127.0.0.1: if ever exposed."
 }
 
 step_setup_fail2ban() {
@@ -646,40 +889,50 @@ step_setup_fail2ban() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get -y install fail2ban
 
-  local use_systemd_backend=false
+  local banaction="ufw"
+  local banaction_allports="ufw"
+  if [[ ! -f /etc/fail2ban/action.d/ufw.conf ]]; then
+    if command -v nft >/dev/null 2>&1; then
+      banaction="nftables-multiport"
+      banaction_allports="nftables-allports"
+    else
+      banaction="iptables-multiport"
+      banaction_allports="iptables-allports"
+    fi
+  fi
+
+  local sshd_backend="auto"
   if [[ ! -f /var/log/auth.log ]] || ! systemctl is-active --quiet rsyslog 2>/dev/null; then
-    use_systemd_backend=true
-    info "Using Fail2ban backend = systemd (standard on Ubuntu 24.04/26.04 and Debian 12+)."
-    apt-get -y install python3-systemd || warn "Could not install python3-systemd; falling back to default systemd backend."
+    apt-get -y install python3-systemd >/dev/null 2>&1 || true
+    if python3 -c 'import systemd.journal' >/dev/null 2>&1; then
+      sshd_backend="systemd"
+      info "Using Fail2ban backend = systemd (python3-systemd verified)."
+    else
+      warn "python3-systemd unavailable — installing rsyslog so Fail2ban can monitor /var/log/auth.log."
+      apt-get -y install rsyslog >/dev/null 2>&1 || true
+      systemctl enable --now rsyslog >/dev/null 2>&1 || true
+      sshd_backend="auto"
+    fi
   fi
 
-  if [[ "$use_systemd_backend" == true ]]; then
-    cat > /etc/fail2ban/jail.local <<'EOF'
+  cat > /etc/fail2ban/jail.local <<EOF
 [DEFAULT]
 bantime = 1h
 findtime = 10m
 maxretry = 5
+banaction = ${banaction}
+banaction_allports = ${banaction_allports}
 
 [sshd]
 enabled = true
-backend = systemd
+port = ${SSH_PORTS_CSV}
+backend = ${sshd_backend}
 EOF
-  else
-    cat > /etc/fail2ban/jail.local <<'EOF'
-[DEFAULT]
-bantime = 1h
-findtime = 10m
-maxretry = 5
-
-[sshd]
-enabled = true
-EOF
-  fi
 
   systemctl enable --now fail2ban
   systemctl restart fail2ban
   sleep 2
-  ok "Fail2ban started."
+  ok "Fail2ban started (banaction=${banaction}, backend=${sshd_backend}, port=${SSH_PORTS_CSV})."
 }
 
 step_setup_unattended_upgrades() {
@@ -692,6 +945,11 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
 
+  cat > /etc/apt/apt.conf.d/51unattended-cleanup <<'EOF'
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+EOF
+
   if [[ "$ENABLE_AUTO_REBOOT" == true ]]; then
     cat > /etc/apt/apt.conf.d/52unattended-reboot <<'EOF'
 Unattended-Upgrade::Automatic-Reboot "true";
@@ -701,7 +959,29 @@ EOF
     rm -f /etc/apt/apt.conf.d/52unattended-reboot
   fi
 
-  ok "Unattended security upgrades configured."
+  ok "Unattended security upgrades and unused kernel/dependency cleanup configured."
+}
+
+create_swapfile_dd() {
+  local swapfile="$1"
+  local size_spec="$2"
+  local count_mb=1024
+  if [[ "$size_spec" =~ ^([0-9]+)G$ ]]; then
+    count_mb=$(( BASH_REMATCH[1] * 1024 ))
+  elif [[ "$size_spec" =~ ^([0-9]+)M$ ]]; then
+    count_mb="${BASH_REMATCH[1]}"
+  fi
+  (
+    umask 077
+    : > "$swapfile"
+    # Disable copy-on-write on Btrfs before writing blocks
+    if command -v chattr >/dev/null 2>&1; then
+      chattr +C "$swapfile" 2>/dev/null || true
+    fi
+    dd if=/dev/zero of="$swapfile" bs=1M count="$count_mb" status=progress
+  )
+  chmod 600 "$swapfile"
+  mkswap "$swapfile" >/dev/null
 }
 
 step_setup_swap() {
@@ -712,28 +992,33 @@ step_setup_swap() {
   fi
 
   local swapfile="/swapfile"
+  local used_fallocate=false
   if [[ -f "$swapfile" ]]; then
     warn "${swapfile} already exists — skipping file creation."
-  else
-    if ! fallocate -l "$SWAP_SIZE" "$swapfile" 2>/dev/null; then
-      warn "fallocate failed on this filesystem — creating swap via dd..."
-      local count_mb=1024
-      if [[ "$SWAP_SIZE" =~ ^([0-9]+)G$ ]]; then
-        count_mb=$(( BASH_REMATCH[1] * 1024 ))
-      elif [[ "$SWAP_SIZE" =~ ^([0-9]+)M$ ]]; then
-        count_mb="${BASH_REMATCH[1]}"
-      fi
-      dd if=/dev/zero of="$swapfile" bs=1M count="$count_mb" status=progress
-    fi
     chmod 600 "$swapfile"
-    mkswap "$swapfile" >/dev/null
+  else
+    if (umask 077; fallocate -l "$SWAP_SIZE" "$swapfile" 2>/dev/null); then
+      chmod 600 "$swapfile"
+      mkswap "$swapfile" >/dev/null
+      used_fallocate=true
+    else
+      warn "fallocate failed on this filesystem — creating swap via dd..."
+      create_swapfile_dd "$swapfile" "$SWAP_SIZE"
+    fi
   fi
 
   if ! swapon --show=NAME --noheadings | grep -qx "$swapfile"; then
-    if ! swapon "$swapfile"; then
-      warn "Could not enable swap (may be restricted by VPS virtualization). Removing ${swapfile}."
-      rm -f "$swapfile"
-      return 0
+    if ! swapon "$swapfile" 2>/dev/null; then
+      if [[ "$used_fallocate" == true ]]; then
+        warn "swapon rejected fallocate swapfile (common on Btrfs/XFS) — recreating via dd..."
+        rm -f "$swapfile"
+        create_swapfile_dd "$swapfile" "$SWAP_SIZE"
+      fi
+      if ! swapon "$swapfile"; then
+        warn "Could not enable swap (may be restricted by VPS virtualization). Removing ${swapfile}."
+        rm -f "$swapfile"
+        return 0
+      fi
     fi
   fi
 
@@ -770,13 +1055,13 @@ run_verification() {
   local perm=""
   perm="$(stat -c '%a' "$auth_keys" 2>/dev/null || echo '???')"
   if validate_ssh_key_file "$auth_keys" && [[ "$perm" == "600" ]]; then
-    record_check OK "SSH authorized_keys" "$(wc -l < "$auth_keys") key(s), mode ${perm}"
+    record_check OK "SSH authorized_keys" "$(wc -l < "$auth_keys") clean key(s), mode ${perm}"
   else
     record_check FAIL "SSH authorized_keys" "check ${auth_keys} (mode: ${perm})"
   fi
 
   local sshd_effective=""
-  sshd_effective="$(sshd -T 2>/dev/null || true)"
+  sshd_effective="$(run_sshd_test_config)"
   check_sshd_opt() {
     local opt="$1"
     local expected="$2"
@@ -790,13 +1075,14 @@ run_verification() {
   }
   check_sshd_opt "permitrootlogin" "no"
   check_sshd_opt "passwordauthentication" "no"
+  check_sshd_opt "permitemptypasswords" "no"
   check_sshd_opt "kbdinteractiveauthentication" "no"
   check_sshd_opt "pubkeyauthentication" "yes"
   check_sshd_opt "allowusers" "$USERNAME"
   check_sshd_opt "maxauthtries" "3"
 
   if ufw status 2>/dev/null | grep -q '^Status: active'; then
-    record_check OK "UFW firewall" "active"
+    record_check OK "UFW firewall" "active (SSH port(s): ${SSH_PORTS_CSV})"
   else
     record_check FAIL "UFW firewall" "not active"
   fi
@@ -837,11 +1123,17 @@ run_verification() {
 
 print_final_summary() {
   local display_ip="${SERVER_IP:-<SERVER_IP>}"
+  local primary_ssh_port="${SSH_PORTS[0]:-22}"
+  local ssh_port_flag=""
+  if [[ "$primary_ssh_port" != "22" ]]; then
+    ssh_port_flag="-p ${primary_ssh_port} "
+  fi
 
   printf "\n${C_BOLD}======================================================================${C_RESET}\n"
   printf "${C_BOLD}${C_GREEN}  SERVER HARDENING COMPLETE${C_RESET}\n"
   printf "${C_BOLD}======================================================================${C_RESET}\n"
   printf "  Server IP:      %s\n" "$display_ip"
+  printf "  SSH port(s):    %s\n" "$SSH_PORTS_CSV"
   printf "  Username:       %s\n" "$USERNAME"
   if [[ -n "$GENERATED_PASSWORD" ]]; then
     printf "  Sudo password:  ${C_BOLD}${C_YELLOW}%s${C_RESET}\n" "$GENERATED_PASSWORD"
@@ -853,6 +1145,7 @@ print_final_summary() {
   cat <<EOF
     Host ${SSH_ALIAS}
       HostName ${display_ip}
+      Port ${primary_ssh_port}
       User ${USERNAME}
       IdentityFile ~/.ssh/id_ed25519
 EOF
@@ -860,12 +1153,12 @@ EOF
   printf "  ${C_BOLD}${C_RED}IMPORTANT: Do NOT close this terminal until you test in a NEW window:${C_RESET}\n\n"
   cat <<EOF
     1) Verify key login and sudo:
-       ssh ${USERNAME}@${display_ip}
+       ssh ${ssh_port_flag}${USERNAME}@${display_ip}
        sudo whoami                         # expected output: root
 
     2) Verify root and password login are rejected:
-       ssh root@${display_ip}              # should be denied
-       ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password ${USERNAME}@${display_ip}
+       ssh ${ssh_port_flag}root@${display_ip}              # should be denied
+       ssh ${ssh_port_flag}-o PubkeyAuthentication=no -o PreferredAuthentications=password ${USERNAME}@${display_ip}
 EOF
   printf "${C_BOLD}======================================================================${C_RESET}\n"
 

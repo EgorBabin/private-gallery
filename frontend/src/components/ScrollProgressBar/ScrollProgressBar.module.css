@@ -5,10 +5,9 @@
   left: 0;
   border-radius: 0 4px 0 0;
   bottom: 0;
-  z-index: 200;
+  z-index: 45;
   transform: scaleX(0);
   transform-origin: left center;
-  will-change: transform;
   pointer-events: none;
 
   background: linear-gradient(
