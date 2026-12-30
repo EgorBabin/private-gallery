@@ -1,8 +1,14 @@
 import { useCallback, useRef } from 'react';
 import { invalidateSessionCache } from '@/hooks/useCheckSession';
 import { t } from '@/i18n';
-import { ApiError, normalizeToastStatus } from '@/utils/apiResponse';
 import {
+  ApiError,
+  normalizeServerErrorMessage,
+  normalizeToastStatus,
+  parseRetryAfterSeconds,
+} from '@/utils/apiResponse';
+import {
+  CSRF_FETCH_TIMEOUT_MS,
   getCsrfToken,
   invalidateCsrfToken,
   isInvalidCsrfResponse,
@@ -22,14 +28,6 @@ const UPLOAD_IDLE_TIMEOUT_MS = 120_000;
 const SERVER_PROCESSING_TIMEOUT_MS = 300_000;
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
-const FRIENDLY_HTTP_ERROR_KEYS = {
-  413: 'errors.http413',
-  429: 'errors.http429',
-  502: 'errors.http502',
-  504: 'errors.http504',
-  507: 'errors.http507',
-};
 
 function assertSameOriginRequest(url) {
   const raw =
@@ -82,7 +80,7 @@ function createAbortError() {
   return err;
 }
 
-function formatXhrErrorMessage(httpStatus, data, ok) {
+function formatXhrErrorMessage(httpStatus, data, ok, retryAfterSec = null) {
   if (ok) {
     return (
       (typeof data?.message === 'string' && data.message.trim()) ||
@@ -96,14 +94,11 @@ function formatXhrErrorMessage(httpStatus, data, ok) {
     (typeof data?.message === 'string' && data.message.trim()) ||
     (typeof data?.error === 'string' && data.error.trim()) ||
     '';
-  if (serverMessage) {
-    return serverMessage;
-  }
-  const friendlyKey = FRIENDLY_HTTP_ERROR_KEYS[httpStatus];
-  return (
-    (friendlyKey ? t(friendlyKey) : '') ||
-    t('errors.uploadStatus', { status: httpStatus })
-  );
+  return normalizeServerErrorMessage(serverMessage, httpStatus, {
+    code: data?.code,
+    retryAfterSec,
+    fallback: t('errors.uploadStatus', { status: httpStatus }),
+  });
 }
 
 export function useCsrfFetch() {
@@ -130,7 +125,10 @@ export function useCsrfFetch() {
 
     let activeToken = null;
     if (isMutating) {
-      activeToken = await getCsrfToken();
+      activeToken = await getCsrfToken({
+        signal: options.signal,
+        timeoutMs: CSRF_FETCH_TIMEOUT_MS,
+      });
       if (!activeToken) throw new Error(t('errors.csrfNotReady'));
     }
 
@@ -140,7 +138,7 @@ export function useCsrfFetch() {
       invalidateSessionCache();
       invalidateCsrfToken();
       invalidateAllGalleryCaches();
-      void clearAllOfflineCaches();
+      void clearAllOfflineCaches({ preserveShell: true });
       return res;
     }
 
@@ -159,13 +157,15 @@ export function useCsrfFetch() {
         const refreshedToken = await getCsrfToken({
           forceRefresh: true,
           failedToken: activeToken,
+          signal: options.signal,
+          timeoutMs: CSRF_FETCH_TIMEOUT_MS,
         });
         const retryRes = await sendWithToken(refreshedToken);
         if (retryRes.status === 401) {
           invalidateSessionCache();
           invalidateCsrfToken();
           invalidateAllGalleryCaches();
-          void clearAllOfflineCaches();
+          void clearAllOfflineCaches({ preserveShell: true });
         }
         return retryRes;
       }
@@ -196,7 +196,7 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
           const xhr = new XMLHttpRequest();
           let settled = false;
           let timedOut = false;
-          let uploadCompleted = false;
+          let uploadFinished = false;
           let lastProgressAt = 0;
           let lastTotal = 0;
           let watchdogTimer = null;
@@ -231,6 +231,9 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
           const finishReject = (err) => {
             if (settled) return;
             settled = true;
+            if (err instanceof ApiError) {
+              err.uploadFinished = Boolean(uploadFinished);
+            }
             cleanup();
             reject(err);
           };
@@ -313,11 +316,12 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
           };
 
           xhr.upload.onload = () => {
+            const alreadyFinished = uploadFinished;
+            uploadFinished = true;
             resetWatchdog(SERVER_PROCESSING_TIMEOUT_MS);
-            if (typeof onProgress !== 'function' || uploadCompleted) {
+            if (typeof onProgress !== 'function' || alreadyFinished) {
               return;
             }
-            uploadCompleted = true;
             onProgress({
               loaded: lastTotal,
               total: lastTotal,
@@ -336,7 +340,9 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
               invalidateSessionCache();
               invalidateCsrfToken();
               invalidateAllGalleryCaches();
-              const wipePromise = clearAllOfflineCachesBounded(800);
+              const wipePromise = clearAllOfflineCachesBounded(800, {
+                preserveShell: true,
+              });
               const rawDest =
                 data?.redirect || xhr.getResponseHeader('x-redirect');
               const safeDest = resolveSafeRedirect(rawDest, '/login');
@@ -359,7 +365,13 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
               return;
             }
 
-            const message = formatXhrErrorMessage(httpStatus, data, ok);
+            const retryAfterSec = ok ? null : parseRetryAfterSeconds(xhr);
+            const message = formatXhrErrorMessage(
+              httpStatus,
+              data,
+              ok,
+              retryAfterSec,
+            );
             const status = normalizeToastStatus(data?.status, {
               ok,
               httpStatus,
@@ -371,6 +383,8 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
                   status,
                   httpStatus,
                   payload: data,
+                  code: data?.code ?? null,
+                  retryAfterSec,
                 }),
               );
               return;
@@ -415,7 +429,21 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
           xhr.send(formData);
         });
 
-      const activeToken = await getCsrfToken();
+      let activeToken;
+      try {
+        activeToken = await getCsrfToken({
+          signal,
+          timeoutMs: CSRF_FETCH_TIMEOUT_MS,
+        });
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          typeof err.uploadFinished !== 'boolean'
+        ) {
+          err.uploadFinished = false;
+        }
+        throw err;
+      }
       if (signal?.aborted) {
         throw createAbortError();
       }
@@ -428,10 +456,23 @@ export function useCsrfUpload({ onUnauthorized } = {}) {
           isInvalidCsrfResponse(err.httpStatus, err.payload) &&
           !signal?.aborted
         ) {
-          const refreshedToken = await getCsrfToken({
-            forceRefresh: true,
-            failedToken: activeToken,
-          });
+          let refreshedToken;
+          try {
+            refreshedToken = await getCsrfToken({
+              forceRefresh: true,
+              failedToken: activeToken,
+              signal,
+              timeoutMs: CSRF_FETCH_TIMEOUT_MS,
+            });
+          } catch (refreshErr) {
+            if (
+              refreshErr instanceof ApiError &&
+              typeof refreshErr.uploadFinished !== 'boolean'
+            ) {
+              refreshErr.uploadFinished = false;
+            }
+            throw refreshErr;
+          }
           if (signal?.aborted) {
             throw createAbortError();
           }

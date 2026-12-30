@@ -1454,7 +1454,9 @@ export async function downloadS3ToFile(key, destPath, opts = {}) {
             }
             bodyStream = data.Body;
 
-            const writeStream = fs.createWriteStream(destPath);
+            const writeStream = fs.createWriteStream(destPath, {
+                mode: 0o600,
+            });
             if (signal) {
                 await pipeline(bodyStream, writeStream, { signal });
             } else {
@@ -1543,6 +1545,174 @@ export async function getObjectBufferFromS3(key, opts = {}) {
         chunks.push(buf);
     }
     return Buffer.concat(chunks, total);
+}
+
+/**
+ * Читает байтовый диапазон объекта S3 (`Range: bytes=startByte-endByte`)
+ * с жёстким ограничением размера буфера `maxBytes`.
+ * При HTTP 416 InvalidRange (пустой файл или диапазон за пределами EOF)
+ * возвращает пустой Buffer без исключения.
+ */
+export async function getObjectRangeBufferFromS3(
+    key,
+    startByte,
+    endByte,
+    opts = {},
+) {
+    const normalizedKey = normalizeMetaKey(key);
+    if (!normalizedKey) {
+        const err = new Error('S3 key is required');
+        err.code = 'InvalidKey';
+        throw err;
+    }
+
+    if (
+        typeof startByte !== 'number' ||
+        typeof endByte !== 'number' ||
+        !Number.isSafeInteger(startByte) ||
+        startByte < 0 ||
+        !Number.isSafeInteger(endByte) ||
+        endByte < startByte
+    ) {
+        const err = new Error(
+            `Invalid byte range: ${String(startByte)}-${String(endByte)}`,
+        );
+        err.code = 'InvalidRange';
+        throw err;
+    }
+    const start = startByte;
+    const end = endByte;
+
+    const { signal = null, maxBytes = null, client = s3 } = opts;
+    const requestedBytes = end - start + 1;
+    let explicitLimit = null;
+    if (maxBytes !== undefined && maxBytes !== null) {
+        if (
+            typeof maxBytes !== 'number' ||
+            !Number.isSafeInteger(maxBytes) ||
+            maxBytes <= 0
+        ) {
+            const err = new Error(
+                `Invalid maxBytes limit: ${String(maxBytes)}`,
+            );
+            err.code = 'InvalidMaxBytes';
+            throw err;
+        }
+        explicitLimit = maxBytes;
+    }
+    if (explicitLimit !== null && requestedBytes > explicitLimit) {
+        const err = new Error(
+            `Requested S3 range for "${normalizedKey}" (${requestedBytes} bytes) exceeds maxBytes limit (${explicitLimit})`,
+        );
+        err.code = 'ObjectTooLarge';
+        throw err;
+    }
+    const limit = explicitLimit !== null ? explicitLimit : requestedBytes;
+
+    let data;
+    try {
+        const cmd = new GetObjectCommand({
+            Bucket: BUCKET,
+            Key: normalizedKey,
+            Range: `bytes=${start}-${end}`,
+        });
+        data = await client.send(
+            cmd,
+            signal ? { abortSignal: signal } : undefined,
+        );
+    } catch (err) {
+        const status = Number(
+            err?.$metadata?.httpStatusCode ?? err?.statusCode ?? err?.status,
+        );
+        const code = String(err?.Code || err?.code || err?.name || '');
+        if (status === 416 || code === 'InvalidRange') {
+            return Buffer.alloc(0);
+        }
+        throw err;
+    }
+
+    if (!data?.Body) {
+        return Buffer.alloc(0);
+    }
+
+    const destroyBody = () => {
+        if (typeof data.Body.destroy === 'function') {
+            try {
+                data.Body.destroy();
+            } catch {
+                // ignore stream destroy errors
+            }
+        }
+    };
+
+    if (
+        Number.isFinite(Number(data.ContentLength)) &&
+        Number(data.ContentLength) > limit
+    ) {
+        destroyBody();
+        const err = new Error(
+            `S3 range response for "${normalizedKey}" exceeds maxBytes limit (${limit})`,
+        );
+        err.code = 'ObjectTooLarge';
+        throw err;
+    }
+
+    if (signal?.aborted) {
+        destroyBody();
+        const abortErr = new Error('S3 range transfer aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+
+    const onAbort = () => {
+        destroyBody();
+    };
+    if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const chunks = [];
+    let total = 0;
+    try {
+        for await (const chunk of data.Body) {
+            if (signal?.aborted) {
+                destroyBody();
+                const abortErr = new Error('S3 range transfer aborted');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+            }
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.length;
+            if (total > limit) {
+                destroyBody();
+                const err = new Error(
+                    `S3 range response for "${normalizedKey}" exceeds maxBytes limit (${limit})`,
+                );
+                err.code = 'ObjectTooLarge';
+                throw err;
+            }
+            chunks.push(buf);
+        }
+        if (signal?.aborted) {
+            destroyBody();
+            const abortErr = new Error('S3 range transfer aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+        return Buffer.concat(chunks, total);
+    } catch (err) {
+        destroyBody();
+        if (signal?.aborted && err?.name !== 'AbortError') {
+            const abortErr = new Error('S3 range transfer aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+        throw err;
+    } finally {
+        if (signal) {
+            signal.removeEventListener('abort', onAbort);
+        }
+    }
 }
 
 export async function deleteFromS3(key) {

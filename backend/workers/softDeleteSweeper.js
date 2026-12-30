@@ -2,6 +2,7 @@ import path from 'path';
 import { deleteFromS3, listObjects } from '../utils/s3Client.js';
 import { syncCardByPath } from '../utils/galleryCardSync.js';
 import { deleteMediaMetadataKeys } from '../utils/mediaDimensions.js';
+import { pruneShareSelectedItems } from '../utils/shareStore.js';
 import { parseSoftDeleteBase } from '../utils/deletionMarker.js';
 import {
     acquireFolderSweepLock,
@@ -103,6 +104,7 @@ function parseDeleteBaseFromPreviewKey(key, folderPath) {
 
     return {
         deleteBase: baseNoExt,
+        originalBase: meta.originalBase,
         deleteAt: meta.deleteAt,
     };
 }
@@ -187,9 +189,11 @@ async function collectKeysByBaseForFolder(
     folderPath,
     dueBaseSet,
     listFn = listObjects,
+    { activePreviewKeysOut = null } = {},
 ) {
+    const previewPrefix = `${PREVIEW_ROOT}${folderPath}/`;
     const prefixes = [
-        `${PREVIEW_ROOT}${folderPath}/`,
+        previewPrefix,
         ...SCREEN_DIRS.map((dir) => `${dir}/${folderPath}/`),
         `${ORIGINAL_ROOT}${folderPath}/`,
         `${ORIGINAL_VIDEO_ROOT}${folderPath}/`,
@@ -213,6 +217,13 @@ async function collectKeysByBaseForFolder(
 
             const baseWithExt = path.posix.basename(cleanKey);
             const baseNoExt = stripExt(baseWithExt);
+            if (
+                activePreviewKeysOut &&
+                cleanKey.startsWith(previewPrefix) &&
+                !parseSoftDeleteBase(baseNoExt)
+            ) {
+                activePreviewKeysOut.add(cleanKey);
+            }
             if (!dueBaseSet.has(baseNoExt)) {
                 continue;
             }
@@ -256,6 +267,12 @@ export async function sweepExpiredSoftDeletedMedia(
     const syncFn = deps.syncCardByPath || syncCardByPath;
     const deleteMetadata =
         deps.deleteMediaMetadataKeys || deleteMediaMetadataKeys;
+    const pruneShares =
+        deps.pruneShareSelectedItems !== undefined
+            ? deps.pruneShareSelectedItems
+            : !deps.listObjects
+              ? pruneShareSelectedItems
+              : null;
     const getBusyFolders =
         deps.getFoldersWithActiveJobs || getFoldersWithActiveJobs;
     const runExclusive =
@@ -358,10 +375,12 @@ export async function sweepExpiredSoftDeletedMedia(
             }
 
             try {
+                const activePreviewKeys = new Set();
                 const groups = await collectKeysByBaseForFolder(
                     folderPath,
                     dueBaseSet,
                     listFn,
+                    { activePreviewKeysOut: activePreviewKeys },
                 );
                 if (groups.size === 0) {
                     return;
@@ -433,6 +452,31 @@ export async function sweepExpiredSoftDeletedMedia(
                             metaErr.message,
                         );
                     }
+                    if (typeof pruneShares === 'function') {
+                        const sharePruneKeys = [];
+                        for (const delPreviewKey of deletedPreviewKeys) {
+                            sharePruneKeys.push(delPreviewKey);
+                            const parsedDel = parseDeleteBaseFromPreviewKey(
+                                delPreviewKey,
+                                folderPath,
+                            );
+                            if (parsedDel?.originalBase) {
+                                const canonicalKey = `${PREVIEW_ROOT}${folderPath}/${parsedDel.originalBase}.webp`;
+                                if (!activePreviewKeys.has(canonicalKey)) {
+                                    sharePruneKeys.push(canonicalKey);
+                                }
+                            }
+                        }
+                        try {
+                            await pruneShares(sharePruneKeys);
+                        } catch (shareErr) {
+                            console.error(
+                                'Failed to prune share_links selected_items after expired media cleanup',
+                                folderPath,
+                                shareErr.message,
+                            );
+                        }
+                    }
                 }
 
                 if (folderDeleted > 0) {
@@ -492,6 +536,236 @@ export async function sweepExpiredSoftDeletedMedia(
         syncedFolders,
         skippedFolders,
     };
+}
+
+/**
+ * Принудительно (по запросу администратора) безвозвратно удаляет указанные
+ * soft-deleted preview-ключи и все их варианты в S3, используя те же гарантии,
+ * что и автоматический sweeper:
+ * - межпроцессная блокировка папки `acquireFolderSweepLock`;
+ * - удаление всех не-preview вариантов строго ДО `preview/`;
+ * - очистка `public.media_metadata` и удаление ключей из `share_links.selected_items`;
+ * - пересчёт карточки `syncCardByPath`.
+ *
+ * @param {string[]} keys
+ * @param {object} deps
+ * @returns {Promise<{ purged: string[], failed: Array<{ key: string, reason: string }> }>}
+ */
+export async function purgePendingDeleteKeys(keys, deps = {}) {
+    const listFn = deps.listObjects || listObjects;
+    const deleteFn = deps.deleteFromS3 || deleteFromS3;
+    const syncFn = deps.syncCardByPath || syncCardByPath;
+    const deleteMetadata =
+        deps.deleteMediaMetadataKeys || deleteMediaMetadataKeys;
+    const pruneShares =
+        deps.pruneShareSelectedItems !== undefined
+            ? deps.pruneShareSelectedItems
+            : pruneShareSelectedItems;
+    const acquireLock = deps.acquireFolderSweepLock || acquireFolderSweepLock;
+    const releaseLock = deps.releaseFolderSweepLock || releaseFolderSweepLock;
+    const touchLock = deps.touchJobLock || touchJobLock;
+
+    const purged = [];
+    const failed = [];
+    const byFolder = new Map();
+    const seenKeys = new Set();
+
+    for (const rawKey of Array.isArray(keys) ? keys : []) {
+        const rawStr = typeof rawKey === 'string' ? rawKey.trim() : '';
+        if (
+            !rawStr ||
+            rawStr.includes('..') ||
+            rawStr.includes('\\') ||
+            rawStr.includes('\0')
+        ) {
+            failed.push({ key: String(rawKey || ''), reason: 'invalid_key' });
+            continue;
+        }
+        const cleanKey = sanitizeKey(rawStr);
+        if (seenKeys.has(cleanKey)) {
+            continue;
+        }
+        seenKeys.add(cleanKey);
+
+        const folderPath = extractFolderPathFromPreviewKey(cleanKey);
+        if (!folderPath) {
+            failed.push({ key: cleanKey, reason: 'invalid_key' });
+            continue;
+        }
+        const parsed = parseDeleteBaseFromPreviewKey(cleanKey, folderPath);
+        if (!parsed) {
+            failed.push({ key: cleanKey, reason: 'not_pending_delete' });
+            continue;
+        }
+
+        const list = byFolder.get(folderPath) || [];
+        list.push({
+            key: cleanKey,
+            deleteBase: parsed.deleteBase,
+            originalBase: parsed.originalBase,
+        });
+        byFolder.set(folderPath, list);
+    }
+
+    for (const [folderPath, items] of byFolder.entries()) {
+        const sweepLock = await acquireLock(folderPath);
+        if (!sweepLock?.acquired) {
+            for (const item of items) {
+                failed.push({ key: item.key, reason: 'folder_busy' });
+            }
+            continue;
+        }
+
+        let lockHeartbeat = null;
+        if (sweepLock.id) {
+            lockHeartbeat = setInterval(() => {
+                touchLock(sweepLock.id, sweepLock.lockToken).catch(() => {});
+            }, 60 * 1000);
+            if (typeof lockHeartbeat.unref === 'function') {
+                lockHeartbeat.unref();
+            }
+        }
+
+        try {
+            const dueBaseSet = new Set(items.map((item) => item.deleteBase));
+            const activePreviewKeys = new Set();
+            const groups = await collectKeysByBaseForFolder(
+                folderPath,
+                dueBaseSet,
+                listFn,
+                { activePreviewKeysOut: activePreviewKeys },
+            );
+
+            const deletedPreviewKeys = [];
+            const sharePruneKeys = [];
+            let folderDeletedAny = false;
+
+            for (const item of items) {
+                const group = groups.get(item.deleteBase);
+                if (
+                    !group ||
+                    (group.previewKeys.length === 0 &&
+                        group.variantKeys.length === 0)
+                ) {
+                    failed.push({ key: item.key, reason: 'not_found' });
+                    continue;
+                }
+
+                // Фаза 1: удаляем все не-preview варианты ДО preview/
+                if (group.variantKeys.length > 0) {
+                    const variantRes = await deleteKeysTracked(
+                        group.variantKeys,
+                        deleteFn,
+                    );
+                    if (variantRes.succeeded.length > 0) {
+                        folderDeletedAny = true;
+                    }
+                    if (variantRes.failed.length > 0) {
+                        failed.push({
+                            key: item.key,
+                            reason: 'variant_delete_failed',
+                        });
+                        continue;
+                    }
+                }
+
+                // Фаза 2: удаляем preview/ только если все варианты очищены
+                if (group.previewKeys.length > 0) {
+                    const previewRes = await deleteKeysTracked(
+                        group.previewKeys,
+                        deleteFn,
+                    );
+                    if (previewRes.succeeded.length > 0) {
+                        folderDeletedAny = true;
+                    }
+                    if (previewRes.failed.length > 0) {
+                        failed.push({
+                            key: item.key,
+                            reason: 'preview_delete_failed',
+                        });
+                        continue;
+                    }
+                    deletedPreviewKeys.push(...previewRes.succeeded);
+                    sharePruneKeys.push(...previewRes.succeeded);
+                }
+
+                const originalPreviewKey = `${PREVIEW_ROOT}${folderPath}/${item.originalBase}.webp`;
+                if (!activePreviewKeys.has(originalPreviewKey)) {
+                    sharePruneKeys.push(originalPreviewKey);
+                }
+                purged.push(item.key);
+            }
+
+            if (deletedPreviewKeys.length > 0) {
+                try {
+                    await deleteMetadata(deletedPreviewKeys);
+                } catch (metaErr) {
+                    console.error(
+                        'Failed to prune media_metadata after manual purge',
+                        folderPath,
+                        metaErr?.message || metaErr,
+                    );
+                }
+                if (
+                    typeof pruneShares === 'function' &&
+                    sharePruneKeys.length > 0
+                ) {
+                    try {
+                        await pruneShares(sharePruneKeys);
+                    } catch (shareErr) {
+                        console.error(
+                            'Failed to prune share_links selected_items after manual purge',
+                            folderPath,
+                            shareErr?.message || shareErr,
+                        );
+                    }
+                }
+            }
+
+            if (folderDeletedAny) {
+                try {
+                    await syncFn(folderPath);
+                } catch (syncErr) {
+                    console.error(
+                        'Failed to sync card after manual purge',
+                        folderPath,
+                        syncErr,
+                    );
+                }
+            }
+        } finally {
+            if (lockHeartbeat) {
+                clearInterval(lockHeartbeat);
+            }
+            if (sweepLock?.id) {
+                const releaseAttempts = 3;
+                for (
+                    let relAttempt = 1;
+                    relAttempt <= releaseAttempts;
+                    relAttempt += 1
+                ) {
+                    try {
+                        await releaseLock(sweepLock.id, sweepLock.lockToken);
+                        break;
+                    } catch (relErr) {
+                        if (relAttempt >= releaseAttempts) {
+                            console.error(
+                                '[soft-delete-sweeper] Failed to release folder sweep lock after manual purge:',
+                                folderPath,
+                                relErr?.message || relErr,
+                            );
+                        } else {
+                            await new Promise((resolve) =>
+                                setTimeout(resolve, 150 * relAttempt),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return { purged, failed };
 }
 
 export function startSoftDeleteSweeper(options = {}) {

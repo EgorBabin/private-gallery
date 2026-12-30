@@ -4,18 +4,33 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
     JOB_MAX_ATTEMPTS,
+    SWEEP_LOCK_STALE_MS,
     claimNextJob,
     cleanupStaleSweepLocks,
     completeJob,
     getFoldersWithActiveJobs,
     listenForJobs,
+    publishDbBackupJobSingleFlight,
     releaseJob,
     requeueJobWithDelay,
+    startJobLockHeartbeat,
+    touchJobLock,
 } from './utils/jobQueue.js';
 import pool from './db.js';
+import {
+    DB_BACKUP_JOB_TYPE,
+    getDbBackupConfig,
+    isDbBackupBlockedByMissingKey,
+    isDbBackupS3Enabled,
+    listS3DbBackups,
+    runDbBackupToS3,
+} from './utils/dbBackup.js';
 import { isPermanentJobError } from './utils/jobErrors.js';
 import { ensureSchema } from './utils/schema.js';
 import { syncCardByPath } from './utils/galleryCardSync.js';
+import { pruneAppliedRenameJobs } from './utils/mediaDimensions.js';
+import { pruneExpiredShareLinks } from './utils/shareStore.js';
+import { pruneExpiredDropLinks } from './utils/dropStore.js';
 import { processPhotoJob } from './workers/photoJobProcessor.js';
 import { startSoftDeleteSweeper } from './workers/softDeleteSweeper.js';
 import { startMultipartSweeper } from './workers/multipartSweeper.js';
@@ -69,13 +84,23 @@ const POLL_INTERVAL_MS = 30 * 1000;
 const ORPHAN_TMP_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const STARTUP_ORPHAN_TMP_MIN_AGE_MS = 5 * 60 * 1000;
 const SHUTDOWN_JOB_GRACE_MS = 12 * 1000;
+export const SHUTDOWN_FINALIZE_TIMEOUT_MS = 3500;
+export const SHUTDOWN_CLEANUP_TIMEOUT_MS = 3500;
+const DB_BACKUP_SCHEDULER_INITIAL_DELAY_MS = 2 * 60 * 1000;
+const DB_BACKUP_SCHEDULER_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const SHARE_LINKS_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const DB_BACKUP_ORPHAN_TMP_RE = /^gallery-db-(?:backup|restore|cli)-/;
+export const DB_BACKUP_LAST_STATUS_KEY = 'db_backup_last_status';
 
 let isShuttingDown = false;
+let shutdownExitCode = 0;
 let stopSoftDeleteSweeper = null;
 let stopMultipartSweeper = null;
 let stopGalleryCacheRefresher = null;
 let stopPushBatchWorker = null;
 let stopAuditLogPruner = null;
+let stopDbBackupScheduler = null;
+let stopShareLinksPruner = null;
 let stopListening = null;
 let pollTimer = null;
 let orphanCleanupTimer = null;
@@ -133,7 +158,7 @@ function extractSafeItemCount(result) {
     return 0;
 }
 
-function formatSafeWorkerErrorSummary(err) {
+export function formatSafeWorkerErrorSummary(err) {
     const code =
         err?.code ||
         err?.Code ||
@@ -145,6 +170,35 @@ function formatSafeWorkerErrorSummary(err) {
             ? err.name.slice(0, 64)
             : 'Error';
     return code ? `${name}:${String(code).slice(0, 64)}` : name;
+}
+
+export async function saveDbBackupLastStatus(record, deps = {}) {
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const status = record?.status === 'ok' ? 'ok' : 'error';
+    const at =
+        typeof record?.at === 'string' && Number.isFinite(Date.parse(record.at))
+            ? new Date(record.at).toISOString()
+            : new Date().toISOString();
+    const fileName =
+        typeof record?.fileName === 'string' && record.fileName.trim()
+            ? path.posix.basename(record.fileName.trim()).slice(0, 128)
+            : null;
+    const error =
+        status === 'error'
+            ? String(record?.error || 'BackupFailed')
+                  .replace(/[^A-Za-z0-9_.:-]/g, '')
+                  .slice(0, 120) || 'BackupFailed'
+            : null;
+    const normalized = { status, at, fileName, error };
+    await queryFn(
+        `INSERT INTO public.app_settings (key, value, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (key) DO UPDATE SET
+             value = EXCLUDED.value,
+             updated_at = NOW()`,
+        [DB_BACKUP_LAST_STATUS_KEY, JSON.stringify(normalized)],
+    );
+    return normalized;
 }
 
 async function isJobStatusDoneInS3(
@@ -237,12 +291,43 @@ export async function handleDroppedJob(payload, jobType, deps = {}) {
               ? null
               : getObjectBufferFromS3;
     const writeProgress = deps.setJobProgress || setJobProgress;
+    const persistBackupStatus =
+        deps.saveDbBackupLastStatus !== undefined
+            ? deps.saveDbBackupLastStatus
+            : deps.query
+              ? (record) =>
+                    saveDbBackupLastStatus(record, { query: deps.query })
+              : deps.deleteFromS3 || deps.uploadToS3
+                ? null
+                : saveDbBackupLastStatus;
     const logWarn = deps.warn || console.warn;
     const logError = deps.error || console.error;
 
     const normalizedType = String(jobType || '')
         .trim()
         .toLowerCase();
+    if (normalizedType === DB_BACKUP_JOB_TYPE) {
+        if (typeof persistBackupStatus === 'function') {
+            try {
+                await persistBackupStatus({
+                    status: 'error',
+                    at: new Date().toISOString(),
+                    fileName: null,
+                    error: 'MaxAttemptsExceeded',
+                });
+            } catch (statusErr) {
+                logWarn(
+                    '[photo-worker] Failed to persist dropped DB backup status:',
+                    formatSafeWorkerErrorSummary(statusErr),
+                );
+            }
+        }
+        logWarn(
+            '[photo-worker] DB backup job dropped after max attempts; no media touched',
+            { jobType: normalizedType },
+        );
+        return { alreadyDone: false };
+    }
     const isVideo = normalizedType === 'video-upload';
     const isReorder = normalizedType === 'gallery-reorder';
     const isReconcile = normalizedType === 'gallery-reconcile';
@@ -439,6 +524,15 @@ export async function executeClaimedJob(job, deps = {}) {
             : deps.processPhotoJob
               ? null
               : getObjectBufferFromS3;
+    const persistBackupStatus =
+        deps.saveDbBackupLastStatus !== undefined
+            ? deps.saveDbBackupLastStatus
+            : deps.query
+              ? (record) =>
+                    saveDbBackupLastStatus(record, { query: deps.query })
+              : deps.runDbBackupToS3 || deps.processPhotoJob
+                ? null
+                : saveDbBackupLastStatus;
     const onDropped =
         deps.handleDroppedJob ||
         ((droppedPayload, droppedType) =>
@@ -457,6 +551,9 @@ export async function executeClaimedJob(job, deps = {}) {
                     : {}),
                 ...(deps.syncCardByPath !== undefined
                     ? { syncCardByPath: deps.syncCardByPath }
+                    : {}),
+                ...(persistBackupStatus !== undefined
+                    ? { saveDbBackupLastStatus: persistBackupStatus }
                     : {}),
             }));
     const onScheduleRetry = deps.scheduleDelayedDrain || scheduleDelayedDrain;
@@ -559,13 +656,42 @@ export async function executeClaimedJob(job, deps = {}) {
     const startedAtMs = Date.now();
     let result;
     try {
-        result = await processJob(payload, {
-            jobId: job.id,
-            lockToken,
-            signal,
-            attempt: job.attempts,
-            maxAttempts,
-        });
+        if (jobType === DB_BACKUP_JOB_TYPE) {
+            const runBackup = deps.runDbBackupToS3 || runDbBackupToS3;
+            const heartbeat = startJobLockHeartbeat({
+                jobId: job.id,
+                lockToken,
+                signal,
+                touchJobLock: deps.touchJobLock || touchJobLock,
+                logPrefix: '[db-backup]',
+            });
+            try {
+                result = await runBackup(
+                    {
+                        triggeredBy: payload?.triggeredBy || 'worker',
+                    },
+                    { signal: heartbeat.signal },
+                );
+            } catch (backupErr) {
+                if (heartbeat.isLockLost()) {
+                    throw heartbeat.getLockLostError();
+                }
+                throw backupErr;
+            } finally {
+                heartbeat.stop();
+            }
+            if (heartbeat.isLockLost()) {
+                throw heartbeat.getLockLostError();
+            }
+        } else {
+            result = await processJob(payload, {
+                jobId: job.id,
+                lockToken,
+                signal,
+                attempt: job.attempts,
+                maxAttempts,
+            });
+        }
     } catch (err) {
         if (err?.code === 'JOB_LOCK_LOST') {
             console.warn(
@@ -610,6 +736,24 @@ export async function executeClaimedJob(job, deps = {}) {
             permanent,
             error: formatSafeWorkerErrorSummary(err),
         });
+        if (
+            jobType === DB_BACKUP_JOB_TYPE &&
+            typeof persistBackupStatus === 'function'
+        ) {
+            try {
+                await persistBackupStatus({
+                    status: 'error',
+                    at: new Date().toISOString(),
+                    fileName: null,
+                    error: formatSafeWorkerErrorSummary(err),
+                });
+            } catch (statusErr) {
+                console.warn(
+                    '[photo-worker] Failed to persist DB backup failure status:',
+                    formatSafeWorkerErrorSummary(statusErr),
+                );
+            }
+        }
         const acked = await ackWithRetry();
         if (acked === false) {
             console.warn('[photo-worker] Job lock lost before failed job ack', {
@@ -622,7 +766,31 @@ export async function executeClaimedJob(job, deps = {}) {
     }
 
     const durationMs = Math.max(0, Date.now() - startedAtMs);
-    if (jobType !== 'photo-upload') {
+    if (jobType === DB_BACKUP_JOB_TYPE) {
+        if (typeof persistBackupStatus === 'function') {
+            try {
+                await persistBackupStatus({
+                    status: 'ok',
+                    at: result?.createdAt || new Date().toISOString(),
+                    fileName: result?.fileName || null,
+                    error: null,
+                });
+            } catch (statusErr) {
+                console.warn(
+                    '[photo-worker] Failed to persist DB backup success status:',
+                    formatSafeWorkerErrorSummary(statusErr),
+                );
+            }
+        }
+        console.log('[photo-worker] DB backup job completed', {
+            jobId: job.id,
+            jobType,
+            durationMs,
+            sizeBytes: Number(result?.sizeBytes) || 0,
+            encrypted: Boolean(result?.encrypted),
+            prunedCount: Number(result?.prunedCount) || 0,
+        });
+    } else if (jobType !== 'photo-upload') {
         console.log('[photo-worker] Job completed', {
             jobId: job.id,
             jobType,
@@ -837,81 +1005,461 @@ async function subscribe() {
     }
 }
 
-async function gracefulShutdown(signal) {
+function parseBackupItemTimestampMs(item) {
+    if (item?.lastModified) {
+        const parsed = Date.parse(item.lastModified);
+        if (Number.isFinite(parsed)) {
+            return parsed;
+        }
+    }
+    const match =
+        /^gallery-(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})\./.exec(
+            String(item?.name || ''),
+        );
+    if (!match) {
+        return NaN;
+    }
+    return Date.UTC(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3]),
+        Number(match[4]),
+        Number(match[5]),
+        Number(match[6]),
+    );
+}
+
+/**
+ * Лёгкий планировщик автоматических бэкапов БД в S3:
+ * после стартовой паузы (2 мин) проверяет возраст последнего бэкапа в S3 и
+ * ставит single-flight задачу db-backup не чаще раза в DB_BACKUP_INTERVAL_HOURS.
+ */
+export function startDbBackupScheduler(deps = {}) {
+    const env = deps.env || process.env;
+    const isEnabledFn =
+        deps.isDbBackupS3Enabled || (() => isDbBackupS3Enabled(env));
+    if (!isEnabledFn()) {
+        if (!deps.isDbBackupS3Enabled && isDbBackupBlockedByMissingKey(env)) {
+            const logWarn = deps.warn || console.warn;
+            logWarn(
+                '[db-backup] Scheduled S3 database backups skipped (encryption_key_missing): set DB_BACKUP_ENCRYPTION_KEY (e.g. openssl rand -hex 32) or explicitly opt in with DB_BACKUP_ALLOW_UNENCRYPTED=true',
+            );
+            const persistStatus =
+                deps.saveDbBackupLastStatus !== undefined
+                    ? deps.saveDbBackupLastStatus
+                    : deps.query
+                      ? (record) =>
+                            saveDbBackupLastStatus(record, {
+                                query: deps.query,
+                            })
+                      : saveDbBackupLastStatus;
+            if (typeof persistStatus === 'function') {
+                void Promise.resolve()
+                    .then(() =>
+                        persistStatus({
+                            status: 'error',
+                            at: new Date().toISOString(),
+                            fileName: null,
+                            error: 'encryption_key_missing',
+                        }),
+                    )
+                    .catch((statusErr) => {
+                        logWarn(
+                            '[db-backup] Failed to persist encryption_key_missing status:',
+                            formatSafeWorkerErrorSummary(statusErr),
+                        );
+                    });
+            }
+        }
+        return async () => {};
+    }
+
+    const getConfigFn =
+        deps.getDbBackupConfig || (() => getDbBackupConfig(env));
+    const listBackupsFn =
+        deps.listS3DbBackups || (() => listS3DbBackups({ env }));
+    const enqueueFn =
+        deps.publishDbBackupJobSingleFlight || publishDbBackupJobSingleFlight;
+    const nowFn = deps.now || (() => Date.now());
+    const initialDelayMs =
+        Number.isFinite(Number(deps.initialDelayMs)) &&
+        Number(deps.initialDelayMs) >= 0
+            ? Math.floor(Number(deps.initialDelayMs))
+            : DB_BACKUP_SCHEDULER_INITIAL_DELAY_MS;
+
+    const config = getConfigFn();
+    const intervalMs = Math.max(1, config.intervalHours) * 60 * 60 * 1000;
+    const checkIntervalMs =
+        Number.isFinite(Number(deps.checkIntervalMs)) &&
+        Number(deps.checkIntervalMs) > 0
+            ? Math.floor(Number(deps.checkIntervalMs))
+            : Math.min(intervalMs, DB_BACKUP_SCHEDULER_CHECK_INTERVAL_MS);
+
+    let startupTimer = null;
+    let periodicTimer = null;
+    let activeTick = null;
+    let stopped = false;
+
+    const checkAndEnqueue = async () => {
+        if (stopped || activeTick) {
+            return activeTick;
+        }
+        activeTick = (async () => {
+            try {
+                const backups = await listBackupsFn();
+                const latestTs =
+                    Array.isArray(backups) && backups.length > 0
+                        ? parseBackupItemTimestampMs(backups[0])
+                        : NaN;
+                const ageMs = Number.isFinite(latestTs)
+                    ? nowFn() - latestTs
+                    : Infinity;
+                if (ageMs >= intervalMs) {
+                    const res = await enqueueFn({ triggeredBy: 'schedule' });
+                    if (res?.enqueued) {
+                        console.log(
+                            '[db-backup] Enqueued scheduled S3 database backup job',
+                            {
+                                jobId: res.jobId,
+                                intervalHours: config.intervalHours,
+                            },
+                        );
+                    }
+                }
+            } catch (err) {
+                if (!stopped) {
+                    console.error(
+                        '[db-backup] Scheduler check failed:',
+                        formatSafeWorkerErrorSummary(err),
+                    );
+                }
+            } finally {
+                activeTick = null;
+            }
+        })();
+        return activeTick;
+    };
+
+    startupTimer = setTimeout(() => {
+        startupTimer = null;
+        if (stopped) {
+            return;
+        }
+        void checkAndEnqueue();
+        periodicTimer = setInterval(() => {
+            void checkAndEnqueue();
+        }, checkIntervalMs);
+        if (typeof periodicTimer.unref === 'function') {
+            periodicTimer.unref();
+        }
+    }, initialDelayMs);
+    if (typeof startupTimer.unref === 'function') {
+        startupTimer.unref();
+    }
+
+    return async function stopScheduler() {
+        stopped = true;
+        if (startupTimer) {
+            clearTimeout(startupTimer);
+            startupTimer = null;
+        }
+        if (periodicTimer) {
+            clearInterval(periodicTimer);
+            periodicTimer = null;
+        }
+        if (activeTick) {
+            await activeTick;
+        }
+    };
+}
+
+/** Периодическая очистка просроченных/отозванных гостевых share/drop ссылок и журнала applied_rename_jobs (раз в 6 ч). */
+export function startShareLinksPruner(deps = {}) {
+    const pruneFn = deps.pruneExpiredShareLinks || pruneExpiredShareLinks;
+    const pruneDropsFn =
+        deps.pruneExpiredDropLinks !== undefined
+            ? deps.pruneExpiredDropLinks
+            : deps.pruneExpiredShareLinks
+              ? null
+              : pruneExpiredDropLinks;
+    const pruneRenameJobsFn =
+        deps.pruneAppliedRenameJobs !== undefined
+            ? deps.pruneAppliedRenameJobs
+            : deps.pruneExpiredShareLinks
+              ? null
+              : pruneAppliedRenameJobs;
+    const initialDelayMs =
+        Number.isFinite(Number(deps.initialDelayMs)) &&
+        Number(deps.initialDelayMs) >= 0
+            ? Math.floor(Number(deps.initialDelayMs))
+            : sweeperInitialDelayMs;
+    const intervalMs =
+        Number.isFinite(Number(deps.intervalMs)) && Number(deps.intervalMs) > 0
+            ? Math.floor(Number(deps.intervalMs))
+            : SHARE_LINKS_PRUNE_INTERVAL_MS;
+
+    let startupTimer = null;
+    let periodicTimer = null;
+    let activeRun = null;
+    let stopped = false;
+
+    const runOnce = async () => {
+        if (stopped || activeRun) {
+            return activeRun;
+        }
+        activeRun = (async () => {
+            try {
+                const pruned = await pruneFn();
+                if (pruned > 0) {
+                    console.log(
+                        `[share-pruner] Pruned ${pruned} expired/revoked share links`,
+                    );
+                }
+            } catch (err) {
+                if (!stopped) {
+                    console.error(
+                        '[share-pruner] Prune failed:',
+                        formatSafeWorkerErrorSummary(err),
+                    );
+                }
+            }
+            if (typeof pruneDropsFn === 'function' && !stopped) {
+                try {
+                    const prunedDrops = await pruneDropsFn();
+                    if (prunedDrops > 0) {
+                        console.log(
+                            `[share-pruner] Pruned ${prunedDrops} expired/revoked drop links`,
+                        );
+                    }
+                } catch (err) {
+                    if (!stopped) {
+                        console.error(
+                            '[share-pruner] Drop links prune failed:',
+                            formatSafeWorkerErrorSummary(err),
+                        );
+                    }
+                }
+            }
+            if (typeof pruneRenameJobsFn === 'function' && !stopped) {
+                try {
+                    const prunedRenameJobs = await pruneRenameJobsFn();
+                    if (prunedRenameJobs > 0) {
+                        console.log(
+                            `[share-pruner] Pruned ${prunedRenameJobs} old applied_rename_jobs entries`,
+                        );
+                    }
+                } catch (err) {
+                    if (!stopped) {
+                        console.error(
+                            '[share-pruner] applied_rename_jobs prune failed:',
+                            formatSafeWorkerErrorSummary(err),
+                        );
+                    }
+                }
+            }
+            activeRun = null;
+        })();
+        return activeRun;
+    };
+
+    startupTimer = setTimeout(() => {
+        startupTimer = null;
+        if (stopped) {
+            return;
+        }
+        void runOnce();
+        periodicTimer = setInterval(() => {
+            void runOnce();
+        }, intervalMs);
+        if (typeof periodicTimer.unref === 'function') {
+            periodicTimer.unref();
+        }
+    }, initialDelayMs);
+    if (typeof startupTimer.unref === 'function') {
+        startupTimer.unref();
+    }
+
+    return async function stopPruner() {
+        stopped = true;
+        if (startupTimer) {
+            clearTimeout(startupTimer);
+            startupTimer = null;
+        }
+        if (periodicTimer) {
+            clearInterval(periodicTimer);
+            periodicTimer = null;
+        }
+        if (activeRun) {
+            await activeRun;
+        }
+    };
+}
+
+export async function raceWithTimeout(promise, timeoutMs, label = null) {
+    let timer = null;
+    try {
+        return await Promise.race([
+            Promise.resolve(promise),
+            new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    if (label) {
+                        console.warn(
+                            `[photo-worker] Shutdown step timed out after ${timeoutMs}ms: ${label}`,
+                        );
+                    }
+                    resolve('timeout');
+                }, timeoutMs);
+            }),
+        ]);
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+    }
+}
+
+export async function finalizeShutdownResources(activeJob, deps = {}) {
+    const finalizeJob =
+        deps.finalizeShutdownJob || ((job) => finalizeShutdownJob(job));
+    const closeRedis = deps.closeRedisClient || closeRedisClient;
+    const endPool = deps.endPool || (() => pool.end());
+    const finalizeTimeoutMs =
+        deps.finalizeTimeoutMs ?? SHUTDOWN_FINALIZE_TIMEOUT_MS;
+    const cleanupTimeoutMs =
+        deps.cleanupTimeoutMs ?? SHUTDOWN_CLEANUP_TIMEOUT_MS;
+
+    const finalizeResult = await raceWithTimeout(
+        Promise.resolve()
+            .then(() => finalizeJob(activeJob))
+            .catch(() => false),
+        finalizeTimeoutMs,
+        'finalizeShutdownJob',
+    );
+    const cleanupResult = await raceWithTimeout(
+        Promise.allSettled([
+            Promise.resolve()
+                .then(() => closeRedis())
+                .catch(() => {}),
+            Promise.resolve()
+                .then(() => endPool())
+                .catch(() => {}),
+        ]),
+        cleanupTimeoutMs,
+        'closeRedisAndPool',
+    );
+    return {
+        finalizeTimedOut: finalizeResult === 'timeout',
+        cleanupTimedOut: cleanupResult === 'timeout',
+    };
+}
+
+async function gracefulShutdown(signal, exitCode = 0) {
+    if (exitCode !== 0) {
+        shutdownExitCode = exitCode;
+    }
     if (isShuttingDown) {
         return;
     }
     isShuttingDown = true;
     console.log(`[photo-worker] Received ${signal}, shutting down...`);
 
-    if (pollTimer) {
-        clearInterval(pollTimer);
+    try {
+        if (pollTimer) {
+            clearInterval(pollTimer);
+        }
+        if (orphanCleanupTimer) {
+            clearInterval(orphanCleanupTimer);
+        }
+        for (const timer of delayedDrainTimers) {
+            clearTimeout(timer);
+        }
+        delayedDrainTimers.clear();
+
+        // Немедленно прерываем активный ffmpeg / S3-стрим параллельно с остановкой фоновых задач,
+        // чтобы успеть освободить задачу в БД до истечения Docker stop_grace_period.
+        const activeJob = currentJobState;
+        if (activeJob?.abort) {
+            activeJob.abort.abort();
+        }
+
+        const stopTasksPromise = Promise.allSettled(
+            [
+                stopSoftDeleteSweeper,
+                stopMultipartSweeper,
+                stopGalleryCacheRefresher,
+                stopPushBatchWorker,
+                stopAuditLogPruner,
+                stopDbBackupScheduler,
+                stopShareLinksPruner,
+                stopListening,
+            ]
+                .filter(Boolean)
+                .map((stop) =>
+                    Promise.resolve()
+                        .then(() => stop())
+                        .catch((err) => {
+                            console.error(
+                                '[photo-worker] Failed to stop background task:',
+                                err,
+                            );
+                        }),
+                ),
+        );
+
+        const waitJobPromise = activeJob?.promise
+            ? activeJob.promise.catch(() => {})
+            : Promise.resolve();
+        const waitClaimPromise = pendingClaimPromise
+            ? pendingClaimPromise.catch(() => {})
+            : Promise.resolve();
+
+        await Promise.race([
+            Promise.all([stopTasksPromise, waitJobPromise, waitClaimPromise]),
+            sleep(SHUTDOWN_JOB_GRACE_MS),
+        ]);
+
+        // Возвращаем задачу в очередь ТОЛЬКО если она реально прервалась из-за shutdown
+        // или всё ещё выполняется после grace timeout — не перетираем backoff requeueJobWithDelay.
+        // Ограничиваем финализацию и закрытие Redis/PG тайм-аутами, чтобы воркер
+        // гарантированно завершился до Docker SIGKILL (stop_grace_period: 20s).
+        await finalizeShutdownResources(activeJob);
+    } finally {
+        process.exit(shutdownExitCode);
     }
-    if (orphanCleanupTimer) {
-        clearInterval(orphanCleanupTimer);
-    }
-    for (const timer of delayedDrainTimers) {
-        clearTimeout(timer);
-    }
-    delayedDrainTimers.clear();
-
-    // Немедленно прерываем активный ffmpeg / S3-стрим параллельно с остановкой фоновых задач,
-    // чтобы успеть освободить задачу в БД до истечения Docker stop_grace_period.
-    const activeJob = currentJobState;
-    if (activeJob?.abort) {
-        activeJob.abort.abort();
-    }
-
-    const stopTasksPromise = Promise.allSettled(
-        [
-            stopSoftDeleteSweeper,
-            stopMultipartSweeper,
-            stopGalleryCacheRefresher,
-            stopPushBatchWorker,
-            stopAuditLogPruner,
-            stopListening,
-        ]
-            .filter(Boolean)
-            .map((stop) =>
-                Promise.resolve()
-                    .then(() => stop())
-                    .catch((err) => {
-                        console.error(
-                            '[photo-worker] Failed to stop background task:',
-                            err,
-                        );
-                    }),
-            ),
-    );
-
-    const waitJobPromise = activeJob?.promise
-        ? activeJob.promise.catch(() => {})
-        : Promise.resolve();
-    const waitClaimPromise = pendingClaimPromise
-        ? pendingClaimPromise.catch(() => {})
-        : Promise.resolve();
-
-    await Promise.race([
-        Promise.all([stopTasksPromise, waitJobPromise, waitClaimPromise]),
-        sleep(SHUTDOWN_JOB_GRACE_MS),
-    ]);
-
-    // Возвращаем задачу в очередь ТОЛЬКО если она реально прервалась из-за shutdown
-    // или всё ещё выполняется после grace timeout — не перетираем backoff requeueJobWithDelay.
-    await finalizeShutdownJob(activeJob);
-    await Promise.allSettled([
-        closeRedisClient().catch(() => {}),
-        pool.end().catch(() => {}),
-    ]);
-    process.exit(0);
 }
 
+export function createFatalProcessHandlers(
+    shutdownFn = gracefulShutdown,
+    logError = console.error,
+) {
+    return {
+        onUnhandledRejection(reason) {
+            logError(
+                '[photo-worker] Unhandled promise rejection:',
+                formatSafeWorkerErrorSummary(reason),
+            );
+            void shutdownFn('unhandledRejection', 1);
+        },
+        onUncaughtException(err) {
+            logError(
+                '[photo-worker] Uncaught exception:',
+                formatSafeWorkerErrorSummary(err),
+            );
+            void shutdownFn('uncaughtException', 1);
+        },
+    };
+}
+
+const fatalProcessHandlers = createFatalProcessHandlers(gracefulShutdown);
+
 process.on('SIGINT', () => {
-    void gracefulShutdown('SIGINT');
+    void gracefulShutdown('SIGINT', 0);
 });
 process.on('SIGTERM', () => {
-    void gracefulShutdown('SIGTERM');
+    void gracefulShutdown('SIGTERM', 0);
 });
+process.on('unhandledRejection', fatalProcessHandlers.onUnhandledRejection);
+process.on('uncaughtException', fatalProcessHandlers.onUncaughtException);
 
 async function main() {
     try {
@@ -921,7 +1469,7 @@ async function main() {
     }
 
     try {
-        const cleanedLocks = await cleanupStaleSweepLocks();
+        const cleanedLocks = await cleanupStaleSweepLocks(SWEEP_LOCK_STALE_MS);
         if (cleanedLocks > 0) {
             console.log(
                 `[photo-worker] Cleaned ${cleanedLocks} stale soft-delete sweep locks`,
@@ -944,14 +1492,24 @@ async function main() {
             pattern: WORKER_ORPHAN_TMP_RE,
         },
     );
-    if (cleaned > 0) {
+    const cleanedBackupTmp = await cleanupOrphanTempDirs(
+        STARTUP_ORPHAN_TMP_MIN_AGE_MS,
+        os.tmpdir(),
+        {
+            pattern: DB_BACKUP_ORPHAN_TMP_RE,
+        },
+    );
+    if (cleaned + cleanedBackupTmp > 0) {
         console.log(
-            `[photo-worker] Cleaned ${cleaned} orphaned temp directories`,
+            `[photo-worker] Cleaned ${cleaned + cleanedBackupTmp} orphaned temp directories`,
         );
     }
     orphanCleanupTimer = setInterval(() => {
         cleanupOrphanTempDirs(60 * 60 * 1000, os.tmpdir(), {
             pattern: WORKER_ORPHAN_TMP_RE,
+        }).catch(() => {});
+        cleanupOrphanTempDirs(60 * 60 * 1000, os.tmpdir(), {
+            pattern: DB_BACKUP_ORPHAN_TMP_RE,
         }).catch(() => {});
     }, ORPHAN_TMP_CLEANUP_INTERVAL_MS);
     if (typeof orphanCleanupTimer.unref === 'function') {
@@ -961,7 +1519,9 @@ async function main() {
         runExclusive: runWithWorkerMutex,
         initialDelayMs: sweeperInitialDelayMs,
     });
-    stopMultipartSweeper = startMultipartSweeper();
+    stopMultipartSweeper = startMultipartSweeper({
+        initialDelayMs: sweeperInitialDelayMs,
+    });
     stopGalleryCacheRefresher = startGalleryCacheRefresher({
         runWithWorkerMutex,
         getFoldersWithActiveJobs,
@@ -969,7 +1529,11 @@ async function main() {
     });
     stopPushBatchWorker = startPushBatchWorker();
     // журнал хранится AUDIT_LOG_RETENTION_DAYS дней
-    stopAuditLogPruner = startAuditLogPruner();
+    stopAuditLogPruner = startAuditLogPruner({
+        initialDelayMs: sweeperInitialDelayMs,
+    });
+    stopDbBackupScheduler = startDbBackupScheduler();
+    stopShareLinksPruner = startShareLinksPruner();
     pollTimer = setInterval(() => void drainQueue(), POLL_INTERVAL_MS);
     await subscribe();
 }

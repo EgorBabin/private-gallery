@@ -74,6 +74,22 @@
 		X-Robots-Tag "noindex, nofollow, noarchive"
 	}
 
+	# Temporary guest upload drop-links must never leak tokens in Referer or be cached
+	@drop path /drop/* /api/drop/*
+	header @drop {
+		defer
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		X-Robots-Tag "noindex, nofollow, noarchive"
+	}
+	@dropCi path_regexp (?i)^/(api/)?drop(/|$)
+	header @dropCi {
+		defer
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		X-Robots-Tag "noindex, nofollow, noarchive"
+	}
+
 	handle /api/gallery/upload/multipart/* {
 		# Per-chunk or cover upload cap for streaming multi-GB video uploads
 		request_body {
@@ -149,6 +165,30 @@
 		}
 	}
 
+	handle /api/drop/* {
+		# Nest @dropUpload inside handle /api/drop/* so Caddy sortRoutes never shadows
+		# the 150MB guest upload body cap behind a sibling /api/drop/* (1MB) handler
+		@dropUpload path_regexp (?i)^/api/drop/[^/]+/upload/?$
+		handle @dropUpload {
+			request_body {
+				max_size {$CADDY_MAX_DROP_UPLOAD_BODY_SIZE:150MB}
+			}
+			reverse_proxy backend:3000 {
+				header_up -X-Real-IP
+				header_up -Forwarded
+			}
+		}
+		handle {
+			request_body {
+				max_size 1MB
+			}
+			reverse_proxy backend:3000 {
+				header_up -X-Real-IP
+				header_up -Forwarded
+			}
+		}
+	}
+
 	handle /api/* {
 		# Cap remaining API routes against oversized POST bodies
 		request_body {
@@ -164,7 +204,7 @@
 		# Dynamic Web App Manifest (APP_NAME / UI language from backend without frontend rebuild)
 		header {
 			defer
-			Cache-Control "no-cache, no-store, must-revalidate"
+			Cache-Control "no-cache"
 			X-Robots-Tag "noindex, nofollow, noarchive"
 		}
 		request_body {
@@ -201,9 +241,13 @@
 		@sw path /sw.js
 		header @sw Cache-Control "no-cache, no-store, must-revalidate"
 
-		# index.html and SPA routes are always revalidated (ETag -> 304); /share/* keeps no-store
-		@other not path_regexp (?i)^(/share(/|$)|/sw\.js$)
+		# index.html and SPA routes are always revalidated (ETag -> 304); /share/* and /drop/* keep no-store
+		@other not path_regexp (?i)^(/(share|drop)(/|$)|/sw\.js$)
 		header @other Cache-Control "no-cache"
+
+		# Advertise primary document language on SPA HTML responses
+		@spaHtml not path /sw.js /sw-precache.json
+		header @spaHtml Content-Language "{$DEFAULT_LANGUAGE:ru}"
 
 		try_files {path} /index.html
 		file_server

@@ -1,9 +1,10 @@
 .page {
-  min-height: 70dvh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px 16px 120px;
+  padding: calc(24px + env(safe-area-inset-top, 0px)) 16px
+    calc(36px + env(safe-area-inset-bottom, 0px));
   box-sizing: border-box;
 }
 
@@ -26,6 +27,31 @@
   );
   box-shadow: 0 8px 24px var(--color-panel-shadow);
   box-sizing: border-box;
+  animation: login-card-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.brandEmblem {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 2px;
+  border-radius: 18px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-elevated);
+  box-shadow: 0 10px 26px rgba(2, 6, 12, 0.42);
+}
+
+@keyframes login-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .title {
@@ -40,6 +66,18 @@
   text-align: center;
   font-size: 14px;
   color: var(--color-text-secondary);
+}
+
+.sessionNotice {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(95, 142, 255, 0.36);
+  background: rgba(95, 142, 255, 0.12);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
 }
 
 .buttons {
@@ -95,7 +133,7 @@
 }
 
 .telegram {
-  background: #336871;
+  background: var(--color-login-btn-telegram);
   box-shadow: 0 6px 16px var(--color-button-shadow-telegram);
 }
 
@@ -142,10 +180,16 @@
   user-select: none;
 }
 
-.checkbox input[type='checkbox'] {
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  accent-color: var(--accent-1);
-  cursor: pointer;
+@media (prefers-reduced-motion: reduce) {
+  .card {
+    animation: none;
+  }
+
+  .button {
+    transition: none;
+  }
+
+  .button:active {
+    transform: none;
+  }
 }

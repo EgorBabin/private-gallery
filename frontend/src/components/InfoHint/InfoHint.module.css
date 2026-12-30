@@ -1,0 +1,109 @@
+.root {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.trigger {
+  position: relative;
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.12);
+  color: rgba(203, 213, 225, 0.88);
+  cursor: pointer;
+  line-height: 1;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    transform 100ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.trigger::after {
+  content: '';
+  position: absolute;
+  inset: -9px;
+}
+
+.trigger:hover,
+.triggerOpen {
+  background: rgba(95, 142, 255, 0.18);
+  border-color: rgba(95, 142, 255, 0.48);
+  color: #e2e8f0;
+}
+
+.trigger:active {
+  transform: scale(0.94);
+}
+
+.trigger:focus-visible {
+  outline: 2px solid var(--accent-1, #5f8eff);
+  outline-offset: 2px;
+}
+
+.icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.popover {
+  position: fixed;
+  z-index: 10050;
+  box-sizing: border-box;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.97);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+  font-family: system-ui, Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: normal;
+  text-align: left;
+  text-transform: none;
+  white-space: normal;
+  overflow-wrap: break-word;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  pointer-events: auto;
+  transition: opacity 120ms ease;
+}
+
+.popoverReady {
+  opacity: 1;
+}
+
+.popoverTop {
+  transform-origin: bottom center;
+}
+
+.popoverBottom {
+  transform-origin: top center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger,
+  .popover {
+    transition: none;
+  }
+
+  .trigger:active {
+    transform: none;
+  }
+}

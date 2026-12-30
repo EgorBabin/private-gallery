@@ -1,12 +1,14 @@
 import pool from '../db.js';
 import { ensureSchema } from './schema.js';
 import { invalidateCardExistsCache } from './s3Cache.js';
+import { stripControlAndBidi, truncateCodePoints } from './textSanitize.js';
 
 export const CATEGORY_RE = /^[A-Za-z]+$/;
 const CARD_PATH_RE = /^(\d{1,4})\/([a-zA-Z]+)$/;
 const INT4_MIN = -2147483648;
 const INT4_MAX = 2147483647;
 const MAX_CARD_TITLE_LEN = 120;
+export const MAX_MAP_LABEL_LEN = 80;
 const CARD_SORT_ORDER_LOCK_KEY = 732910461;
 
 function isMissingColumnError(err, columnName) {
@@ -24,10 +26,11 @@ async function queryWithColumnFallback(runFn) {
         includePreviewEtag: true,
         includeVideoCount: true,
         includeLastUploadAt: true,
+        includeMapFields: true,
     };
     let schemaEnsured = false;
 
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
         try {
             return await runFn({ ...caps });
         } catch (err) {
@@ -40,7 +43,15 @@ async function queryWithColumnFallback(runFn) {
             const missingLastUpload =
                 caps.includeLastUploadAt &&
                 isMissingColumnError(err, 'last_upload_at');
-            if (!missingEtag && !missingVideo && !missingLastUpload) {
+            const missingMap =
+                caps.includeMapFields &&
+                isMissingColumnError(err, 'map_(?:enabled|lat|lon|label)');
+            if (
+                !missingEtag &&
+                !missingVideo &&
+                !missingLastUpload &&
+                !missingMap
+            ) {
                 throw err;
             }
             if (!schemaEnsured) {
@@ -56,6 +67,9 @@ async function queryWithColumnFallback(runFn) {
             }
             if (missingLastUpload) {
                 caps.includeLastUploadAt = false;
+            }
+            if (missingMap) {
+                caps.includeMapFields = false;
             }
         }
     }
@@ -78,6 +92,24 @@ function mapCardRow(row) {
         return null;
     }
 
+    const rawLat =
+        row.map_lat !== undefined && row.map_lat !== null
+            ? Number(row.map_lat)
+            : null;
+    const rawLon =
+        row.map_lon !== undefined && row.map_lon !== null
+            ? Number(row.map_lon)
+            : null;
+    const hasValidCoords =
+        rawLat !== null &&
+        rawLon !== null &&
+        Number.isFinite(rawLat) &&
+        Number.isFinite(rawLon) &&
+        rawLat >= -90 &&
+        rawLat <= 90 &&
+        rawLon >= -180 &&
+        rawLon <= 180;
+
     return {
         id: Number(row.id),
         path: row.path,
@@ -94,6 +126,16 @@ function mapCardRow(row) {
         lastUploadAt: row.last_upload_at
             ? new Date(row.last_upload_at).toISOString()
             : null,
+        mapEnabled:
+            row.map_enabled !== undefined && row.map_enabled !== null
+                ? Boolean(row.map_enabled)
+                : true,
+        mapLat: hasValidCoords ? rawLat : null,
+        mapLon: hasValidCoords ? rawLon : null,
+        mapLabel:
+            typeof row.map_label === 'string' && row.map_label.trim()
+                ? row.map_label.trim()
+                : null,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
     };
@@ -107,34 +149,9 @@ function normalizeCardId(id) {
     return parsed;
 }
 
-function isBidiFormatCode(code) {
-    return (
-        code === 0x200e ||
-        code === 0x200f ||
-        (code >= 0x202a && code <= 0x202e) ||
-        (code >= 0x2066 && code <= 0x2069)
-    );
-}
-
 function normalizeCardTitle(title) {
-    const raw = String(title ?? '');
-    let cleaned = '';
-    for (let i = 0; i < raw.length; i += 1) {
-        const code = raw.charCodeAt(i);
-        if (code === 0 || isBidiFormatCode(code)) {
-            continue;
-        }
-        if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
-            cleaned += ' ';
-        } else {
-            cleaned += raw[i];
-        }
-    }
-    const value = cleaned
-        .trim()
-        .replace(/\s+/g, ' ')
-        .slice(0, MAX_CARD_TITLE_LEN)
-        .trim();
+    const cleaned = stripControlAndBidi(title).replace(/\s+/g, ' ').trim();
+    const value = truncateCodePoints(cleaned, MAX_CARD_TITLE_LEN).trim();
     if (!value) {
         throw new Error('Card title is required');
     }
@@ -188,6 +205,72 @@ function normalizeVideoCount(videoCount, fallback = null) {
     return parsed;
 }
 
+export function normalizeMapEnabled(value, fallback = true) {
+    if (value === undefined) {
+        return fallback;
+    }
+    if (typeof value !== 'boolean') {
+        throw new Error('Invalid mapEnabled: must be boolean');
+    }
+    return value;
+}
+
+export function normalizeMapCoords(rawLat, rawLon) {
+    const latNull = rawLat === null || rawLat === undefined;
+    const lonNull = rawLon === null || rawLon === undefined;
+    if (latNull && lonNull) {
+        return { mapLat: null, mapLon: null };
+    }
+    if (latNull !== lonNull) {
+        throw new Error(
+            'Invalid map coordinates: mapLat and mapLon must both be provided or both be null',
+        );
+    }
+    if (typeof rawLat !== 'number' || typeof rawLon !== 'number') {
+        throw new Error('Invalid map coordinates: must be finite numbers');
+    }
+    if (
+        !Number.isFinite(rawLat) ||
+        !Number.isFinite(rawLon) ||
+        rawLat < -90 ||
+        rawLat > 90 ||
+        rawLon < -180 ||
+        rawLon > 180
+    ) {
+        throw new Error(
+            'Invalid map coordinates: latitude must be -90..90 and longitude -180..180',
+        );
+    }
+    const roundedLat = Math.round(rawLat * 1e6) / 1e6;
+    const roundedLon = Math.round(rawLon * 1e6) / 1e6;
+    return {
+        mapLat: Object.is(roundedLat, -0) ? 0 : roundedLat,
+        mapLon: Object.is(roundedLon, -0) ? 0 : roundedLon,
+    };
+}
+
+export function normalizeMapLabel(value) {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (value === null) {
+        return null;
+    }
+    if (typeof value !== 'string') {
+        throw new Error('Invalid mapLabel: must be string or null');
+    }
+    const normalized = stripControlAndBidi(value).replace(/\s+/g, ' ').trim();
+    if (!normalized) {
+        return null;
+    }
+    if (Array.from(normalized).length > MAX_MAP_LABEL_LEN) {
+        throw new Error(
+            `Invalid mapLabel: must be at most ${MAX_MAP_LABEL_LEN} characters`,
+        );
+    }
+    return normalized;
+}
+
 export function normalizeCardPath(rawPath) {
     return String(rawPath ?? '')
         .trim()
@@ -234,6 +317,7 @@ function cardColumnsSQL({
     includePreviewEtag,
     includeVideoCount,
     includeLastUploadAt = false,
+    includeMapFields = false,
 }) {
     const cols = ['id', 'path', 'year', 'title', 'image_count'];
     if (includeVideoCount) {
@@ -245,6 +329,9 @@ function cardColumnsSQL({
     }
     if (includeLastUploadAt) {
         cols.push('last_upload_at');
+    }
+    if (includeMapFields) {
+        cols.push('map_enabled', 'map_lat', 'map_lon', 'map_label');
     }
     cols.push('created_at', 'updated_at');
     return cols.join(', ');
@@ -293,9 +380,15 @@ async function insertCardInTx({
     sortOrderInput,
     previewKey,
     previewEtag,
+    mapEnabled,
+    mapLat,
+    mapLon,
+    mapLabel,
     caps,
+    dbPool = pool,
 }) {
-    const client = await pool.connect();
+    const client = await dbPool.connect();
+    let rollbackFailed = false;
     try {
         await client.query('BEGIN');
 
@@ -322,6 +415,10 @@ async function insertCardInTx({
             insertCols.push('preview_etag');
             insertVals.push(previewEtag);
         }
+        if (caps.includeMapFields) {
+            insertCols.push('map_enabled', 'map_lat', 'map_lon', 'map_label');
+            insertVals.push(mapEnabled, mapLat, mapLon, mapLabel);
+        }
 
         const placeholders = insertVals.map((_, i) => `$${i + 1}`).join(', ');
         const { rows } = await client.query(
@@ -334,14 +431,18 @@ async function insertCardInTx({
         await client.query('COMMIT');
         return mapCardRow(rows[0]);
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            rollbackFailed = true;
+        }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackFailed);
     }
 }
 
-export async function createCard(input = {}) {
+export async function createCard(input = {}, deps = {}) {
     const parsedPath = parseCardPath(input.path);
     if (!parsedPath) {
         throw new Error('Invalid path format. Use "year/category"');
@@ -357,6 +458,13 @@ export async function createCard(input = {}) {
     const videoCount = normalizeVideoCount(input.videoCount, 0);
     const previewKey = normalizePreviewKey(input.previewKey);
     const previewEtag = normalizePreviewEtag(input.previewEtag);
+    const mapEnabled = normalizeMapEnabled(input.mapEnabled, true);
+    const { mapLat, mapLon } = normalizeMapCoords(input.mapLat, input.mapLon);
+    const mapLabel =
+        input.mapLabel !== undefined ? normalizeMapLabel(input.mapLabel) : null;
+    const dbPool = deps.pool || pool;
+    const invalidateCache =
+        deps.invalidateCardExistsCache || invalidateCardExistsCache;
 
     const created = await queryWithColumnFallback((caps) =>
         insertCardInTx({
@@ -368,20 +476,29 @@ export async function createCard(input = {}) {
             sortOrderInput: input.sortOrder,
             previewKey,
             previewEtag,
+            mapEnabled,
+            mapLat,
+            mapLon,
+            mapLabel,
             caps,
+            dbPool,
         }),
     );
     if (created?.path) {
-        await invalidateCardExistsCache(created.path);
+        await invalidateCache(created.path);
     }
     return created;
 }
 
-export async function updateCard(id, patch = {}) {
+export async function updateCard(id, patch = {}, deps = {}) {
     const cardId = normalizeCardId(id);
+    const dbPool = deps.pool || pool;
+    const invalidateCache =
+        deps.invalidateCardExistsCache || invalidateCardExistsCache;
 
     const txResult = await queryWithColumnFallback(async (caps) => {
-        const client = await pool.connect();
+        const client = await dbPool.connect();
+        let rollbackFailed = false;
         try {
             await client.query('BEGIN');
             const currentRes = await client.query(
@@ -469,6 +586,37 @@ export async function updateCard(id, patch = {}) {
                 addSet('preview_etag', normalizePreviewEtag(patch.previewEtag));
             }
 
+            if (caps.includeMapFields) {
+                if (patch.mapEnabled !== undefined) {
+                    addSet(
+                        'map_enabled',
+                        normalizeMapEnabled(
+                            patch.mapEnabled,
+                            current.mapEnabled,
+                        ),
+                    );
+                }
+                if (patch.mapLat !== undefined || patch.mapLon !== undefined) {
+                    if (
+                        (patch.mapLat !== undefined) !==
+                        (patch.mapLon !== undefined)
+                    ) {
+                        throw new Error(
+                            'Invalid map coordinates: mapLat and mapLon must both be provided or both be null',
+                        );
+                    }
+                    const { mapLat, mapLon } = normalizeMapCoords(
+                        patch.mapLat,
+                        patch.mapLon,
+                    );
+                    addSet('map_lat', mapLat);
+                    addSet('map_lon', mapLon);
+                }
+                if (patch.mapLabel !== undefined) {
+                    addSet('map_label', normalizeMapLabel(patch.mapLabel));
+                }
+            }
+
             sets.push('updated_at = CURRENT_TIMESTAMP');
             params.push(cardId);
             const { rows } = await client.query(
@@ -478,13 +626,53 @@ export async function updateCard(id, patch = {}) {
                  RETURNING ${cardColumnsSQL(caps)}`,
                 params,
             );
+            const updated = mapCardRow(rows[0]);
+            if (updated && updated.path !== current.path) {
+                await client.query('SAVEPOINT sp_remap_album_views');
+                try {
+                    await client.query(
+                        `INSERT INTO public.user_album_views (user_id, folder_path, last_viewed_at)
+                         SELECT user_id, $2, last_viewed_at
+                         FROM public.user_album_views
+                         WHERE folder_path = $1
+                         ON CONFLICT (user_id, folder_path) DO UPDATE
+                         SET last_viewed_at = GREATEST(
+                             public.user_album_views.last_viewed_at,
+                             EXCLUDED.last_viewed_at
+                         )`,
+                        [current.path, updated.path],
+                    );
+                    await client.query(
+                        'DELETE FROM public.user_album_views WHERE folder_path = $1',
+                        [current.path],
+                    );
+                    await client.query(
+                        'RELEASE SAVEPOINT sp_remap_album_views',
+                    );
+                } catch (viewErr) {
+                    if (viewErr?.code === '42P01') {
+                        await client.query(
+                            'ROLLBACK TO SAVEPOINT sp_remap_album_views',
+                        );
+                        await client.query(
+                            'RELEASE SAVEPOINT sp_remap_album_views',
+                        );
+                    } else {
+                        throw viewErr;
+                    }
+                }
+            }
             await client.query('COMMIT');
-            return { current, updated: mapCardRow(rows[0]) };
+            return { current, updated };
         } catch (err) {
-            await client.query('ROLLBACK').catch(() => {});
+            try {
+                await client.query('ROLLBACK');
+            } catch {
+                rollbackFailed = true;
+            }
             throw err;
         } finally {
-            client.release();
+            client.release(rollbackFailed);
         }
     });
 
@@ -492,26 +680,163 @@ export async function updateCard(id, patch = {}) {
         return null;
     }
     const { current, updated } = txResult;
-    await invalidateCardExistsCache(current.path);
+    await invalidateCache(current.path);
     if (updated.path !== current.path) {
-        await invalidateCardExistsCache(updated.path);
+        await invalidateCache(updated.path);
     }
     return updated;
 }
 
-export async function deleteCard(id) {
+export async function reorderCards(orderIds, deps = {}) {
+    if (!Array.isArray(orderIds) || orderIds.length === 0) {
+        const err = new Error(
+            'Invalid order: non-empty card id array required',
+        );
+        err.code = 'INVALID_CARD_ORDER';
+        throw err;
+    }
+
+    const normalizedIds = [];
+    const seen = new Set();
+    for (const rawId of orderIds) {
+        const id = normalizeCardId(rawId);
+        if (seen.has(id)) {
+            const err = new Error('Invalid order: duplicate card id');
+            err.code = 'INVALID_CARD_ORDER';
+            throw err;
+        }
+        seen.add(id);
+        normalizedIds.push(id);
+    }
+
+    const runInTx = async (client, caps) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [
+            CARD_SORT_ORDER_LOCK_KEY,
+        ]);
+
+        const existingRes = await client.query(
+            'SELECT id FROM cards FOR UPDATE',
+        );
+        const existingIds = new Set(
+            (existingRes.rows || []).map((row) => Number(row.id)),
+        );
+        if (
+            existingIds.size !== normalizedIds.length ||
+            normalizedIds.some((id) => !existingIds.has(id))
+        ) {
+            const err = new Error(
+                'Invalid order: must include every existing card id exactly once',
+            );
+            err.code = 'INVALID_CARD_ORDER';
+            throw err;
+        }
+
+        await client.query(
+            `UPDATE cards AS c
+             SET sort_order = v.new_order,
+                 updated_at = CURRENT_TIMESTAMP
+             FROM (
+                 SELECT id, ($2 - ord + 1)::int AS new_order
+                 FROM unnest($1::int[]) WITH ORDINALITY AS t(id, ord)
+             ) AS v
+             WHERE c.id = v.id`,
+            [normalizedIds, normalizedIds.length],
+        );
+
+        const { rows } = await client.query(
+            `${cardSelectSQL(caps)} ORDER BY sort_order DESC, year DESC, id DESC`,
+        );
+        return (rows || []).map(mapCardRow);
+    };
+
+    if (deps.client) {
+        return runInTx(deps.client, {
+            includePreviewEtag: true,
+            includeVideoCount: true,
+            includeLastUploadAt: true,
+            includeMapFields: true,
+        });
+    }
+
+    const dbPool = deps.pool || pool;
+    return queryWithColumnFallback(async (caps) => {
+        const client = await dbPool.connect();
+        let rollbackFailed = false;
+        try {
+            await client.query('BEGIN');
+            const cards = await runInTx(client, caps);
+            await client.query('COMMIT');
+            return cards;
+        } catch (err) {
+            try {
+                await client.query('ROLLBACK');
+            } catch {
+                rollbackFailed = true;
+            }
+            throw err;
+        } finally {
+            client.release(rollbackFailed);
+        }
+    });
+}
+
+export async function deleteCard(id, deps = {}) {
     const cardId = normalizeCardId(id);
-    const { rows } = await queryWithColumnFallback((caps) =>
-        pool.query(
-            `DELETE FROM cards
-             WHERE id = $1
-             RETURNING ${cardColumnsSQL(caps)}`,
-            [cardId],
-        ),
-    );
-    const deleted = mapCardRow(rows[0]);
+    const dbPool = deps.pool || pool;
+    const invalidateCache =
+        deps.invalidateCardExistsCache || invalidateCardExistsCache;
+
+    const deleted = await queryWithColumnFallback(async (caps) => {
+        const client = await dbPool.connect();
+        let rollbackFailed = false;
+        try {
+            await client.query('BEGIN');
+            const { rows } = await client.query(
+                `DELETE FROM cards
+                 WHERE id = $1
+                 RETURNING ${cardColumnsSQL(caps)}`,
+                [cardId],
+            );
+            const removed = mapCardRow(rows[0]);
+            if (removed?.path) {
+                await client.query('SAVEPOINT sp_delete_album_views');
+                try {
+                    await client.query(
+                        'DELETE FROM public.user_album_views WHERE folder_path = $1',
+                        [removed.path],
+                    );
+                    await client.query(
+                        'RELEASE SAVEPOINT sp_delete_album_views',
+                    );
+                } catch (viewErr) {
+                    if (viewErr?.code === '42P01') {
+                        await client.query(
+                            'ROLLBACK TO SAVEPOINT sp_delete_album_views',
+                        );
+                        await client.query(
+                            'RELEASE SAVEPOINT sp_delete_album_views',
+                        );
+                    } else {
+                        throw viewErr;
+                    }
+                }
+            }
+            await client.query('COMMIT');
+            return removed;
+        } catch (err) {
+            try {
+                await client.query('ROLLBACK');
+            } catch {
+                rollbackFailed = true;
+            }
+            throw err;
+        } finally {
+            client.release(rollbackFailed);
+        }
+    });
+
     if (deleted?.path) {
-        await invalidateCardExistsCache(deleted.path);
+        await invalidateCache(deleted.path);
     }
     return deleted;
 }
@@ -700,6 +1025,76 @@ export async function touchCardLastUploadAt(rawPath, deps = {}) {
                 [parsed.path],
             ).catch(() => {});
             return parsed.path;
+        }
+        throw err;
+    }
+}
+
+/**
+ * Быстрый агрегированный подсчёт геотегированных активных медиафайлов по всем альбомам
+ * (один SQL GROUP BY по частичному индексу idx_media_metadata_geo, без soft-deleted ключей).
+ * @returns {Promise<Map<string, number>>}
+ */
+export async function getGeoCountsByFolder(deps = {}) {
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    try {
+        if (!deps.skipEnsureSchema) {
+            await ensureDbSchema();
+        }
+        const { rows } = await queryFn(
+            `SELECT folder_path, count(*)::int AS geo_count
+             FROM public.media_metadata
+             WHERE latitude IS NOT NULL
+               AND longitude IS NOT NULL
+               AND preview_key NOT LIKE '%/delete\\_%' ESCAPE '\\'
+             GROUP BY folder_path`,
+        );
+        const result = new Map();
+        for (const row of rows || []) {
+            if (row?.folder_path) {
+                result.set(
+                    String(row.folder_path),
+                    Math.max(0, Number(row.geo_count) || 0),
+                );
+            }
+        }
+        return result;
+    } catch (err) {
+        if (err?.code === '42P01' || err?.code === '42703') {
+            return new Map();
+        }
+        throw err;
+    }
+}
+
+/**
+ * Подсчёт геотегированных активных медиафайлов внутри одного альбома.
+ */
+export async function getGeoCountForFolder(rawFolderPath, deps = {}) {
+    const parsed = parseCardPath(rawFolderPath);
+    if (!parsed) {
+        return 0;
+    }
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    try {
+        if (!deps.skipEnsureSchema) {
+            await ensureDbSchema();
+        }
+        const { rows } = await queryFn(
+            `SELECT count(*)::int AS geo_count
+             FROM public.media_metadata
+             WHERE folder_path = $1
+               AND latitude IS NOT NULL
+               AND longitude IS NOT NULL
+               AND preview_key NOT LIKE '%/delete\\_%' ESCAPE '\\'`,
+            [parsed.path],
+        );
+        return Math.max(0, Number(rows?.[0]?.geo_count) || 0);
+    } catch (err) {
+        if (err?.code === '42P01' || err?.code === '42703') {
+            return 0;
         }
         throw err;
     }

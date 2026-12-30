@@ -58,8 +58,11 @@ export const JOB_MAX_ATTEMPTS =
         : DEFAULT_JOB_MAX_ATTEMPTS;
 
 const RECONCILE_LOCK_KEY = 4281901;
+const DB_BACKUP_JOB_TYPE = 'db-backup';
+export const DB_BACKUP_ENQUEUE_LOCK_KEY = 732910481;
 const FOLDER_MUTATION_LOCK_NAMESPACE = 42819;
-const SWEEP_LOCK_STALE_SEC = 10 * 60; // sweeper heartbeats every 60s
+export const SWEEP_LOCK_STALE_SEC = 10 * 60; // sweeper heartbeats every 60s
+export const SWEEP_LOCK_STALE_MS = SWEEP_LOCK_STALE_SEC * 1000;
 const SWEEP_LOCK_RELEASE_MAX_ATTEMPTS = 3;
 const FOLDER_MUTATION_JOB_TYPES = [
     'gallery-soft-delete',
@@ -481,17 +484,23 @@ export async function acquireFolderSweepLock(folderPath, deps = {}) {
         return runInClient(deps.client);
     }
 
-    const client = await pool.connect();
+    const dbPool = deps.pool || pool;
+    const client = await dbPool.connect();
+    let rollbackFailed = false;
     try {
         await client.query('BEGIN');
         const result = await runInClient(client);
         await client.query('COMMIT');
         return result;
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            rollbackFailed = true;
+        }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackFailed);
     }
 }
 
@@ -519,7 +528,10 @@ export async function releaseFolderSweepLock(id, lockToken = null, deps = {}) {
 }
 
 /** Очищает зависшие sweep-sentinel блокировки (после SIGKILL/OOM воркера). */
-export async function cleanupStaleSweepLocks(maxAgeMs = 0, deps = {}) {
+export async function cleanupStaleSweepLocks(
+    maxAgeMs = SWEEP_LOCK_STALE_MS,
+    deps = {},
+) {
     const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
     const ensureFn = deps.ensureJobsTable || ensureJobsTable;
     await ensureFn();
@@ -576,12 +588,15 @@ export async function getFoldersWithActiveJobs(
 }
 
 /** Проверяет, есть ли уже активная или ожидающая задача gallery-reconcile. */
-export async function getActiveReconcileJob() {
-    await ensureJobsTable();
-    const { rows } = await pool.query(
+export async function getActiveReconcileJob(deps = {}) {
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureFn = deps.ensureJobsTable || ensureJobsTable;
+    await ensureFn();
+    const { rows } = await queryFn(
         `SELECT id,
                 payload->>'folderPath' AS folder_path,
-                payload->>'statusKey' AS status_key
+                payload->>'statusKey' AS status_key,
+                created_at
          FROM public.jobs
          WHERE LOWER(COALESCE(payload->>'jobType', payload->>'type', '')) = 'gallery-reconcile'
          ORDER BY id ASC
@@ -632,6 +647,12 @@ export async function publishReconcileJobSingleFlight(
     if (!folderPath) {
         throw new Error('folderPath is required for reconcile job');
     }
+
+    const normalizedPayload = {
+        ...payload,
+        folderPath,
+        forceMetadataScan: Boolean(payload.forceMetadataScan),
+    };
 
     const ensureFn = deps.ensureJobsTable || ensureJobsTable;
     await ensureFn();
@@ -701,7 +722,7 @@ export async function publishReconcileJobSingleFlight(
                 INSERT INTO public.jobs (payload) VALUES ($1) RETURNING id
             )
             SELECT pg_notify($2, id::text) FROM inserted`,
-            [JSON.stringify(payload ?? {}), JOBS_CHANNEL],
+            [JSON.stringify(normalizedPayload), JOBS_CHANNEL],
         );
         return {
             enqueued: true,
@@ -717,17 +738,23 @@ export async function publishReconcileJobSingleFlight(
         return runInClient(deps.client);
     }
 
-    const client = await pool.connect();
+    const dbPool = deps.pool || pool;
+    const client = await dbPool.connect();
+    let rollbackFailed = false;
     try {
         await client.query('BEGIN');
         const result = await runInClient(client);
         await client.query('COMMIT');
         return result;
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            rollbackFailed = true;
+        }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackFailed);
     }
 }
 
@@ -787,17 +814,135 @@ export async function publishFolderMutationJobSingleFlight(payload, deps = {}) {
         return runInClient(deps.client);
     }
 
-    const client = await pool.connect();
+    const dbPool = deps.pool || pool;
+    const client = await dbPool.connect();
+    let rollbackFailed = false;
     try {
         await client.query('BEGIN');
         const result = await runInClient(client);
         await client.query('COMMIT');
         return result;
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            rollbackFailed = true;
+        }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackFailed);
+    }
+}
+
+/** Проверяет, есть ли уже активная или ожидающая задача db-backup. */
+export async function getActiveDbBackupJob(deps = {}) {
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureFn = deps.ensureJobsTable || ensureJobsTable;
+    await ensureFn();
+    const { rows } = await queryFn(
+        `SELECT id,
+                created_at,
+                payload->>'triggeredBy' AS triggered_by
+         FROM public.jobs
+         WHERE LOWER(COALESCE(payload->>'jobType', payload->>'type', '')) = $1
+         ORDER BY id ASC
+         LIMIT 1`,
+        [DB_BACKUP_JOB_TYPE],
+    );
+    const row = rows?.[0];
+    if (!row) {
+        return null;
+    }
+    const parsedId = Number(row.id);
+    return {
+        id: Number.isFinite(parsedId) ? parsedId : row.id,
+        createdAt: row.created_at
+            ? new Date(row.created_at).toISOString()
+            : null,
+        triggeredBy: row.triggered_by || null,
+    };
+}
+
+/**
+ * Атомарно (single-flight через pg_advisory_xact_lock 732910481) ставит задачу
+ * db-backup в очередь, если в public.jobs ещё нет активной или ожидающей
+ * задачи db-backup.
+ */
+export async function publishDbBackupJobSingleFlight(
+    { triggeredBy = 'manual' } = {},
+    deps = {},
+) {
+    const safeTriggeredBy =
+        String(triggeredBy || 'manual')
+            .trim()
+            .slice(0, 64) || 'manual';
+
+    const ensureFn = deps.ensureJobsTable || ensureJobsTable;
+    await ensureFn();
+
+    const runInClient = async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [
+            DB_BACKUP_ENQUEUE_LOCK_KEY,
+        ]);
+
+        const existing = await client.query(
+            `SELECT id
+             FROM public.jobs
+             WHERE LOWER(COALESCE(payload->>'jobType', payload->>'type', '')) = $1
+             ORDER BY id ASC
+             LIMIT 1`,
+            [DB_BACKUP_JOB_TYPE],
+        );
+        if (existing.rows.length > 0) {
+            return {
+                enqueued: false,
+                jobId: null,
+                reason: 'already-active',
+            };
+        }
+
+        const payload = {
+            type: DB_BACKUP_JOB_TYPE,
+            jobType: DB_BACKUP_JOB_TYPE,
+            triggeredBy: safeTriggeredBy,
+            requestedAt: new Date().toISOString(),
+        };
+        const inserted = await client.query(
+            `WITH inserted AS (
+                INSERT INTO public.jobs (payload) VALUES ($1) RETURNING id
+            )
+            SELECT id, pg_notify($2, id::text) FROM inserted`,
+            [JSON.stringify(payload), JOBS_CHANNEL],
+        );
+        const rawId = inserted.rows?.[0]?.id;
+        const parsedId = Number(rawId);
+        return {
+            enqueued: true,
+            jobId: Number.isFinite(parsedId) ? parsedId : null,
+        };
+    };
+
+    if (deps.client) {
+        return runInClient(deps.client);
+    }
+
+    const dbPool = deps.pool || pool;
+    const client = await dbPool.connect();
+    let rollbackFailed = false;
+    try {
+        await client.query('BEGIN');
+        const result = await runInClient(client);
+        await client.query('COMMIT');
+        return result;
+    } catch (err) {
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            rollbackFailed = true;
+        }
+        throw err;
+    } finally {
+        client.release(rollbackFailed);
     }
 }
 

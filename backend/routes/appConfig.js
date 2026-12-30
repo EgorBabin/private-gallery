@@ -44,7 +44,7 @@ export function createAppConfigRouter(deps = {}) {
     router.get('/manifest.webmanifest', async (req, res) => {
         void req;
         res.set('Content-Type', 'application/manifest+json; charset=utf-8');
-        res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.set('Cache-Control', 'no-cache');
         res.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
         try {
             const config = await loadAppConfig();

@@ -378,7 +378,7 @@ describe('SW security hardening — HIGH-1, HIGH-2, HIGH-3, HIGH-4, CRITICAL-1/2
     assert.equal(imageRes.status, 200);
   });
 
-  it('never caches mixed-case /Login or /Share/* navigation into pg-shell-v1', async () => {
+  it('never caches mixed-case /Login or /Share/* navigation into pg-shell-v2', async () => {
     let online = true;
     const sw = loadSw({
       fetchImpl: async () => {
@@ -405,7 +405,7 @@ describe('SW security hardening — HIGH-1, HIGH-2, HIGH-3, HIGH-4, CRITICAL-1/2
         },
       });
     }
-    assert.equal(await sw.cachesImpl.has('pg-shell-v1'), false);
+    assert.equal(await sw.cachesImpl.has('pg-shell-v2'), false);
 
     // Seed shell via '/' then verify mixed-case sensitive routes still return 503 offline
     await sw.dispatchEvent('fetch', {
@@ -553,17 +553,24 @@ describe('SW security hardening — HIGH-1, HIGH-2, HIGH-3, HIGH-4, CRITICAL-1/2
       };
     };
 
-    const crossSite = await sw.dispatchEvent('fetch', {
+    const crossSiteExternalReferer = await sw.dispatchEvent('fetch', {
       request: makePostReq({
-        headers: { 'Sec-Fetch-Site': 'cross-site' },
+        headers: {
+          'Sec-Fetch-Site': 'cross-site',
+          Origin: 'null',
+          Referer: 'https://evil.example/csrf-form',
+        },
         files: [new File(['a'], 'a.jpg', { type: 'image/jpeg' })],
       }),
     });
-    assert.equal(crossSite.status, 403);
+    assert.equal(crossSiteExternalReferer.status, 403);
 
     const evilOrigin = await sw.dispatchEvent('fetch', {
       request: makePostReq({
-        headers: { Origin: 'https://evil.example' },
+        headers: {
+          'Sec-Fetch-Site': 'cross-site',
+          Origin: 'https://evil.example',
+        },
         files: [new File(['a'], 'a.jpg', { type: 'image/jpeg' })],
       }),
     });
@@ -577,10 +584,15 @@ describe('SW security hardening — HIGH-1, HIGH-2, HIGH-3, HIGH-4, CRITICAL-1/2
     });
     assert.equal(corsFetch.status, 403);
 
-    // Valid OS Share Sheet (Sec-Fetch-Site: none, Origin: null) filters out .html/.svg
+    // Valid Android Share Intent (Sec-Fetch-Site: cross-site, Origin: null, android-app:// Referer)
+    // filters out .html/.svg and reports dropped=2 honestly
     const filteredRes = await sw.dispatchEvent('fetch', {
       request: makePostReq({
-        headers: { 'Sec-Fetch-Site': 'none', Origin: 'null' },
+        headers: {
+          'Sec-Fetch-Site': 'cross-site',
+          Origin: 'null',
+          Referer: 'android-app://com.google.android.apps.photos/',
+        },
         files: [
           new File(['<html>'], 'evil.html', { type: 'text/html' }),
           new File(['<svg>'], 'xss.svg', { type: 'image/svg+xml' }),
@@ -591,7 +603,7 @@ describe('SW security hardening — HIGH-1, HIGH-2, HIGH-3, HIGH-4, CRITICAL-1/2
     assert.equal(filteredRes.status, 303);
     assert.equal(
       filteredRes.headers.get('location'),
-      'https://gallery.example.com/share-target?received=1',
+      'https://gallery.example.com/share-target?received=1&dropped=2',
     );
     assert.equal(sw.idbImpl._stores.get('shared_files').length, 1);
     assert.equal(sw.idbImpl._stores.get('shared_files')[0].name, 'ok.jpg');

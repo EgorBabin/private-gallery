@@ -45,7 +45,9 @@ async function copyText(text) {
   document.body.appendChild(textarea);
   let ok = false;
   try {
+    textarea.focus();
     textarea.select();
+    textarea.setSelectionRange(0, text.length);
     ok = document.execCommand('copy');
   } finally {
     textarea.value = '';
@@ -69,6 +71,16 @@ function normalizeTokenRow(row, defaultLabel) {
   };
 }
 
+function detectInitialPlatform() {
+  if (
+    typeof navigator !== 'undefined' &&
+    /Android/i.test(String(navigator.userAgent || ''))
+  ) {
+    return 'android';
+  }
+  return 'iphone';
+}
+
 export default function ShortcutSetupModal({ open, onClose }) {
   const { lang, t } = useI18n();
   const tRef = useRef(t);
@@ -79,13 +91,18 @@ export default function ShortcutSetupModal({ open, onClose }) {
   const openRef = useRef(open);
   openRef.current = open;
   const loadAbortRef = useRef(null);
-  const mutationAbortRef = useRef(null);
+  const activeMutationsRef = useRef(new Set());
   const loadSeqRef = useRef(0);
+  const creatingRef = useRef(false);
+  const revokingRef = useRef(false);
   const copyTimerRef = useRef(null);
+  const iphoneTabRef = useRef(null);
+  const androidTabRef = useRef(null);
   const isMountedRef = useRef(true);
 
   const defaultTokenLabel = t('shortcuts.defaultTokenLabel');
 
+  const [platformTab, setPlatformTab] = useState(detectInitialPlatform);
   const [tokens, setTokens] = useState([]);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -103,20 +120,30 @@ export default function ShortcutSetupModal({ open, onClose }) {
     onClose,
   });
 
+  const abortActiveMutations = useCallback(() => {
+    for (const controller of activeMutationsRef.current) {
+      try {
+        controller.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    activeMutationsRef.current.clear();
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       loadAbortRef.current?.abort();
       loadAbortRef.current = null;
-      mutationAbortRef.current?.abort();
-      mutationAbortRef.current = null;
+      abortActiveMutations();
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
       }
     };
-  }, []);
+  }, [abortActiveMutations]);
 
   const loadTokens = useCallback(async () => {
     loadAbortRef.current?.abort();
@@ -187,8 +214,9 @@ export default function ShortcutSetupModal({ open, onClose }) {
     if (!open) {
       loadAbortRef.current?.abort();
       loadAbortRef.current = null;
-      mutationAbortRef.current?.abort();
-      mutationAbortRef.current = null;
+      abortActiveMutations();
+      creatingRef.current = false;
+      revokingRef.current = false;
       setCreatedToken('');
       setCreatedTokenId('');
       setShowToken(false);
@@ -197,6 +225,7 @@ export default function ShortcutSetupModal({ open, onClose }) {
       setRevokingId('');
       return undefined;
     }
+    setPlatformTab(detectInitialPlatform());
     setLabel(tRef.current('shortcuts.defaultTokenLabel'));
     setCreatedToken('');
     setCreatedTokenId('');
@@ -208,7 +237,7 @@ export default function ShortcutSetupModal({ open, onClose }) {
       loadAbortRef.current?.abort();
       loadAbortRef.current = null;
     };
-  }, [open, loadTokens]);
+  }, [open, loadTokens, abortActiveMutations]);
 
   if (!open || typeof document === 'undefined') {
     return null;
@@ -253,11 +282,26 @@ export default function ShortcutSetupModal({ open, onClose }) {
 
   const handleCreateToken = async (event) => {
     event.preventDefault();
-    if (creating) return;
+    if (
+      creating ||
+      (typeof creatingRef !== 'undefined' && creatingRef.current) ||
+      (typeof loading !== 'undefined' && loading)
+    ) {
+      return;
+    }
+    if (typeof loadAbortRef !== 'undefined') {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    }
+    if (typeof loadSeqRef !== 'undefined') {
+      loadSeqRef.current += 1;
+    }
+    if (typeof creatingRef !== 'undefined') {
+      creatingRef.current = true;
+    }
     const cleanLabel = label.trim() || defaultTokenLabel;
-    mutationAbortRef.current?.abort();
     const controller = new AbortController();
-    mutationAbortRef.current = controller;
+    activeMutationsRef.current.add(controller);
     setCreating(true);
     try {
       const res = await csrfFetch(UPLOAD_TOKENS_API, {
@@ -303,8 +347,9 @@ export default function ShortcutSetupModal({ open, onClose }) {
         notifyError(err, t('shortcuts.createError'));
       }
     } finally {
-      if (mutationAbortRef.current === controller) {
-        mutationAbortRef.current = null;
+      activeMutationsRef.current.delete(controller);
+      if (typeof creatingRef !== 'undefined') {
+        creatingRef.current = false;
       }
       if (isMountedRef.current) {
         setCreating(false);
@@ -313,10 +358,18 @@ export default function ShortcutSetupModal({ open, onClose }) {
   };
 
   const handleRevoke = async (tokenId) => {
-    if (!tokenId || revokingId) return;
-    mutationAbortRef.current?.abort();
+    if (
+      !tokenId ||
+      revokingId ||
+      (typeof revokingRef !== 'undefined' && revokingRef.current)
+    ) {
+      return;
+    }
+    if (typeof revokingRef !== 'undefined') {
+      revokingRef.current = true;
+    }
     const controller = new AbortController();
-    mutationAbortRef.current = controller;
+    activeMutationsRef.current.add(controller);
     setRevokingId(tokenId);
     try {
       const res = await csrfFetch(
@@ -348,12 +401,40 @@ export default function ShortcutSetupModal({ open, onClose }) {
         notifyError(err, t('shortcuts.revokeError'));
       }
     } finally {
-      if (mutationAbortRef.current === controller) {
-        mutationAbortRef.current = null;
+      activeMutationsRef.current.delete(controller);
+      if (typeof revokingRef !== 'undefined') {
+        revokingRef.current = false;
       }
       if (isMountedRef.current) {
         setRevokingId('');
       }
+    }
+  };
+
+  const handlePlatformTabKeyDown = (event) => {
+    const { key } = event;
+    if (
+      key !== 'ArrowLeft' &&
+      key !== 'ArrowRight' &&
+      key !== 'Home' &&
+      key !== 'End'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    let nextTab = platformTab;
+    if (key === 'Home') {
+      nextTab = 'iphone';
+    } else if (key === 'End') {
+      nextTab = 'android';
+    } else {
+      nextTab = platformTab === 'iphone' ? 'android' : 'iphone';
+    }
+    setPlatformTab(nextTab);
+    if (nextTab === 'iphone') {
+      iphoneTabRef.current?.focus();
+    } else {
+      androidTabRef.current?.focus();
     }
   };
 
@@ -408,13 +489,13 @@ export default function ShortcutSetupModal({ open, onClose }) {
               onChange={(e) => setLabel(e.target.value)}
               placeholder={defaultTokenLabel}
               maxLength={60}
-              disabled={creating}
+              disabled={loading || creating}
               aria-label={t('shortcuts.tokenLabelAria')}
             />
             <button
               type="submit"
               className={styles.createBtn}
-              disabled={creating || tokens.length >= 5}
+              disabled={loading || creating || tokens.length >= 5}
             >
               <KeyRound className={styles.iconXs} aria-hidden="true" />
               <span>
@@ -499,7 +580,6 @@ export default function ShortcutSetupModal({ open, onClose }) {
                           date: formatDateTime(item.createdAt, lang),
                         })}
                       </span>
-                      <span>·</span>
                       <span>
                         {item.lastUsedAt
                           ? t('shortcuts.tokenLastUsed', {
@@ -668,134 +748,216 @@ export default function ShortcutSetupModal({ open, onClose }) {
           className={styles.section}
           aria-label={t('shortcuts.guideSectionAria')}
         >
-          <div className={styles.sectionHeader}>
-            <h3 className={styles.sectionTitle}>{t('shortcuts.step3Title')}</h3>
-          </div>
-
           <div
-            className={styles.diagram}
-            role="list"
-            aria-label={t('shortcuts.diagramAria')}
+            className={styles.platformTabBar}
+            role="tablist"
+            aria-label={t('shortcuts.guideSectionAria')}
           >
-            <div className={styles.diagramCard} role="listitem">
-              <span
-                className={`${styles.diagramIcon} ${styles.diagramIconShare}`}
-                aria-hidden="true"
-              >
-                <Share2 className={styles.iconXs} />
-              </span>
-              <div className={styles.diagramBody}>
-                <div className={styles.diagramTitle}>
-                  {t('shortcuts.diagramStep1Title')}
-                </div>
-                <div className={styles.diagramMeta}>
-                  {t('shortcuts.diagramStep1Meta')}
-                </div>
-              </div>
-              <span className={styles.diagramBadge} aria-hidden="true">
-                1
-              </span>
-            </div>
-
-            <div className={styles.diagramConnector} aria-hidden="true">
-              <ChevronDown className={styles.diagramArrow} />
-            </div>
-
-            <div className={styles.diagramCard} role="listitem">
-              <span
-                className={`${styles.diagramIcon} ${styles.diagramIconGet}`}
-                aria-hidden="true"
-              >
-                <Globe className={styles.iconXs} />
-              </span>
-              <div className={styles.diagramBody}>
-                <div className={styles.diagramTitle}>
-                  {t('shortcuts.diagramStep2Title')}
-                </div>
-                <div className={styles.diagramMeta}>
-                  {t('shortcuts.diagramStep2Meta')}
-                </div>
-              </div>
-              <span className={styles.diagramBadge} aria-hidden="true">
-                2
-              </span>
-            </div>
-
-            <div className={styles.diagramConnector} aria-hidden="true">
-              <ChevronDown className={styles.diagramArrow} />
-            </div>
-
-            <div className={styles.diagramCard} role="listitem">
-              <span
-                className={`${styles.diagramIcon} ${styles.diagramIconList}`}
-                aria-hidden="true"
-              >
-                <ListChecks className={styles.iconXs} />
-              </span>
-              <div className={styles.diagramBody}>
-                <div className={styles.diagramTitle}>
-                  {t('shortcuts.diagramStep3Title')}
-                </div>
-                <div className={styles.diagramMeta}>
-                  {t('shortcuts.diagramStep3Meta')}
-                </div>
-              </div>
-              <span className={styles.diagramBadge} aria-hidden="true">
-                3
-              </span>
-            </div>
-
-            <div className={styles.diagramConnector} aria-hidden="true">
-              <ChevronDown className={styles.diagramArrow} />
-            </div>
-
-            <div className={styles.diagramCard} role="listitem">
-              <span
-                className={`${styles.diagramIcon} ${styles.diagramIconPost}`}
-                aria-hidden="true"
-              >
-                <Upload className={styles.iconXs} />
-              </span>
-              <div className={styles.diagramBody}>
-                <div className={styles.diagramTitle}>
-                  {t('shortcuts.diagramStep4Title')}
-                </div>
-                <div className={styles.diagramMeta}>
-                  {t('shortcuts.diagramStep4Meta')}
-                </div>
-              </div>
-              <span className={styles.diagramBadge} aria-hidden="true">
-                4
-              </span>
-            </div>
+            <button
+              ref={iphoneTabRef}
+              id="shortcuts-tab-iphone"
+              type="button"
+              role="tab"
+              aria-selected={platformTab === 'iphone'}
+              aria-controls="shortcuts-panel-iphone"
+              tabIndex={platformTab === 'iphone' ? 0 : -1}
+              className={`${styles.platformTabBtn} ${platformTab === 'iphone' ? styles.platformTabBtnActive : ''}`}
+              onClick={() => setPlatformTab('iphone')}
+              onKeyDown={handlePlatformTabKeyDown}
+            >
+              {t('shortcuts.tabIphone')}
+            </button>
+            <button
+              ref={androidTabRef}
+              id="shortcuts-tab-android"
+              type="button"
+              role="tab"
+              aria-selected={platformTab === 'android'}
+              aria-controls="shortcuts-panel-android"
+              tabIndex={platformTab === 'android' ? 0 : -1}
+              className={`${styles.platformTabBtn} ${platformTab === 'android' ? styles.platformTabBtnActive : ''}`}
+              onClick={() => setPlatformTab('android')}
+              onKeyDown={handlePlatformTabKeyDown}
+            >
+              {t('shortcuts.tabAndroid')}
+            </button>
           </div>
 
-          <ol className={styles.steps}>
-            <li className={styles.step}>
-              <span className={styles.stepNum} aria-hidden="true">
-                1
-              </span>
-              <p className={styles.stepText}>{t('shortcuts.guideStep1')}</p>
-            </li>
-            <li className={styles.step}>
-              <span className={styles.stepNum} aria-hidden="true">
-                2
-              </span>
-              <p className={styles.stepText}>{t('shortcuts.guideStep2')}</p>
-            </li>
-            <li className={styles.step}>
-              <span className={styles.stepNum} aria-hidden="true">
-                3
-              </span>
-              <p className={styles.stepText}>{t('shortcuts.guideStep3')}</p>
-            </li>
-            <li className={styles.step}>
-              <span className={styles.stepNum} aria-hidden="true">
-                4
-              </span>
-              <p className={styles.stepText}>{t('shortcuts.guideStep4')}</p>
-            </li>
-          </ol>
+          {platformTab === 'iphone' ? (
+            <div
+              id="shortcuts-panel-iphone"
+              role="tabpanel"
+              aria-labelledby="shortcuts-tab-iphone"
+              className={styles.tabPanel}
+            >
+              <div
+                className={styles.diagram}
+                role="list"
+                aria-label={t('shortcuts.diagramAria')}
+              >
+                <div className={styles.diagramCard} role="listitem">
+                  <span
+                    className={`${styles.diagramIcon} ${styles.diagramIconShare}`}
+                    aria-hidden="true"
+                  >
+                    <Share2 className={styles.iconXs} />
+                  </span>
+                  <div className={styles.diagramBody}>
+                    <div className={styles.diagramTitle}>
+                      {t('shortcuts.diagramStep1Title')}
+                    </div>
+                    <div className={styles.diagramMeta}>
+                      {t('shortcuts.diagramStep1Meta')}
+                    </div>
+                  </div>
+                  <span className={styles.diagramBadge} aria-hidden="true">
+                    1
+                  </span>
+                </div>
+
+                <div className={styles.diagramConnector} aria-hidden="true">
+                  <ChevronDown className={styles.diagramArrow} />
+                </div>
+
+                <div className={styles.diagramCard} role="listitem">
+                  <span
+                    className={`${styles.diagramIcon} ${styles.diagramIconGet}`}
+                    aria-hidden="true"
+                  >
+                    <Globe className={styles.iconXs} />
+                  </span>
+                  <div className={styles.diagramBody}>
+                    <div className={styles.diagramTitle}>
+                      {t('shortcuts.diagramStep2Title')}
+                    </div>
+                    <div className={styles.diagramMeta}>
+                      {t('shortcuts.diagramStep2Meta')}
+                    </div>
+                  </div>
+                  <span className={styles.diagramBadge} aria-hidden="true">
+                    2
+                  </span>
+                </div>
+
+                <div className={styles.diagramConnector} aria-hidden="true">
+                  <ChevronDown className={styles.diagramArrow} />
+                </div>
+
+                <div className={styles.diagramCard} role="listitem">
+                  <span
+                    className={`${styles.diagramIcon} ${styles.diagramIconList}`}
+                    aria-hidden="true"
+                  >
+                    <ListChecks className={styles.iconXs} />
+                  </span>
+                  <div className={styles.diagramBody}>
+                    <div className={styles.diagramTitle}>
+                      {t('shortcuts.diagramStep3Title')}
+                    </div>
+                    <div className={styles.diagramMeta}>
+                      {t('shortcuts.diagramStep3Meta')}
+                    </div>
+                  </div>
+                  <span className={styles.diagramBadge} aria-hidden="true">
+                    3
+                  </span>
+                </div>
+
+                <div className={styles.diagramConnector} aria-hidden="true">
+                  <ChevronDown className={styles.diagramArrow} />
+                </div>
+
+                <div className={styles.diagramCard} role="listitem">
+                  <span
+                    className={`${styles.diagramIcon} ${styles.diagramIconPost}`}
+                    aria-hidden="true"
+                  >
+                    <Upload className={styles.iconXs} />
+                  </span>
+                  <div className={styles.diagramBody}>
+                    <div className={styles.diagramTitle}>
+                      {t('shortcuts.diagramStep4Title')}
+                    </div>
+                    <div className={styles.diagramMeta}>
+                      {t('shortcuts.diagramStep4Meta')}
+                    </div>
+                  </div>
+                  <span className={styles.diagramBadge} aria-hidden="true">
+                    4
+                  </span>
+                </div>
+              </div>
+
+              <details className={styles.guideDetails}>
+                <summary className={styles.guideSummary}>
+                  <span>{t('shortcuts.step3Title')}</span>
+                  <ChevronDown
+                    className={styles.guideSummaryChevron}
+                    aria-hidden="true"
+                  />
+                </summary>
+                <ol className={styles.steps}>
+                  <li className={styles.step}>
+                    <span className={styles.stepNum} aria-hidden="true">
+                      1
+                    </span>
+                    <p className={styles.stepText}>
+                      {t('shortcuts.guideStep1')}
+                    </p>
+                  </li>
+                  <li className={styles.step}>
+                    <span className={styles.stepNum} aria-hidden="true">
+                      2
+                    </span>
+                    <p className={styles.stepText}>
+                      {t('shortcuts.guideStep2')}
+                    </p>
+                  </li>
+                  <li className={styles.step}>
+                    <span className={styles.stepNum} aria-hidden="true">
+                      3
+                    </span>
+                    <p className={styles.stepText}>
+                      {t('shortcuts.guideStep3')}
+                    </p>
+                  </li>
+                  <li className={styles.step}>
+                    <span className={styles.stepNum} aria-hidden="true">
+                      4
+                    </span>
+                    <p className={styles.stepText}>
+                      {t('shortcuts.guideStep4')}
+                    </p>
+                  </li>
+                </ol>
+              </details>
+            </div>
+          ) : (
+            <div
+              id="shortcuts-panel-android"
+              role="tabpanel"
+              aria-labelledby="shortcuts-tab-android"
+              className={styles.tabPanel}
+            >
+              <div className={styles.androidNoteBox}>
+                <p className={styles.androidNoteText}>
+                  {t('shortcuts.androidChromeNote')}
+                </p>
+              </div>
+              <details className={styles.guideDetails}>
+                <summary className={styles.guideSummary}>
+                  <span>{t('shortcuts.androidSectionTitle')}</span>
+                  <ChevronDown
+                    className={styles.guideSummaryChevron}
+                    aria-hidden="true"
+                  />
+                </summary>
+                <p className={styles.androidDetailsText}>
+                  {t('shortcuts.androidFirefoxNote')}
+                </p>
+              </details>
+            </div>
+          )}
         </section>
       </div>
     </div>,

@@ -10,13 +10,17 @@ import { parseCardPath } from '../utils/cardsStore.js';
 import { syncCardByPath } from '../utils/galleryCardSync.js';
 import { setJobProgress } from '../utils/s3Cache.js';
 import { normalizeEtag } from '../utils/folderListing.js';
-import { saveDimensions } from '../utils/mediaDimensions.js';
+import {
+    buildGpsIfd3Exif,
+    normalizeMediaCoordinates,
+    saveDimensions,
+} from '../utils/mediaDimensions.js';
 import {
     computeFastContentFingerprint,
     extractPhotoExifInfo,
 } from '../utils/contentFingerprint.js';
 import { decodeSourceImage } from '../utils/sourceDecoder.js';
-import { hasLocation } from '../utils/stripLocation.js';
+import { extractLocation, hasLocation } from '../utils/stripLocation.js';
 import {
     JOB_HEARTBEAT_INTERVAL_MS,
     startJobLockHeartbeat,
@@ -157,6 +161,24 @@ function normalizeUploadJob(rawPayload) {
         );
     }
 
+    const stripGps =
+        payload.stripGps !== undefined
+            ? Boolean(payload.stripGps)
+            : String(process.env.STRIP_GPS_ON_UPLOAD || '')
+                  .trim()
+                  .toLowerCase() === 'true';
+    const stripGpsDerived =
+        payload.stripGpsDerived !== undefined
+            ? Boolean(payload.stripGpsDerived)
+            : true;
+    const saveMapCoords =
+        payload.saveMapCoords !== undefined
+            ? Boolean(payload.saveMapCoords)
+            : !stripGps;
+    const coords = saveMapCoords
+        ? normalizeMediaCoordinates(payload.latitude, payload.longitude)
+        : { latitude: null, longitude: null };
+
     return {
         folderPath,
         baseName,
@@ -164,12 +186,11 @@ function normalizeUploadJob(rawPayload) {
         statusKey,
         originalKey,
         videoFlag: Boolean(payload.videoFlag),
-        stripGps:
-            payload.stripGps !== undefined
-                ? Boolean(payload.stripGps)
-                : String(process.env.STRIP_GPS_ON_UPLOAD || '')
-                      .trim()
-                      .toLowerCase() === 'true',
+        stripGps,
+        stripGpsDerived,
+        saveMapCoords,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
         cleanupSource: Boolean(payload.cleanupSource),
         fileSize: Number.isSafeInteger(Number(payload.fileSize))
             ? Number(payload.fileSize)
@@ -280,15 +301,21 @@ async function decodeOriented(source, maxWidth, maxHeight = maxWidth * 4) {
     };
 }
 
-async function encodeWebp(decoded, width) {
+async function encodeWebp(decoded, width, { gpsCoords = null } = {}) {
     const boundedHeight = Math.min(8192, width * 4);
-    const { data, info } = await sharp(decoded.data, decoded.rawInput)
-        .resize({
-            width,
-            height: boundedHeight,
-            withoutEnlargement: true,
-            fit: 'inside',
-        })
+    let pipeline = sharp(decoded.data, decoded.rawInput).resize({
+        width,
+        height: boundedHeight,
+        withoutEnlargement: true,
+        fit: 'inside',
+    });
+    const gpsIfd3 = gpsCoords
+        ? buildGpsIfd3Exif(gpsCoords.latitude, gpsCoords.longitude)
+        : null;
+    if (gpsIfd3) {
+        pipeline = pipeline.withExif({ IFD3: gpsIfd3 });
+    }
+    const { data, info } = await pipeline
         .webp(WEBP_OPTIONS)
         .toBuffer({ resolveWithObject: true });
 
@@ -298,7 +325,12 @@ async function encodeWebp(decoded, width) {
     return { buffer: data, width: info.width, height: info.height };
 }
 
-async function buildImageOutputs(source, folderPath, baseName) {
+async function buildImageOutputs(
+    source,
+    folderPath,
+    baseName,
+    { gpsCoords = null } = {},
+) {
     const maxWidth = Math.max(...SCREEN_SIZES.map((size) => size.width));
     const decoded = await decodeOriented(source, maxWidth, 8192);
     // Освобождаем исходный буфер (до 100 МБ) сразу после декодирования в raw
@@ -306,7 +338,7 @@ async function buildImageOutputs(source, folderPath, baseName) {
 
     const outputs = [];
     for (const size of SCREEN_SIZES) {
-        const encoded = await encodeWebp(decoded, size.width);
+        const encoded = await encodeWebp(decoded, size.width, { gpsCoords });
         outputs.push({
             key: `${size.dir}/${folderPath}/${baseName}.webp`,
             cacheControl: DERIVED_CACHE_CONTROL,
@@ -317,11 +349,16 @@ async function buildImageOutputs(source, folderPath, baseName) {
     return outputs;
 }
 
-async function buildVideoOutputs(source, folderPath, baseName) {
+async function buildVideoOutputs(
+    source,
+    folderPath,
+    baseName,
+    { gpsCoords = null } = {},
+) {
     const previewWidth = 400;
     const decoded = await decodeOriented(source, previewWidth, 1600);
     source.input = null;
-    const encoded = await encodeWebp(decoded, previewWidth);
+    const encoded = await encodeWebp(decoded, previewWidth, { gpsCoords });
 
     const previewKey = `${PREVIEW_ROOT}${folderPath}/${baseName}.webp`;
     const outputs = [
@@ -515,6 +552,30 @@ async function processUploadJob(rawPayload, context = {}) {
             }
         }
 
+        // Если stripGpsOriginals=true — оригинал без GPS, производные НИКОГДА не получают координаты;
+        // GPS в производных WebP сохраняется ТОЛЬКО при !stripGps && !stripGpsDerived.
+        const preserveDerivedGps = !job.stripGps && !job.stripGpsDerived;
+        let extractedSourceLoc = null;
+        if (
+            preserveDerivedGps ||
+            (job.saveMapCoords &&
+                (job.latitude === null || job.longitude === null))
+        ) {
+            extractedSourceLoc = extractLocation(sourceBuffer);
+        }
+
+        let latitude = job.saveMapCoords ? job.latitude : null;
+        let longitude = job.saveMapCoords ? job.longitude : null;
+        if (
+            job.saveMapCoords &&
+            (latitude === null || longitude === null) &&
+            extractedSourceLoc
+        ) {
+            latitude = extractedSourceLoc.latitude;
+            longitude = extractedSourceLoc.longitude;
+        }
+        let derivedGpsCoords = preserveDerivedGps ? extractedSourceLoc : null;
+
         // HEIC (iPhone) и RAW камер переводятся в формат, понятный sharp;
         // сразу освобождаем ссылку на исходный буфер (до 100 МБ), чтобы снизить пик RAM.
         const source = await decodeImage(sourceBuffer, job.sourceKey, {
@@ -536,10 +597,33 @@ async function processUploadJob(rawPayload, context = {}) {
                 cameraModel = sharpExif.cameraModel;
             }
         }
+        if (
+            sharpMeta?.exif &&
+            ((job.saveMapCoords && (latitude === null || longitude === null)) ||
+                (preserveDerivedGps && !derivedGpsCoords))
+        ) {
+            const sharpLoc = extractLocation(sharpMeta.exif);
+            if (sharpLoc) {
+                if (
+                    job.saveMapCoords &&
+                    (latitude === null || longitude === null)
+                ) {
+                    latitude = sharpLoc.latitude;
+                    longitude = sharpLoc.longitude;
+                }
+                if (preserveDerivedGps && !derivedGpsCoords) {
+                    derivedGpsCoords = sharpLoc;
+                }
+            }
+        }
 
         const outputs = job.videoFlag
-            ? await buildVideoOutputs(source, job.folderPath, job.baseName)
-            : await buildImageOutputs(source, job.folderPath, job.baseName);
+            ? await buildVideoOutputs(source, job.folderPath, job.baseName, {
+                  gpsCoords: derivedGpsCoords,
+              })
+            : await buildImageOutputs(source, job.folderPath, job.baseName, {
+                  gpsCoords: derivedGpsCoords,
+              });
 
         throwIfAborted();
         await writeProgress(job.statusKey, {
@@ -567,6 +651,9 @@ async function processUploadJob(rawPayload, context = {}) {
                 cameraModel,
                 fileSize,
                 contentHash,
+                uploaderUserId: job.uploaderUserId,
+                latitude,
+                longitude,
             },
             saveDims,
         );

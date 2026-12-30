@@ -136,16 +136,74 @@ function normalizeAllowedExtensions(list, fallback) {
   });
 }
 
+const AMBIGUOUS_FALLBACK_EXTENSIONS = new Set([
+  '.tmp',
+  '.temp',
+  '.part',
+  '.download',
+  '.bin',
+  '.dat',
+  '.file',
+  '.cache',
+]);
+
+const NUMERIC_DOT_SUFFIX_RE = /^\.\d+(?:[_-]\d+)*$/;
+
+function isAmbiguousFallbackExtension(ext) {
+  if (!ext) {
+    return true;
+  }
+  return (
+    AMBIGUOUS_FALLBACK_EXTENSIONS.has(ext) || NUMERIC_DOT_SUFFIX_RE.test(ext)
+  );
+}
+
+function normalizeMimeType(file) {
+  return String(file?.type || '')
+    .trim()
+    .toLowerCase()
+    .split(';')[0]
+    .trim();
+}
+
+function isSvgFile(ext, mime) {
+  return ext === '.svg' || mime === 'image/svg+xml' || mime.includes('svg');
+}
+
+function isFallbackUploadableImageMime(mime) {
+  if (!mime || mime === 'image/svg+xml' || mime.includes('svg')) {
+    return false;
+  }
+  return UPLOAD_MIME_TYPES.includes(mime) || mime.startsWith('image/');
+}
+
+function isFallbackUploadableVideoMime(mime) {
+  if (!mime) {
+    return false;
+  }
+  return VIDEO_UPLOAD_MIME_TYPES.includes(mime) || mime.startsWith('video/');
+}
+
 export function isUploadableImage(file, allowedExtensions) {
   const extensions = normalizeAllowedExtensions(
     allowedExtensions,
     IMAGE_UPLOAD_EXTENSIONS,
   );
   const ext = fileExtension(file);
-  if (ext) {
-    return extensions.includes(ext);
+  const mime = normalizeMimeType(file);
+  if (isSvgFile(ext, mime)) {
+    return false;
   }
-  return UPLOAD_MIME_TYPES.includes(String(file?.type || '').toLowerCase());
+  if (ext && extensions.includes(ext)) {
+    return true;
+  }
+  // Android content:// имена без расширения или с датой/временным суффиксом
+  // (IMG_2025.08.15, 1000012345.tmp) проверяем по валидному не-SVG MIME;
+  // реальные сторонние/опасные расширения (.html, .exe, .m3u8) строго отклоняем.
+  if (!isAmbiguousFallbackExtension(ext)) {
+    return false;
+  }
+  return isFallbackUploadableImageMime(mime);
 }
 
 export function isUploadableVideo(file, allowedExtensions) {
@@ -154,12 +212,17 @@ export function isUploadableVideo(file, allowedExtensions) {
     VIDEO_UPLOAD_EXTENSIONS,
   );
   const ext = fileExtension(file);
-  if (ext) {
-    return extensions.includes(ext);
+  const mime = normalizeMimeType(file);
+  if (isSvgFile(ext, mime)) {
+    return false;
   }
-  return VIDEO_UPLOAD_MIME_TYPES.includes(
-    String(file?.type || '').toLowerCase(),
-  );
+  if (ext && extensions.includes(ext)) {
+    return true;
+  }
+  if (!isAmbiguousFallbackExtension(ext)) {
+    return false;
+  }
+  return isFallbackUploadableVideoMime(mime);
 }
 
 export function getMediaKind(file, config) {
@@ -178,20 +241,28 @@ export function isUploadableMedia(file, config) {
 
 export function canPreviewInBrowser(file) {
   const ext = fileExtension(file);
-  if (ext) {
-    return BROWSER_PREVIEW_EXTENSIONS.includes(ext);
+  const mime = normalizeMimeType(file);
+  if (isSvgFile(ext, mime)) {
+    return false;
   }
-  return BROWSER_PREVIEW_MIME_TYPES.includes(
-    String(file?.type || '').toLowerCase(),
-  );
+  if (ext && BROWSER_PREVIEW_EXTENSIONS.includes(ext)) {
+    return true;
+  }
+  if (!isAmbiguousFallbackExtension(ext)) {
+    return false;
+  }
+  return BROWSER_PREVIEW_MIME_TYPES.includes(mime);
 }
 
 export function canPreviewVideoInBrowser(file) {
   const ext = fileExtension(file);
-  if (ext) {
-    return BROWSER_PREVIEW_VIDEO_EXTENSIONS.includes(ext);
+  const mime = normalizeMimeType(file);
+  if (ext && BROWSER_PREVIEW_VIDEO_EXTENSIONS.includes(ext)) {
+    return true;
   }
-  const mime = String(file?.type || '').toLowerCase();
+  if (!isAmbiguousFallbackExtension(ext)) {
+    return false;
+  }
   return mime === 'video/mp4' || mime === 'video/webm';
 }
 

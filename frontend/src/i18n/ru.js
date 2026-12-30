@@ -24,6 +24,10 @@ const ru = {
   'common.add': 'Добавить',
   'common.adding': 'Добавляем…',
   'common.open': 'Открыть',
+  'common.edit': 'Редактировать',
+  'common.rename': 'Переименовать',
+  'common.addMore': 'Добавить ещё',
+  'common.moreInfo': 'Подробности',
   'common.done': 'Готово',
   'common.copy': 'Копировать',
   'common.copied': 'Скопировано',
@@ -83,15 +87,15 @@ const ru = {
   // Roles
   'roles.admin': 'Администратор',
   'roles.editor': 'Редактор',
-  'roles.user': 'Гость',
-  'roles.adminWithCode': 'Администратор (admin)',
-  'roles.editorWithCode': 'Редактор (editor)',
-  'roles.userWithCode': 'Гость (user)',
+  'roles.user': 'Участник',
+  'roles.adminWithCode': 'Администратор',
+  'roles.editorWithCode': 'Редактор',
+  'roles.userWithCode': 'Участник',
 
   // Login
   'login.pageTitle': 'Вход',
   'login.title': 'Вход в галерею',
-  'login.subtitle': 'Доступ только для добавленных пользователей',
+  'login.subtitle': 'Частная галерея для семьи и друзей',
   'login.continueWithGoogle': 'Войти через Google',
   'login.redirectingGoogle': 'Переходим в Google…',
   'login.continueWithTelegram': 'Войти через Telegram',
@@ -118,6 +122,15 @@ const ru = {
   'header.backToView': 'Вернуться к просмотру',
   'header.admin': 'Админка',
 
+  // Navigation (V3 & V4)
+  'nav.homeAria': 'На главную галереи',
+  'nav.refreshHomeAria': 'Обновить список альбомов',
+  'nav.scrollTopAria': 'Вернуться наверх',
+  'nav.manageAlbums': 'Управление альбомами',
+  'nav.manageShort': 'Управление',
+  'nav.editCurrentAlbum': 'Редактировать альбом',
+  'nav.adminSectionTitle': 'Администрирование',
+
   // Account menu
   'account.defaultUser': 'Пользователь',
   'account.triggerAria': 'Аккаунт: {username}',
@@ -143,7 +156,7 @@ const ru = {
   'account.pushDenied': 'Разрешите в настройках браузера',
   'account.pushUnsupported': 'Не поддерживается браузером',
   'account.pushServerDisabled': 'Недоступно на сервере',
-  'account.testPush': 'Проверить',
+  'account.testPush': 'Тест',
   'account.testingPush': 'Отправка…',
   'account.testPushSentTitle': 'Тестовое уведомление',
   'account.testPushSentMessage': 'Уведомление отправлено на это устройство',
@@ -153,8 +166,8 @@ const ru = {
   'account.testPushNoSub':
     'Подписка на этом устройстве не активна — включите уведомления снова',
   'account.testPushFailed': 'Не удалось доставить тестовое уведомление',
-  'account.offlineCacheLabel': 'Хранить превью офлайн',
-  'account.offlineCacheEmpty': '0 превью',
+  'account.offlineCacheLabel': 'Сохранять фото без интернета',
+  'account.offlineCacheEmpty': 'Пока нет сохранённых',
   'account.offlineCacheOff': 'Выключено',
   'account.offlineCacheSmall': '< 0.1 МБ',
   'account.offlineCacheStats_one': '{count} превью · {size}',
@@ -162,15 +175,15 @@ const ru = {
   'account.offlineCacheStats_many': '{count} превью · {size}',
   'account.offlineCacheStats_other': '{count} превью · {size}',
   'account.offlineCacheToggleError':
-    'Не удалось изменить настройку офлайн-кэша',
-  'account.offlineCacheClearedTitle': 'Кэш очищен',
+    'Не удалось изменить настройку офлайн-доступа',
+  'account.offlineCacheClearedTitle': 'Офлайн-копии удалены',
   'account.offlineCacheClearedMessage':
     'Сохранённые превью удалены с этого устройства',
-  'account.offlineCacheClearError': 'Не удалось очистить кэш превью',
+  'account.offlineCacheClearError': 'Не удалось удалить сохранённые превью',
   'account.albumEditor': 'Редактор альбомов',
   'account.adminPanel': 'Админка',
-  'account.iphoneQuickUpload': 'Быстрая загрузка с iPhone',
-  'account.iphoneQuickUploadSub': '«Поделиться» прямо из приложения «Фото»',
+  'account.iphoneQuickUpload': 'Быстрая отправка с телефона',
+  'account.iphoneQuickUploadSub': 'iPhone «Команды» и Android HTTP Shortcuts',
   'account.installApp': 'Установить приложение',
   'account.installAppEditorSub': 'Загрузка через «Поделиться» и офлайн-превью',
   'account.installAppGuestSub': 'Мгновенный запуск и офлайн-превью',
@@ -181,7 +194,7 @@ const ru = {
   'account.loggingOut': 'Выход…',
   'account.logoutConfirmTitle': 'Выйти из аккаунта?',
   'account.logoutCleanupWarning':
-    'Сессия завершена, но часть локального кэша не удалось очистить',
+    'Сессия завершена, но часть сохранённых превью не удалось удалить',
   'account.logoutCleanupRetry': 'Повторить очистку',
   'account.currentAccount': 'Текущий аккаунт',
 
@@ -197,6 +210,28 @@ const ru = {
     'Полный контроль — отключаются в один клик в меню аккаунта',
   'pushConsent.enable': 'Понятно, включить',
   'pushConsent.notNow': 'Не сейчас',
+
+  // Push Preferences (V5)
+  'push.customizeBtn': 'Настроить',
+  'push.settingsTitle': 'Настройки уведомлений',
+  'push.settingsSubtitle':
+    'Выберите, о каких событиях сообщать на ваши устройства',
+  'push.chooseHint':
+    'Выберите, что вам нужно — остальное можно выключить в любой момент',
+  'push.catNewMediaTitle': 'Новые фото и видео семьи',
+  'push.catNewMediaDesc': 'Когда близкие добавляют снимки в альбомы',
+  'push.catGuestDropsTitle': 'Фото по приглашению',
+  'push.catGuestDropsDesc': 'Когда близкие добавляют фото по приглашению',
+  'push.catOwnUploadsTitle': 'Завершение моих загрузок',
+  'push.catOwnUploadsDesc': 'Когда ваши фото и видео закончат обработку в фоне',
+  'push.catCaptionsTitle': 'Новые подписи к фото',
+  'push.catCaptionsDesc': 'Когда кто-то из семьи оставляет заметку к кадру',
+  'push.syncNote':
+    'Настройки сохраняются для аккаунта на всех ваших устройствах.',
+  'push.allMutedHint':
+    'Все категории выключены — уведомления не будут приходить',
+  'push.prefSaveError': 'Не удалось сохранить настройку уведомлений',
+  'push.doneBtn': 'Готово',
 
   // Install Banner
   'install.regionAria': 'Установка приложения',
@@ -217,11 +252,60 @@ const ru = {
   'install.installButton': 'Установить',
   'install.installingButton': 'Установка…',
   'install.dismissAria': 'Не напоминать',
+  'install.firefoxAndroidHint': 'Установите в Firefox: Меню (⋮) → Установить',
+  'install.firefoxAndroidStep1':
+    'Откройте меню браузера (⋮) в адресной строке Firefox',
+  'install.firefoxAndroidStep2':
+    'Выберите «Установить» (или «Добавить на главный экран»)',
+  'install.firefoxAndroidShareNote':
+    'Firefox для Android не поддерживает системное «Поделиться → В галерею».',
+  'install.firefoxAndroidShareStep':
+    'Для отправки из «Поделиться» установите через Chrome/Edge или настройте HTTP Shortcuts в меню аккаунта.',
+  'install.androidShareTitle': 'Отправка через «Поделиться» на Android',
+  'install.androidChromeTip':
+    'Chrome / Edge / Samsung Internet: установите приложение — галерея появится прямо в системном меню «Поделиться».',
+  'install.androidFirefoxShortcutsTip':
+    'Firefox для Android: используйте приложение HTTP Shortcuts с личным токеном загрузки из меню аккаунта.',
+  'install.firefoxDesktopHint':
+    'В Firefox на компьютере нажмите иконку установки в адресной строке или добавьте галерею в закладки / закрепите вкладку',
+  'install.safariMacHint':
+    'В Safari выберите «Файл» → «Добавить в Dock…» в верхнем меню macOS',
+  'install.manualGuideTitle': 'Как установить приложение',
+  'install.manualGuideClose': 'Понятно',
+  'install.manualBrowserHint':
+    'Откройте меню браузера и выберите «Установить приложение» или «Добавить на главный экран»',
+
+  // Offline
+  'offline.bannerText': 'Нет подключения к интернету',
+  'offline.bannerCachedHint': 'Показаны сохранённые на устройстве превью',
+  'offline.retry': 'Проверить',
+  'offline.reconnected': 'Подключение восстановлено',
+  'offline.notCachedTile': 'Не сохранено офлайн',
+  'offline.videoUnavailableOffline':
+    'Видео недоступно офлайн — подключитесь к сети для просмотра',
+
+  // Grid scale
+  'scale.label': 'Масштаб сетки',
+  'scale.compact': 'Мелко',
+  'scale.normal': 'Обычно',
+  'scale.large': 'Крупно',
+
+  // Gallery shared
+  'album.filterAllShort': 'Все',
+  'gallery.filterPhotos': 'Фото',
+  'gallery.filterPhotosCount': 'Фото ({count})',
+  'gallery.photoCountAria': 'Фотографий: {count}',
+  'gallery.videoCountAria': 'Видео: {count}',
+  'gallery.emptyAlbumShort': 'Пусто',
+  'gallery.openStats': 'Статистика семьи',
 
   // Apple Shortcuts Setup Modal
-  'shortcuts.title': 'Быстрая загрузка с iPhone',
+  'shortcuts.menuLabel': 'Быстрая отправка с телефона',
+  'shortcuts.title': 'Быстрая отправка с телефона',
   'shortcuts.subtitle':
-    'Отправляйте фото из «Фото» через «Поделиться → В семейную галерею» с помощью Apple «Команды»',
+    'Отправляйте фото прямо из галереи телефона через системное меню «Поделиться»',
+  'shortcuts.tabIphone': 'iPhone',
+  'shortcuts.tabAndroid': 'Android',
   'shortcuts.defaultTokenLabel': 'iPhone Shortcuts',
   'shortcuts.tokenSectionAria': 'Токен доступа',
   'shortcuts.step1Title': '1. Личный токен загрузки',
@@ -281,6 +365,11 @@ const ru = {
     'Добавьте цикл «Повторить с каждым» по входным файлам → внутри «Получить содержимое URL» (POST на URL загрузки; заголовок Authorization: Bearer …; тело Форма: path = путь альбома, file = повторяемый объект).',
   'shortcuts.guideStep4':
     'Назовите команду «В семейную галерею» — теперь в «Фото» выберите кадры и нажмите Поделиться → В семейную галерею.',
+  'shortcuts.androidSectionTitle': 'Android: Chrome / Edge и Firefox',
+  'shortcuts.androidChromeNote':
+    'В Chrome, Edge и Samsung Internet токен не нужен: установите галерею как приложение — она автоматически появится в системном меню «Поделиться».',
+  'shortcuts.androidFirefoxNote':
+    'В Firefox для Android системное «Поделиться» в PWA не поддерживается. Используйте приложение HTTP Shortcuts с теми же адресами GET /api/mobile/albums, POST /api/mobile/upload и заголовком Authorization: Bearer выше.',
 
   // Share Modal
   'shareModal.title': 'Поделиться альбомом',
@@ -296,9 +385,10 @@ const ru = {
   'shareModal.createdHeader': 'Ссылка готова — сохраните сейчас',
   'shareModal.linkAria': 'Гостевая ссылка',
   'shareModal.createdNote':
-    'По соображениям безопасности токен не хранится в открытом виде и больше не будет показан.',
+    'Ссылка больше не будет показана целиком — сохраните её сейчас.',
   'shareModal.createdTitle': 'Ссылка создана',
-  'shareModal.createdMessage': 'Скопируйте её — токен показывается один раз',
+  'shareModal.createdMessage':
+    'Скопируйте ссылку сейчас — она показывается один раз',
   'shareModal.copiedMessage': 'Гостевая ссылка скопирована в буфер обмена',
   'shareModal.copyManualWarning': 'Выделите и скопируйте ссылку вручную',
   'shareModal.activeLinks': 'Активные ссылки',
@@ -316,6 +406,31 @@ const ru = {
   'shareModal.loadError': 'Не удалось загрузить гостевые ссылки',
   'shareModal.createError': 'Не удалось создать ссылку',
   'shareModal.revokeError': 'Не удалось отозвать ссылку',
+  'shareModal.privateSectionTitle': 'Для участников галереи',
+  'shareModal.privateSectionHint':
+    'Только для участников галереи — требуется вход в аккаунт',
+  'shareModal.privateLinkCopied': 'Ссылка для участников скопирована',
+  'shareModal.guestSectionTitle': 'Гостевая ссылка (без входа)',
+  'shareModal.guestWarningView':
+    'По этой ссылке любой человек без входа сможет посмотреть выбранные файлы',
+  'shareModal.guestWarningViewAndDownload':
+    'Любой человек со ссылкой сможет смотреть и скачивать оригиналы без входа',
+  'shareModal.scopeAll': 'Весь альбом',
+  'shareModal.scopeSelected': 'Выбрать фото/видео',
+  'shareModal.selectAll': 'Выделить все',
+  'shareModal.clearSelection': 'Снять выбор',
+  'shareModal.selectedCounter': 'Выбрано: {count} из {total}',
+  'shareModal.selectAtLeastOne': 'Выберите хотя бы один файл',
+  'shareModal.singleItemNotice':
+    'Гостевая ссылка откроет доступ только к этому файлу',
+  'shareModal.maxViewsLabel': 'Лимит просмотров',
+  'shareModal.maxViewsUnlimited': 'Без лимита',
+  'shareModal.maxViewsOption': 'До {count}',
+  'shareModal.ttl1h': '1 час',
+  'shareModal.scopeBadgeAll': 'Весь альбом',
+  'shareModal.scopeBadgeSelected': 'Выбрано: {count}',
+  'shareModal.scopeBadgeSingle': '1 файл',
+  'shareModal.viewsWithLimit': 'просмотров: {views} / {max}',
 
   // Share View (public guest album)
   'shareView.defaultTitle': 'Гостевой альбом',
@@ -325,7 +440,7 @@ const ru = {
   'shareView.invalidSubtitle':
     'Срок действия гостевой ссылки истёк или владелец закрыл к ней доступ.',
   'shareView.loadError': 'Временная ошибка загрузки. Попробуйте ещё раз.',
-  'shareView.emptyAlbum': 'В этом альбоме пока нет медиа',
+  'shareView.emptyAlbum': 'В этом альбоме пока нет фото и видео',
   'shareView.openVideoAria': 'Открыть видео',
   'shareView.openImageAria': 'Открыть изображение',
 
@@ -350,13 +465,15 @@ const ru = {
   'shareTarget.offlineNotice':
     'Нет подключения к интернету. Файлы сохранены — нажмите «Повторить», когда сеть вернётся.',
   'shareTarget.retryLoad': 'Повторить',
+  'shareTarget.quotaError':
+    'Не хватило места в хранилище браузера для приёма файлов. Освободите место или выберите меньше фото.',
 
   // Gallery List
   'galleryList.albumsCount_one': '{count} альбом',
   'galleryList.albumsCount_few': '{count} альбома',
   'galleryList.albumsCount_many': '{count} альбомов',
   'galleryList.albumsCount_other': '{count} альбомов',
-  'galleryList.newAlbumBtn': 'Альбом',
+  'galleryList.newAlbumBtn': 'Новый альбом',
   'galleryList.yearFilterAria': 'Фильтр по годам',
   'galleryList.offlineEmpty':
     'Нет подключения к интернету, а сохранённых альбомов пока нет',
@@ -373,13 +490,17 @@ const ru = {
   'galleryList.errorTitleRequired': 'Введите название альбома',
   'galleryList.errorYearInvalid': 'Укажите год, например 2026',
   'galleryList.errorSlugInvalid':
-    'Укажите латинский URL альбома (только английские буквы, например summer)',
+    'Укажите адрес ссылки латинскими буквами (например, summer)',
   'galleryList.createError': 'Не удалось создать альбом',
   'galleryList.createdTitle': 'Альбом создан',
   'galleryList.createdMessage': '«{title}» готов к загрузке фото и видео',
 
   // Gallery View & Quick Upload Drawer
   'galleryView.shareAlbumAria': 'Поделиться альбомом',
+  'galleryView.offlineShareDisabled':
+    'Поделиться можно при подключении к интернету',
+  'galleryView.filterPhotosShort': 'Фото',
+  'galleryView.filterVideosShort': 'Видео',
   'galleryView.loadError': 'Не удалось загрузить альбом. Попробуйте ещё раз.',
   'galleryView.staleCacheHint':
     'Показана сохранённая копия — обновить не удалось',
@@ -408,14 +529,21 @@ const ru = {
   // Gallery Edit
   'galleryEdit.title': 'Редактор альбомов',
   'galleryEdit.newAlbum': 'Новый альбом',
+  'galleryEdit.newAlbumBtn': 'Новый альбом',
+  'galleryEdit.openAlbum': 'Открыть альбом',
+  'galleryEdit.editAlbumBtn': 'Редактировать',
+  'galleryEdit.renameAlbum': 'Переименовать',
+  'galleryEdit.cardActionsAria': 'Действия с альбомом «{title}»',
   'galleryEdit.fieldTitle': 'Название',
   'galleryEdit.fieldTitlePlaceholder': 'Адриатика',
   'galleryEdit.fieldYear': 'Год',
   'galleryEdit.addressLabel': 'Адрес:',
   'galleryEdit.yearPlaceholderWord': 'год',
   'galleryEdit.manualSlugHint':
-    'Укажите латинский URL-слаг вручную (кнопка «URL»)',
-  'galleryEdit.slugField': 'URL-слаг (лат. буквы)',
+    'Укажите адрес ссылки латинскими буквами (кнопка «URL»)',
+  'galleryEdit.slugField': 'Адрес ссылки (лат. буквы)',
+  'galleryEdit.slugAutoFallbackHint':
+    'Название состоит из цифр или эмодзи — укажите короткий адрес латинскими буквами',
   'galleryEdit.sortOrderAutoField': 'Порядок (по умолч. авто)',
   'galleryEdit.sortOrderAutoPlaceholder': 'авто',
   'galleryEdit.sortOrderField': 'Порядок',
@@ -427,7 +555,7 @@ const ru = {
   'galleryEdit.moveDownAria': 'Переместить ниже',
   'galleryEdit.moveDownTitle': 'Ниже',
   'galleryEdit.albumTitlePlaceholder': 'Название альбома',
-  'galleryEdit.editSlugTitle': 'Изменить URL-слаг альбома',
+  'galleryEdit.editSlugTitle': 'Изменить адрес ссылки альбома',
   'galleryEdit.openInGalleryTitle': 'Открыть в галерее',
   'galleryEdit.trashSectionTitle': 'Корзина (файлы под удалением)',
   'galleryEdit.refreshList': 'Обновить список',
@@ -460,6 +588,8 @@ const ru = {
   'galleryEdit.noFilesInAlbum': 'В этом альбоме пока нет файлов',
   'galleryEdit.inTrashFolderTitle':
     'В корзине (автоудаление через 30 дн., видно только в редакторе)',
+  'galleryEdit.inTrashShortTitle': 'Корзина (30 дн.)',
+  'galleryEdit.inTrashInfoLabel': 'О корзине',
   'galleryEdit.restoreFromTrashAria': 'Вернуть из корзины',
   'galleryEdit.moveToTrashAria': 'Переместить в корзину',
   'galleryEdit.currentCoverAria': 'Текущая обложка альбома',
@@ -468,7 +598,7 @@ const ru = {
   'galleryEdit.setCoverTitle': 'Сделать обложкой',
   'galleryEdit.validationYear': 'Год должен быть числом, например 2026',
   'galleryEdit.validationSlug':
-    'URL-слаг должен содержать только латинские буквы (например adriatika)',
+    'Адрес ссылки должен содержать только латинские буквы (например, adriatika)',
   'galleryEdit.validationTitle': 'Введите название альбома',
   'galleryEdit.validationTitleRequired': 'Название альбома обязательно',
   'galleryEdit.validationSortOrder': 'Порядок должен быть целым числом',
@@ -481,6 +611,8 @@ const ru = {
   'galleryEdit.saveAlbumError': 'Не удалось сохранить альбом',
   'galleryEdit.deleteAlbumConfirm':
     'Удалить карточку альбома «{title}» ({path})?',
+  'galleryEdit.deleteConfirmNote':
+    'Удаляется только карточка альбома и ссылки; файлы в хранилище останутся.',
   'galleryEdit.deleteAlbumError': 'Не удалось удалить карточку',
   'galleryEdit.albumDeletedMessage': 'Карточка удалена: {path}',
   'galleryEdit.orderUpdatedMessage': 'Порядок обновлён: {title}',
@@ -517,13 +649,11 @@ const ru = {
   'galleryEdit.orderSortedMessage': 'Порядок обновлён по дате съёмки',
   'galleryEdit.noPhotosToSort': 'Нет фотографий для сортировки',
   'galleryEdit.orderUnchanged': 'Порядок не изменился',
-  'galleryEdit.savingOrderLoading':
-    'Сохраняем порядок и запускаем проверку hash…',
+  'galleryEdit.savingOrderLoading': 'Сохраняем порядок фотографий…',
   'galleryEdit.reorderSendError': 'Не удалось отправить порядок фотографий',
   'galleryEdit.reorderQueuedFallback':
     'Задача поставлена в очередь. Ожидаем завершение переименования.',
-  'galleryEdit.reorderSavedMessage':
-    'Порядок фотографий сохранён и подтверждён по hash',
+  'galleryEdit.reorderSavedMessage': 'Порядок фотографий сохранён',
   'galleryEdit.reorderSaveError': 'Не удалось сохранить порядок фотографий',
   'galleryEdit.reorderStatusError': 'Не удалось получить статус перестановки',
   'galleryEdit.reorderStageFallback': 'Статус обработки: {stage}',
@@ -540,10 +670,44 @@ const ru = {
     'Перемещаем фотографии во временную область',
   'galleryEdit.reorderStage.writingTargets':
     'Применяем новый порядок фотографий',
-  'galleryEdit.reorderStage.retrying': 'Повторяем шаг после проверки hash',
+  'galleryEdit.reorderStage.retrying': 'Повторяем сохранение порядка',
   'galleryEdit.reorderStage.completed': 'Переименование завершено',
   'galleryEdit.reorderStage.failed': 'Не удалось завершить переименование',
   'galleryEdit.reorderStage.error': 'Ошибка переименования фотографий',
+  'galleryEdit.reconcileBackgroundNote':
+    'Проверка хранилища продолжается в фоне — статус можно проверить позже',
+
+  // Edit upgrades (reconcile, DnD album reorder & batch geotagging)
+  'edit.reconcileButton': 'Проверить хранилище',
+  'edit.reconcileRunning': 'Проверка хранилища…',
+  'edit.reconcileStarted': 'Проверка хранилища запущена',
+  'edit.reconcileDone': 'Проверка хранилища завершена',
+  'edit.reconcileError': 'Не удалось проверить хранилище',
+  'edit.reconcileConflict': 'Проверка хранилища уже выполняется',
+  'edit.reconcileForceMeta': 'Пересканировать метаданные и GPS',
+  'edit.reconcileProgressRich':
+    'Проверено: {scanned} · Метаданные: {meta} · GPS: {gps} · Превью: {created}',
+  'edit.reconcileDoneRich':
+    'Готово: проверено {scanned}, обновлено метаданных {meta}, добавлено GPS {gps}, создано превью {created}',
+  'edit.dragAlbumAria': 'Перетащить альбом для изменения порядка',
+  'edit.reorderAlbumsSaved': 'Порядок альбомов сохранён',
+  'edit.reorderAlbumsError': 'Не удалось сохранить порядок альбомов',
+  'edit.batchGeoBtn': 'Геометка',
+  'edit.batchGeoTitle': 'Геометка для выбранных ({count})',
+  'edit.batchGeoSingleTitle': 'Место съёмки фото',
+  'edit.batchGeoHint':
+    'Координаты сохранятся в базе для Карты воспоминаний. Гостевые ссылки никогда не показывают геолокацию.',
+  'edit.batchGeoApply': 'Применить к {count} фото',
+  'edit.batchGeoApplySingle': 'Сохранить для фото',
+  'edit.batchGeoClear': 'Убрать GPS',
+  'edit.batchGeoClearBtn': 'Убрать GPS у выбранных',
+  'edit.batchGeoApplied': 'Координаты обновлены: {count}',
+  'edit.batchGeoCleared': 'Геолокация удалена: {count}',
+  'edit.batchGeoError': 'Не удалось обновить геолокацию',
+  'edit.tileHasGpsAria': 'Есть геометка',
+  'edit.tileGeoSetAria': 'Указать место съёмки',
+  'edit.tileGeoEditAria': 'Изменить место съёмки',
+  'edit.selectPhotosBtn': 'Выбрать фото',
 
   // Lightbox
   'lightbox.prevAria': 'Предыдущий',
@@ -571,6 +735,40 @@ const ru = {
   'lightbox.metaDuration': 'Длительность',
   'lightbox.metaSize': 'Размер',
   'lightbox.metaFile': 'Файл',
+  'lightbox.moreActions': 'Действия',
+  'lightbox.viewHdOriginal': 'Показать в HD',
+  'lightbox.exitHdOriginal': 'Обычное качество',
+  'lightbox.hdLoading': 'Загрузка HD…',
+  'lightbox.hdActiveBadge': 'HD',
+  'lightbox.shareItem': 'Поделиться',
+  'lightbox.infoType': 'Тип',
+  'lightbox.infoTypePhoto': 'Фото',
+  'lightbox.infoTypeVideo': 'Видео',
+  'lightbox.infoFormat': 'Формат',
+  'lightbox.infoUploadedAt': 'Загружено',
+  'lightbox.infoUploader': 'Добавил',
+  'lightbox.infoAlbum': 'Альбом',
+  'lightbox.infoPosition': 'В альбоме',
+  'lightbox.infoPositionValue': '{current} из {total}',
+  'lightbox.infoUnavailable': 'Сведения недоступны',
+  'lightbox.prevEdgeAria': 'Предыдущий кадр',
+  'lightbox.nextEdgeAria': 'Следующий кадр',
+  'lightbox.viewsLabel': 'Просмотры',
+  'lightbox.viewsAria': 'Просмотров: {count}',
+  'lightbox.captionAddAction': 'Добавить подпись',
+  'lightbox.captionEditAction': 'Изменить подпись',
+  'lightbox.captionModalTitle': 'Подпись к фото',
+  'lightbox.captionPlaceholder': 'Добавьте короткую заметку о моменте…',
+  'lightbox.captionSave': 'Сохранить',
+  'lightbox.captionClear': 'Удалить подпись',
+  'lightbox.captionSaved': 'Подпись сохранена',
+  'lightbox.captionCleared': 'Подпись удалена',
+  'lightbox.captionError': 'Не удалось сохранить подпись',
+  'lightbox.captionExpandAria': 'Развернуть подпись',
+  'lightbox.captionCollapseAria': 'Свернуть подпись',
+  'lightbox.captionCharsLeft': 'Осталось символов: {count}',
+  'lightbox.itemUnavailable': 'Файл удалён или недоступен',
+  'lightbox.downloadBtn': 'Скачать оригинал',
 
   // Upload (UploadPanel, UploadContext, chunkedUpload)
   'upload.calmTransferGuidance':
@@ -578,8 +776,12 @@ const ru = {
   'upload.calmBackgroundMessage':
     'Файлы уже на сервере — приложение можно спокойно закрывать, обработка завершится в фоне',
   'upload.dropzoneAria': 'Выбрать или перетащить фото и видео',
-  'upload.dropzoneTitle':
-    'Перетащите фото или видео сюда — или нажмите для выбора',
+  'upload.dropzoneTitle': 'Нажмите, чтобы выбрать фото или видео',
+  'upload.dropzoneSubDesktop': 'или перетащите файлы сюда',
+  'upload.addMoreFiles': 'Добавить ещё',
+  'upload.limitsHintLabel': 'Ограничения загрузки',
+  'upload.gpsInfoLabel': 'О сохранении геолокации',
+  'upload.softLimitInfoLabel': 'О мягком лимите',
   'upload.limitPhotos': 'фото до {size}',
   'upload.limitVideos': 'видео до {size}',
   'upload.limitMaxFiles_one': 'до {count} файла',
@@ -588,8 +790,7 @@ const ru = {
   'upload.limitMaxFiles_other': 'до {count} файлов',
   'upload.curatedPill': 'Выбрано {count} / {max} · отберите лучшие кадры',
   'upload.sortByTakenAt': 'По дате съёмки',
-  'upload.sortByTakenAtTitle':
-    'Сортировать выбранные файлы по дате съёмки (EXIF)',
+  'upload.sortByTakenAtTitle': 'Сортировать выбранные файлы по дате съёмки',
   'upload.duplicatesFound': 'Найдено дублей: {count} (уже в альбоме)',
   'upload.checkingDuplicates': 'Проверка файлов…',
   'upload.checkFailedNotice':
@@ -603,6 +804,11 @@ const ru = {
   'upload.uploadWithCount': 'Загрузить ({count})',
   'upload.uploadingButton': 'Загружается…',
   'upload.notifyFamily': 'Уведомить семью',
+  'upload.stripGpsLabel': 'Удалить GPS при загрузке',
+  'upload.stripGpsHintKeep':
+    'Координаты сохранятся для карты воспоминаний (гостевые ссылки никогда не показывают геолокацию)',
+  'upload.stripGpsHintStrip':
+    'Координаты будут полностью удалены из файлов и не попадут на карту',
   'upload.removeFileAria': 'Удалить файл {name}',
   'upload.removeFileTitle': 'Убрать из списка',
   'upload.videoBadgeFallback': 'ВИДЕО',
@@ -717,6 +923,23 @@ const ru = {
   'upload.splitPartsError': 'Не удалось разбить видео на части',
   'upload.coverUploadFailed': 'Не удалось загрузить обложку видео',
   'upload.completeFailed': 'Не удалось завершить загрузку видео',
+  'upload.burstBanner':
+    'Найдены серии снимков ({groups} · {photos} фото) — можно оставить лучшие кадры',
+  'upload.burstBadge': 'Серия {index}',
+  'upload.localDupBadge': 'Дубль в очереди',
+  'upload.removeLocalDups': 'Убрать дубли ({count})',
+  'upload.previewAria': 'Предпросмотр файла',
+  'upload.previewClose': 'Закрыть просмотр',
+  'upload.previewRemove': 'Убрать из очереди',
+  'upload.softLimitTitle': 'Выбрано {count} файлов (рекомендуется до {limit})',
+  'upload.softLimitBody':
+    'Небольшие подборки приятнее пересматривать. Можно убрать лишние кадры или загрузить всё целиком — файлы отправятся пачками автоматически.',
+  'upload.softLimitConfirm': 'Загрузить все ({count})',
+  'upload.curatedSoftPill': 'Выбрано {count} (реком. до {limit})',
+  'upload.stripGpsHintManual':
+    'Координаты будут удалены только для этой загрузки (в оригинале и превью)',
+  'upload.stripGpsHintAdminPolicy':
+    'По настройке галереи координаты GPS удаляются автоматически при загрузке',
 
   // Progress Toast
   'progressToast.defaultTitle': 'Загрузка',
@@ -735,7 +958,23 @@ const ru = {
   'admin.appNameEnvLabel': 'Название приложения (.env)',
   'admin.settingsSaved': 'Сохранено',
   'admin.settingsLoadError': 'Не удалось загрузить настройки галереи',
-  'admin.settingsSaveError': 'Не удалось сохранить язык интерфейса',
+  'admin.settingsSaveError': 'Не удалось сохранить настройки галереи',
+  'admin.gpsDefaultLabel': 'Геолокация (GPS) при загрузке',
+  'admin.gpsDefaultHint':
+    'Настройка по умолчанию для редакторов; при загрузке её можно переключить для конкретной пачки. В гостевых ссылках GPS никогда не показывается.',
+  'admin.gpsDefaultKeep': 'Сохранять для карты',
+  'admin.gpsDefaultStrip': 'Удалять полностью',
+  'admin.gpsDefaultSaved': 'Настройка GPS по умолчанию сохранена',
+  'admin.gpsOriginalsLabel': 'GPS в оригиналах',
+  'admin.gpsOriginalsHint':
+    'Настройка по умолчанию для исходных файлов; редакторы могут переключить её при загрузке.',
+  'admin.gpsDerivedLabel': 'GPS в превью и копиях',
+  'admin.gpsDerivedHint':
+    'Рекомендуется «Удалять»: превью и экранные копии всегда останутся без координат.',
+  'admin.gpsDerivedShareWarning':
+    'Внимание: отключённая очистка оставит GPS-координаты в превью и сжатых копиях (в том числе в гостевых ссылках).',
+  'admin.gpsStripYes': 'Удалять',
+  'admin.gpsStripNo': 'Сохранять',
   'admin.notificationsLabel': 'Уведомления',
   'admin.notificationsEnabled': 'Включены',
   'admin.notificationsOff': 'Выключены',
@@ -743,6 +982,12 @@ const ru = {
   'admin.pushUpdatedRelative': 'обн. {time}',
   'admin.tilePushEnabled': 'С уведомлениями',
   'admin.devicesShort': 'устр.',
+  'admin.deviceDesktop': 'ПК',
+  'admin.deviceIos': 'iPhone / iPad',
+  'admin.deviceAndroid': 'Android',
+  'admin.usernameFormatHint':
+    '3–64 символа: буквы, дефис или подчёркивание (без пробелов и цифр)',
+  'admin.backupFailedToast': 'Не удалось создать бэкап базы данных',
   'admin.devicesCount_one': '{count} устройство',
   'admin.devicesCount_few': '{count} устройства',
   'admin.devicesCount_many': '{count} устройств',
@@ -790,7 +1035,7 @@ const ru = {
   'admin.statFrom': 'Откуда',
   'admin.statLastSeen': 'Был в галерее',
   'admin.statLogins': 'Входов',
-  'admin.statUploaded': 'Загружено медиа',
+  'admin.statUploaded': 'Загружено файлов',
   'admin.statFolders': 'Открывал альбомы',
   'admin.statViews_one': '{count} раз',
   'admin.statViews_few': '{count} раза',
@@ -817,7 +1062,7 @@ const ru = {
   'admin.catAuth': 'Входы',
   'admin.catSecurity': 'Безопасность',
   'admin.catAdmin': 'Админка',
-  'admin.catActivity': 'Просмотры',
+  'admin.catActivity': 'Активность',
   'admin.catError': 'Ошибки',
   'admin.orderNewest': 'Сначала новые',
   'admin.orderOldest': 'Сначала старые',
@@ -825,6 +1070,260 @@ const ru = {
   'admin.anonymousUser': 'без входа',
   'admin.logsEmpty': 'Записей нет',
   'admin.showMore': 'Показать ещё',
+
+  // Admin Control Panel
+  'adminControl.navLabel': 'Контроль',
+  'adminControl.title': 'Панель контроля',
+  'adminControl.subtitle':
+    'Корзина, активные ссылки, токены загрузки и бэкапы базы',
+  'adminControl.sectionTrash': 'Корзина',
+  'adminControl.sectionShares': 'Активные гостевые ссылки',
+  'adminControl.sectionTokens': 'Токены загрузки',
+  'adminControl.sectionBackups': 'Бэкапы БД в S3',
+  'adminControl.emptyTrash': 'Корзина пуста',
+  'adminControl.emptyShares': 'Нет активных гостевых ссылок',
+  'adminControl.emptyTokens': 'Нет активных токенов загрузки',
+  'adminControl.emptyBackups': 'Бэкапов в S3 пока нет',
+  'adminControl.restoreBtn': 'Восстановить',
+  'adminControl.purgeNowBtn': 'Удалить навсегда',
+  'adminControl.purgeConfirm':
+    'Удалить выбранные файлы навсегда? Это действие нельзя отменить.',
+  'adminControl.purgeSuccess': 'Удалено навсегда: {count}',
+  'adminControl.revokeBtn': 'Отозвать',
+  'adminControl.revokeConfirm': 'Отозвать доступ?',
+  'adminControl.backupNowBtn': 'Создать бэкап сейчас',
+  'adminControl.backupStarted': 'Создание бэкапа БД запущено',
+  'adminControl.backupRunning': 'Создаётся бэкап…',
+  'adminControl.backupDeleteConfirm': 'Удалить бэкап {name} из S3?',
+  'adminControl.backupEncrypted': 'AES-256-GCM',
+  'adminControl.backupPlain': 'gzip без шифрования',
+  'adminControl.backupDisabledHint':
+    'Автобэкапы в S3 отключены (DB_BACKUP_S3_ENABLED=false)',
+  'adminControl.backupScheduleHint':
+    'Каждые {hours} ч · хранится последних {count}',
+  'adminControl.summaryTrash': 'В корзине',
+  'adminControl.summaryShares': 'Гостевые ссылки',
+  'adminControl.summaryTokens': 'Токены загрузки',
+  'adminControl.summaryBackups': 'Бэкапы в S3',
+  'adminControl.daysLeft': '{count} дн.',
+
+  // Family Stats
+  'familyStats.navLabel': 'Статистика семьи',
+  'familyStats.title': 'Статистика семьи',
+  'familyStats.subtitle':
+    'Общая активность, участники и свежие обновления альбомов',
+  'familyStats.totalAlbums': 'Альбомов',
+  'familyStats.totalPhotos': 'Фотографий',
+  'familyStats.totalVideos': 'Видео',
+  'familyStats.totalMembers': 'Участников',
+  'familyStats.onlineNow': 'Сейчас онлайн: {count}',
+  'familyStats.sectionMembers': 'Участники',
+  'familyStats.sectionUploads': 'Кто сколько выложил',
+  'familyStats.sectionRecentAlbums': 'Недавно обновлённые альбомы',
+  'familyStats.statusOnline': 'онлайн',
+  'familyStats.statusLastSeen': 'был(а) {time}',
+  'familyStats.statusNever': 'ещё не заходил(а)',
+  'familyStats.uploadsPhotosVideos': '{photos} фото · {videos} видео',
+  'familyStats.uploadsZero': 'Пока без загрузок',
+  'familyStats.uploadedBy': 'Загрузил(а): {name}',
+  'familyStats.emptyRecent': 'Обновлённых альбомов пока нет',
+  'familyStats.errorLoad': 'Не удалось загрузить статистику семьи',
+  'familyStats.retry': 'Повторить',
+  'stats.viewOnlyNote': 'Только просмотр',
+  'stats.emptyMembers': 'Участников пока нет',
+
+  // Memory Map
+  'map.navLabel': 'Карта',
+  'map.title': 'Карта воспоминаний',
+  'map.subtitle': 'Места, где были сняты семейные альбомы и фотографии',
+  'map.homeCardTitle': 'Карта воспоминаний',
+  'map.homeCardMeta': 'Мест: {places} · Фото: {photos}',
+  'map.homeCardOpen': 'Открыть',
+  'map.modeSilhouette': 'Силуэт',
+  'map.modeStreets': 'Улицы',
+  'map.modeSilhouetteHint': 'Минималистичная офлайн-карта материков',
+  'map.modeStreetsHint': 'Детальная карта улиц',
+  'map.streetsUnavailable': 'Слой улиц отключён или недоступен офлайн',
+  'map.streetsUnavailableFallback':
+    'Карта улиц временно недоступна — показан силуэт',
+  'map.zoomIn': 'Приблизить',
+  'map.zoomOut': 'Отдалить',
+  'map.fitAll': 'Показать все места',
+  'map.placesCount': 'Мест: {count}',
+  'map.photosCount': 'Фото: {count}',
+  'map.clusterTitle': 'Снимки в этой точке ({count})',
+  'map.openPhoto': 'Открыть фото',
+  'map.openAlbum': 'Открыть альбом',
+  'map.closePanel': 'Закрыть панель',
+  'map.emptyTitle': 'На карте пока нет мест',
+  'map.emptyDescription':
+    'Загрузите фото с сохранённым GPS или поставьте точку вручную в редакторе любого альбома.',
+  'map.offlineSilhouetteNote':
+    'Офлайн-режим: показана минималистичная карта материков',
+  'map.albumMiniTitle': 'Место съёмки',
+  'map.albumExpand': 'Увеличить',
+  'map.albumManualPinBadge': 'Точка альбома',
+  'map.albumPhotosOnMap': 'На карте: {count}',
+  'map.lightboxAction': 'Показать на карте',
+  'map.lightboxModalTitle': 'Место съёмки',
+  'map.albumFallbackHint': 'Показана общая точка альбома (у снимка нет GPS)',
+  'map.coordinatesLabel': 'Координаты',
+  'map.copyCoords': 'Копировать',
+  'map.coordsCopied': 'Координаты скопированы',
+  'map.openExternalMap': 'Открыть на внешней карте',
+  'map.clearLocationBtn': 'Удалить геолокацию',
+  'map.clearLocationConfirm': 'Удалить координаты у этого файла?',
+  'map.clearLocationSuccess': 'Геолокация удалена',
+  'map.clearLocationError': 'Не удалось удалить геолокацию',
+  'map.editSectionTitle': 'Карта альбома',
+  'map.editMapEnabled': 'Показывать карту в альбоме',
+  'map.editMapLabel': 'Название места',
+  'map.editMapLabelPlaceholder': 'Например, Черногория · Котор',
+  'map.editPickHint': 'Нажмите на карту, чтобы поставить общую точку альбома',
+  'map.editPickedCoords': 'Координаты: {lat}, {lon}',
+  'map.editClearPin': 'Сбросить метку',
+  'map.editSaveMap': 'Сохранить точку альбома',
+  'map.editAlbumPinHint':
+    'Эта точка показывается на карте альбома и используется как место по умолчанию для фото без собственных GPS-координат.',
+  'map.addLocation': 'Указать место',
+  'map.editLocation': 'Изменить место',
+  'map.clearLocation': 'Убрать GPS',
+  'map.savePhotoLocation': 'Сохранить для фото',
+  'map.photoLocationTitleAdd': 'Указать место съёмки',
+  'map.photoLocationTitleEdit': 'Изменить место съёмки',
+  'map.photoLocationSaved': 'Геометка фото сохранена',
+  'map.photoLocationCleared': 'Геометка фото удалена',
+  'map.photoLocationFailed': 'Не удалось обновить геолокацию',
+  'map.editSaved': 'Настройки карты альбома сохранены',
+  'map.viewAllAtPlace': 'Все фото здесь ({count})',
+  'map.viewAllNearby': 'Все фото рядом',
+  'map.savedPlacesHeading': 'Места',
+
+  // Saved Places
+  'places.title': 'Стандартные места',
+  'places.heading': 'Быстрые шаблоны',
+  'places.headingHint':
+    'Запомните частые точки (например, «Дом» или «Дача»), чтобы подставлять их к альбомам и фото в один клик.',
+  'places.empty':
+    'Сохраните частые точки (например, «Дом» или «Дача»), чтобы привязывать фото в 1 клик',
+  'places.saveCurrentBtn': 'В шаблоны',
+  'places.namePlaceholder': 'Название, например: Дом или Котор',
+  'places.saveBtn': 'Добавить шаблон',
+  'places.coordsInfoLabel': 'Как выбрать точку',
+  'places.saving': 'Сохраняем…',
+  'places.savedToast': 'Место «{name}» сохранено',
+  'places.deletedToast': 'Место удалено',
+  'places.deleteAria': 'Удалить сохранённое место «{name}»',
+  'places.errorSave': 'Не удалось сохранить место',
+  'places.errorDelete': 'Не удалось удалить место',
+  'places.coordsPlaceholder': '55.7558, 37.6173',
+  'places.coordsLabel': 'Координаты (широта, долгота)',
+  'places.coordsInvalid':
+    'Введите корректные координаты, например 55.7558, 37.6173',
+  'places.pickHint':
+    'Нажмите на карту, выберите место выше или вставьте координаты',
+  'places.clearPoint': 'Сбросить точку',
+
+  // Place Gallery
+  'placeGallery.backToMap': 'Карта',
+  'placeGallery.defaultTitle': 'Фотографии в этом месте',
+  'placeGallery.radiusLabel': 'Радиус ~{radius}',
+  'placeGallery.fromAlbums': 'Из альбомов',
+  'placeGallery.openAlbum': 'Открыть альбом',
+  'placeGallery.empty': 'В этом месте пока нет фотографий с включённой картой',
+  'placeGallery.loadMore': 'Загрузить ещё',
+  'placeGallery.errorLoad': 'Не удалось загрузить фотографии для этого места',
+
+  // Memories (On This Day, Random Memory, Year in Review)
+  'memories.onThisDayChip': 'В этот день · {years} г. назад ({count})',
+  'memories.onThisDayChipMulti': 'В этот день ({count})',
+  'memories.onThisDayTitle': 'В этот день',
+  'memories.onThisDayYearsAgo': '{years} г. назад',
+  'memories.onThisDayYearsAgoForms_one': '{count} год назад',
+  'memories.onThisDayYearsAgoForms_few': '{count} года назад',
+  'memories.onThisDayYearsAgoForms_many': '{count} лет назад',
+  'memories.onThisDayYearsAgoForms_other': '{count} лет назад',
+  'memories.onThisDayToggleLabel': 'В этот день',
+  'memories.onThisDayToggleHint': 'Показывать напоминания о прошлых годах',
+  'memories.onThisDayHide': 'Скрыть «В этот день»',
+  'memories.onThisDayEmpty': 'На эту дату пока нет воспоминаний',
+  'memories.randomAction': 'Случайное воспоминание',
+  'memories.randomTitle': 'Случайное воспоминание',
+  'memories.randomAnother': 'Ещё воспоминание',
+  'memories.randomOpenAlbum': 'Открыть в альбоме',
+  'memories.randomEmpty': 'В галерее пока нет фото для воспоминаний',
+  'memories.randomError': 'Не удалось загрузить воспоминание',
+  'memories.yearReviewChip': 'Итоги {year}',
+  'memories.yearReviewTitle': 'Итоги {year} года',
+  'memories.yearReviewOpenFromStats': 'Итоги года',
+  'memories.yearReviewDismissSeason': 'Скрыть до следующего года',
+  'memories.yearReviewEmpty': 'За этот год пока нет материалов для итогов',
+  'memories.yearReviewNext': 'Далее',
+  'memories.yearReviewPrev': 'Назад',
+  'memories.yearReviewClose': 'Закрыть',
+  'memories.yearReviewSlideIntro': 'Год в цифрах',
+  'memories.yearReviewSlideAlbums': 'Главные альбомы',
+  'memories.yearReviewSlideMap': 'Места года',
+  'memories.yearReviewSlideCaptions': 'Подписанные моменты',
+  'memories.yearReviewSlideCollage': 'Лучшие кадры',
+  'memories.yearReviewTotalMedia': '{photos} фото · {videos} видео',
+  'memories.yearReviewTopMonth': 'Самый насыщенный месяц',
+  'memories.yearReviewCaptionedTitle': 'Истории с подписями',
+  'memories.yearReviewPlacesCount': 'Мест на карте: {count}',
+  'memories.yearReviewViewsTotal': 'Просмотров: {count}',
+  'memories.yearReviewPhotosShort': 'Фото',
+  'memories.yearReviewAlbumsShort': 'Альбомы',
+  'memories.yearReviewVideosShort': 'Видео',
+  'memories.yearReviewFilesCount_one': '{count} файл',
+  'memories.yearReviewFilesCount_few': '{count} файла',
+  'memories.yearReviewFilesCount_many': '{count} файлов',
+  'memories.yearReviewFilesCount_other': '{count} файлов',
+
+  // Guest Drop-Links (collect photos)
+  'drop.tabViewLink': 'Для просмотра',
+  'drop.tabDropLink': 'Собрать фото',
+  'drop.sectionTitle': 'Ссылка для сбора фото',
+  'drop.sectionHint':
+    'Гости смогут добавить свои фото без входа, не видя чужие снимки.',
+  'drop.maxFilesLabel': 'Лимит файлов',
+  'drop.maxFilesOption': 'До {count} фото',
+  'drop.createBtn': 'Создать ссылку для сбора',
+  'drop.createdTitle': 'Ссылка для сбора готова',
+  'drop.createdNote':
+    'Ссылка больше не будет показана целиком — сохраните её сейчас.',
+  'drop.activeListTitle': 'Активные ссылки для сбора',
+  'drop.emptyActive': 'Активных ссылок для сбора фото нет',
+  'drop.progressBadge': 'Загружено: {uploaded} / {max}',
+  'drop.revokeBtn': 'Отозвать',
+  'drop.revokeConfirm': 'Отозвать ссылку для сбора фото?',
+  'drop.pageTitle': 'Добавить фото в альбом',
+  'drop.pageSubtitle': 'Загрузите фото в общий альбом',
+  'drop.addMore': 'Добавить ещё',
+  'drop.privacyBadge': 'GPS удаляется · только загрузка',
+  'drop.privacyInfoLabel': 'О приватности загрузки',
+  'drop.guestNameLabel': 'Ваше имя (необязательно)',
+  'drop.guestNamePlaceholder': 'Например, Катя',
+  'drop.remainingQuota': 'Можно загрузить ещё {remaining} из {max} фото',
+  'drop.queueSelectedCount': 'Выбрано: {count}',
+  'drop.quotaUnified': 'Загружено {used} из {max} · осталось {remaining}',
+  'drop.submitEmpty': 'Выберите фото',
+  'drop.dropzoneHint': 'Нажмите или перетащите фото сюда',
+  'drop.dropzoneSub': 'Только фотографии, до {maxMb} МБ каждая',
+  'drop.uploadBtn': 'Отправить ({count})',
+  'drop.uploading': 'Отправляем фото…',
+  'drop.successTitle': 'Спасибо! Фото отправлены',
+  'drop.successBody':
+    'Успешно принято фото: {count}. Они появятся в альбоме после обработки.',
+  'drop.uploadMore': 'Загрузить ещё',
+  'drop.quotaReached': 'Лимит загрузок по этой ссылке исчерпан',
+  'drop.invalidOrExpired':
+    'Ссылка для загрузки фото недействительна, отозвана или её срок действия истёк.',
+  'drop.expiresLabel': 'Действует до {date}',
+  'drop.privacyFooter':
+    'Геолокация (GPS) автоматически удаляется при загрузке. Гостевая ссылка даёт право только отправлять фото и не открывает содержимое альбома.',
+  'drop.controlSectionTitle': 'Активные ссылки для сбора фото',
+  'drop.controlSummaryDrops': 'Сбор фото',
+  'drop.controlEmptyDrops': 'Нет активных ссылок для сбора фото',
 
   // 404
   'notFound.pageTitle': 'Страница не найдена — 404',
@@ -839,10 +1338,25 @@ const ru = {
   'errors.operationDone': 'Операция выполнена',
   'errors.httpStatus': 'Ошибка {status}',
   'errors.sessionExpired': 'Сессия истекла, выполните вход повторно',
-  'errors.invalidCsrf':
-    'Недействительный CSRF-токен. Обновите страницу и повторите попытку',
-  'errors.csrfFetchFailed': 'Не удалось получить CSRF-токен',
-  'errors.csrfNotReady': 'CSRF-токен ещё не готов',
+  'errors.retryAfterSec': 'Повторите через {seconds} сек.',
+  'errors.accessDenied': 'Нет доступа к этому действию',
+  'errors.serverTimeout': 'Сервер не успел ответить. Повторите попытку',
+  'errors.codes.ALBUM_NOT_FOUND': 'Альбом не найден',
+  'errors.codes.DUPLICATE_PATH': 'Альбом с таким адресом уже существует',
+  'errors.codes.LOW_DISK_SPACE':
+    'На сервере мало свободного места. Попробуйте позже',
+  'errors.codes.VIDEO_SLOTS_FULL':
+    'Сейчас уже обрабатывается максимум видео. Подождите немного и повторите',
+  'errors.codes.QUOTA_REACHED': 'Лимит загрузок исчерпан',
+  'errors.codes.PLACES_LIMIT_REACHED': 'Достигнут лимит сохранённых мест',
+  'errors.codes.TOKENS_LIMIT_REACHED':
+    'Достигнут лимит активных токенов (максимум 5). Отзовите старый токен.',
+  'errors.codes.FOLDER_BUSY':
+    'Альбом сейчас обновляется. Подождите немного и повторите попытку',
+  'errors.invalidCsrf': 'Страница устарела. Обновите её и повторите попытку',
+  'errors.csrfFetchFailed':
+    'Не удалось подтвердить сессию. Обновите страницу и повторите попытку',
+  'errors.csrfNotReady': 'Страница ещё загружается. Повторите через секунду',
   'errors.connectionLost': 'Потеряно соединение с сервером при загрузке',
   'errors.uploadTimeout': 'Превышено время ожидания загрузки',
   'errors.partTimeout': 'Превышено время ожидания загрузки части файла',
@@ -852,9 +1366,9 @@ const ru = {
   'errors.http413': 'Файл или запрос превышает допустимый размер на сервере',
   'errors.http429':
     'Слишком много запросов. Подождите немного и повторите попытку',
-  'errors.http502': 'Сервер временно недоступен (502). Повторите попытку позже',
-  'errors.http503': 'Сервер временно перегружен (503). Повторите попытку позже',
-  'errors.http504': 'Превышено время ожидания ответа сервера (504)',
+  'errors.http502': 'Сервер временно недоступен. Повторите попытку позже',
+  'errors.http503': 'Сервер временно перегружен. Повторите попытку позже',
+  'errors.http504': 'Сервер долго не отвечает. Повторите попытку позже',
   'errors.http507': 'Недостаточно свободного места на сервере',
   'errors.noServerConnection': 'Нет соединения с сервером',
   'errors.pushUnsupported': 'Браузер не поддерживает push-уведомления',
@@ -863,11 +1377,11 @@ const ru = {
   'errors.pushPermissionDismissed': 'Разрешение на уведомления не выдано',
   'errors.pushServerDisabled': 'Push-уведомления отключены на сервере',
   'errors.pushSwUnavailable':
-    'Service Worker ещё не готов. Повторите через секунду',
-  'errors.pushInvalidVapid':
-    'Некорректная конфигурация push-уведомлений на сервере',
-  'errors.pushInvalidVapidFormat': 'Некорректный формат VAPID ключа',
-  'errors.pushBase64Unavailable': 'Base64 декодер недоступен',
+    'Уведомления ещё запускаются. Повторите через секунду',
+  'errors.pushInvalidVapid': 'Ошибка настройки уведомлений на сервере',
+  'errors.pushInvalidVapidFormat': 'Неверный ключ уведомлений на сервере',
+  'errors.pushBase64Unavailable':
+    'Этот браузер не поддерживает настройку уведомлений',
   'errors.pushSubscribeFailed': 'Не удалось оформить подписку на уведомления',
   'errors.pushInvalidSubscription': 'Браузер вернул неполные данные подписки',
   'errors.pushSaveFailed': 'Не удалось сохранить подписку на сервере',

@@ -14,6 +14,7 @@ const FOCUSABLE_SELECTOR = [
 
 let lockedDialogCount = 0;
 let savedBodyStyles = null;
+const openDialogStack = [];
 
 function lockBodyScroll() {
   if (typeof document === 'undefined' || typeof window === 'undefined') {
@@ -79,12 +80,18 @@ export function useDialogA11y({
   onClose,
   canClose = true,
   closeOnEscape = true,
-  lockScroll = true,
+  lockScroll = open,
+  restoreFocus = true,
 } = {}) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const canCloseRef = useRef(canClose);
   canCloseRef.current = canClose;
+  const restoreFocusRef = useRef(restoreFocus);
+  restoreFocusRef.current = restoreFocus;
+  const shouldLockScroll = Boolean(lockScroll);
+  const lockScrollRef = useRef(shouldLockScroll);
+  lockScrollRef.current = shouldLockScroll;
   const previousFocusRef = useRef(null);
 
   useEffect(() => {
@@ -92,16 +99,21 @@ export function useDialogA11y({
       return undefined;
     }
 
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
+    const dialogEntry = { containerRef };
+    openDialogStack.push(dialogEntry);
+    const isTopmostDialog = () =>
+      openDialogStack.length > 0 &&
+      openDialogStack[openDialogStack.length - 1] === dialogEntry;
 
-    if (lockScroll) {
-      lockBodyScroll();
+    if (!previousFocusRef.current || !previousFocusRef.current.isConnected) {
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
     }
 
     const focusTimer = window.setTimeout(() => {
+      if (!isTopmostDialog()) return;
       const container = containerRef?.current;
       if (!container) return;
       const explicit = initialFocusRef?.current;
@@ -131,6 +143,8 @@ export function useDialogA11y({
     }, 0);
 
     const onKeyDown = (event) => {
+      if (event.defaultPrevented) return;
+      if (!isTopmostDialog()) return;
       const container = containerRef?.current;
       if (!container) return;
 
@@ -179,18 +193,36 @@ export function useDialogA11y({
     return () => {
       window.clearTimeout(focusTimer);
       document.removeEventListener('keydown', onKeyDown);
-      if (lockScroll) {
-        unlockBodyScroll();
+      const stackIdx = openDialogStack.lastIndexOf(dialogEntry);
+      if (stackIdx !== -1) {
+        openDialogStack.splice(stackIdx, 1);
       }
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (prev && prev.isConnected && typeof prev.focus === 'function') {
-        try {
-          prev.focus({ preventScroll: true });
-        } catch {
-          // ignore focus restore failures
+      if (restoreFocusRef.current) {
+        const prev = previousFocusRef.current;
+        previousFocusRef.current = null;
+        if (prev && prev.isConnected && typeof prev.focus === 'function') {
+          try {
+            prev.focus({ preventScroll: true });
+          } catch {
+            // ignore focus restore failures
+          }
         }
+      } else if (!lockScrollRef.current) {
+        previousFocusRef.current = null;
       }
     };
-  }, [open, containerRef, initialFocusRef, closeOnEscape, lockScroll]);
+  }, [open, containerRef, initialFocusRef, closeOnEscape]);
+
+  useEffect(() => {
+    if (!shouldLockScroll || typeof document === 'undefined') {
+      return undefined;
+    }
+
+    lockBodyScroll();
+
+    return () => {
+      unlockBodyScroll();
+      previousFocusRef.current = null;
+    };
+  }, [shouldLockScroll]);
 }

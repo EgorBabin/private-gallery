@@ -1,25 +1,44 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ChevronDown, ChevronUp, Plus, WifiOff, X } from 'lucide-react';
+import {
+  BarChart3,
+  ChevronRight,
+  Film,
+  FolderCog,
+  Image as ImageIcon,
+  Map as MapIcon,
+} from 'lucide-react';
 import AccountMenu from '@/components/AccountMenu/AccountMenu';
-import { useDialogA11y } from '@/components/useDialogA11y';
+import BrandLogo from '@/components/BrandLogo/BrandLogo';
 import { useUpload } from '@/context/UploadContext';
 import {
   invalidateSessionCache,
   useCheckSession,
 } from '@/hooks/useCheckSession';
-import { useCsrfFetch } from '@/hooks/useCsrfFetch';
 import { useTitle } from '@/hooks/useTitle';
 import { formatNumber, useI18n } from '@/i18n';
-import { parseApiResponse } from '@/utils/apiResponse';
 import {
   GALLERY_CARDS_CACHE_KEY,
   getGalleryCacheEpoch,
   invalidateAllGalleryCaches,
   isPersistentCachingAllowed,
 } from '@/utils/galleryCache';
-import { notify, notifyError } from '@/utils/notifications';
+import {
+  dismissYearReview,
+  getSeasonalReviewYear,
+  isYearReviewDismissed,
+  isYearReviewSeason,
+  useOnThisDayEnabled,
+} from '@/utils/memoriesPrefs';
 import {
   clearAllOfflineCaches,
   evictOfflinePreviewKey,
@@ -28,7 +47,8 @@ import {
   resolvePreviewSrc,
   subscribeOfflineCacheStatus,
 } from '@/utils/offlinePreviewCache';
-import { CATEGORY_RE, slugifyAlbumCategory } from '@/utils/transliterate';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
+import { useGalleryScale } from '../../utils/galleryScale';
 import {
   clearMemoryFolderPrefetch,
   readMemoryFolderPrefetch,
@@ -36,16 +56,25 @@ import {
 } from './galleryPrefetchMemory';
 import styles from './GalleryList.module.css';
 
+const PhotoMap = lazy(() => import('@/components/PhotoMap/PhotoMap'));
+const OnThisDayModal = lazy(
+  () => import('@/components/Memories/OnThisDayModal'),
+);
+const YearReviewModal = lazy(
+  () => import('@/components/Memories/YearReviewModal'),
+);
+
 const API = '/api/gallery';
-const CARDS_ADMIN_API = '/api/gallery/cards-admin';
+const MAP_API = '/api/gallery/map';
 const LS_KEY = GALLERY_CARDS_CACHE_KEY;
-// подписанные ссылки на обложки живут минимум час после получения (окно
-// S3_SIGNED_URL_WINDOW_SEC): более старый кэш показываем без обложек
-const LS_THUMBNAILS_MAX_AGE_MS = 50 * 60 * 1000;
+// Подписанные URL очищаются перед сохранением в localStorage —
+// метаданные каталога безопасно живут 14 дней для надёжного офлайн-режима.
+const LS_CARDS_OFFLINE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+const CARDS_FETCH_TIMEOUT_MS = 8000;
+const NETWORK_REFRESH_DEDUPE_MS = 400;
 const PREFETCH_HOVER_DELAY_MS = 120;
 const PREFETCH_PAGE_SIZE = 120;
-const MIN_ALBUM_YEAR = 1900;
-const MAX_ALBUM_YEAR = 2100;
+const LOGO_REEL_DURATION_MS = 480;
 
 function normalizeAlbumPath(raw) {
   return String(raw || '')
@@ -53,10 +82,9 @@ function normalizeAlbumPath(raw) {
     .replace(/^\/+|\/+$/g, '');
 }
 
-function isValidAlbumYear(cleanYear) {
-  if (!/^\d{4}$/.test(cleanYear)) return false;
-  const num = Number(cleanYear);
-  return num >= MIN_ALBUM_YEAR && num <= MAX_ALBUM_YEAR;
+function prefersReducedMotion() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 function stripSignedThumbnailsForStorage(cards) {
@@ -72,29 +100,275 @@ function formatNewBadge(count, { lang, tp }) {
   return tp('account.newBadge', n, { count: formatNumber(n, lang) });
 }
 
-function formatCardMediaMeta(card, { lang, t, tp }) {
-  const total = Math.max(0, Number(card?.imageCount) || 0);
-  const videos = Math.max(0, Number(card?.videoCount) || 0);
+/* testable-helpers:start */
+function extractCardCounts(card) {
+  const total = Math.max(0, Math.floor(Number(card?.imageCount) || 0));
+  const videos = Math.max(0, Math.floor(Number(card?.videoCount) || 0));
   const photos = Math.max(0, total - videos);
+  const year =
+    card?.year !== undefined && card?.year !== null && card?.year !== ''
+      ? String(card.year)
+      : '';
+  return {
+    year,
+    total,
+    photos,
+    videos,
+    isEmpty: photos === 0 && videos === 0,
+  };
+}
+
+function translateWithFallback(t, key, params, fallback) {
+  const translated = t(key, params);
+  if (!translated || translated === key) {
+    return fallback;
+  }
+  return translated;
+}
+
+function buildCardCountsAria(card, { lang, t, tp, formatNum = formatNumber }) {
+  const { year, photos, videos, isEmpty } = extractCardCounts(card);
   const parts = [];
-  if (card?.year !== undefined && card?.year !== null && card?.year !== '') {
-    parts.push(String(card.year));
+  if (year) {
+    parts.push(year);
   }
   if (photos > 0) {
+    const formatted = formatNum(photos, lang);
     parts.push(
-      tp('common.photosCount', photos, { count: formatNumber(photos, lang) }),
+      translateWithFallback(
+        t,
+        'gallery.photoCountAria',
+        { count: formatted },
+        tp('common.photosCount', photos, { count: formatted }),
+      ),
     );
   }
   if (videos > 0) {
+    const formatted = formatNum(videos, lang);
     parts.push(
-      tp('common.videosCount', videos, { count: formatNumber(videos, lang) }),
+      translateWithFallback(
+        t,
+        'gallery.videoCountAria',
+        { count: formatted },
+        tp('common.videosCount', videos, { count: formatted }),
+      ),
     );
   }
-  if (photos === 0 && videos === 0) {
-    parts.push(t('common.empty'));
+  if (isEmpty) {
+    parts.push(
+      translateWithFallback(
+        t,
+        'gallery.emptyAlbumShort',
+        undefined,
+        t('common.empty'),
+      ),
+    );
   }
   return parts.join(' · ');
 }
+
+function computeGallerySummaryCounts(cards, videoAllCount) {
+  if (!Array.isArray(cards)) {
+    return null;
+  }
+  const totalMedia = cards.reduce(
+    (sum, c) => sum + Math.max(0, Math.floor(Number(c?.imageCount) || 0)),
+    0,
+  );
+  const videos = Math.max(0, Math.floor(Number(videoAllCount) || 0));
+  const photos = Math.max(0, totalMedia - videos);
+  return {
+    albums: cards.length,
+    photos,
+    videos,
+  };
+}
+
+function isCardsCacheFresh(savedAt, now = Date.now()) {
+  const ts = Number(savedAt || 0);
+  if (!Number.isFinite(ts) || ts <= 0) {
+    return false;
+  }
+  return now - ts < LS_CARDS_OFFLINE_MAX_AGE_MS;
+}
+
+function shouldEvictCoverOnError(navigatorOnline) {
+  return navigatorOnline !== false;
+}
+
+function isValidMapCoord(lat, lon) {
+  if (
+    lat === null ||
+    lat === undefined ||
+    lat === '' ||
+    lon === null ||
+    lon === undefined ||
+    lon === ''
+  ) {
+    return false;
+  }
+  const la = Number(lat);
+  const lo = Number(lon);
+  if (!Number.isFinite(la) || !Number.isFinite(lo)) return false;
+  if (la < -90 || la > 90 || lo < -180 || lo > 180) return false;
+  if (Math.abs(la) < 1e-6 && Math.abs(lo) < 1e-6) return false;
+  return true;
+}
+
+function computeHomeMapSummary(cards) {
+  if (!Array.isArray(cards) || cards.length === 0) {
+    return {
+      hasLocations: false,
+      mappedAlbums: 0,
+      totalGeoPhotos: 0,
+      cardPoints: [],
+    };
+  }
+  let mappedAlbums = 0;
+  let totalGeoPhotos = 0;
+  const cardPoints = [];
+  for (const card of cards) {
+    if (!card || card.mapEnabled === false) continue;
+    const geoCount = Math.max(0, Math.floor(Number(card.geoCount) || 0));
+    const hasManualPin = isValidMapCoord(card.mapLat, card.mapLon);
+    if (!hasManualPin && geoCount === 0) continue;
+    mappedAlbums += 1;
+    totalGeoPhotos += geoCount;
+    if (hasManualPin) {
+      const cardPath = String(
+        card.path ||
+          (card.year && card.category ? `${card.year}/${card.category}` : ''),
+      )
+        .trim()
+        .replace(/^\/+|\/+$/g, '');
+      cardPoints.push({
+        key: card.previewKey || `album:${cardPath || card.id || mappedAlbums}`,
+        etag: card.previewEtag || card.etag || undefined,
+        url: card.thumbnailUrl || undefined,
+        folderPath: cardPath,
+        albumTitle: card.title || card.category || '',
+        latitude: Number(card.mapLat),
+        longitude: Number(card.mapLon),
+        label: card.mapLabel || card.title || card.category || '',
+        count: Math.max(1, geoCount),
+        isAlbumPin: true,
+      });
+    }
+  }
+  return {
+    hasLocations: mappedAlbums > 0,
+    mappedAlbums,
+    totalGeoPhotos,
+    cardPoints,
+  };
+}
+
+function mergeHomeMapPoints(cardPoints, mapApiData) {
+  const fallback = Array.isArray(cardPoints) ? cardPoints : [];
+  if (!mapApiData || typeof mapApiData !== 'object') {
+    return fallback;
+  }
+  const points = [];
+  const foldersWithItems = new Set();
+  const rawItems = Array.isArray(mapApiData.items) ? mapApiData.items : [];
+  for (const item of rawItems) {
+    if (!item || !isValidMapCoord(item.latitude, item.longitude)) continue;
+    const folderPath = String(item.folderPath || '')
+      .trim()
+      .replace(/^\/+|\/+$/g, '');
+    if (folderPath) foldersWithItems.add(folderPath);
+    points.push({
+      key: item.key,
+      etag: item.etag || undefined,
+      url: item.url || undefined,
+      folderPath,
+      albumTitle: item.albumTitle || '',
+      isVideo: Boolean(item.isVideo),
+      takenAt: item.takenAt || null,
+      latitude: Number(item.latitude),
+      longitude: Number(item.longitude),
+    });
+  }
+  const rawPins = Array.isArray(mapApiData.albumPins)
+    ? mapApiData.albumPins
+    : [];
+  for (const pin of rawPins) {
+    if (!pin || !isValidMapCoord(pin.mapLat, pin.mapLon)) continue;
+    const folderPath = String(pin.folderPath || '')
+      .trim()
+      .replace(/^\/+|\/+$/g, '');
+    if (folderPath && foldersWithItems.has(folderPath)) continue;
+    points.push({
+      key: pin.previewKey || `album:${folderPath || points.length}`,
+      etag: pin.previewEtag || undefined,
+      url: pin.coverUrl || undefined,
+      folderPath,
+      albumTitle: pin.title || '',
+      latitude: Number(pin.mapLat),
+      longitude: Number(pin.mapLon),
+      label: pin.mapLabel || pin.title || '',
+      count: Math.max(1, Number(pin.geoCount) || 1),
+      isAlbumPin: true,
+    });
+  }
+  return points.length > 0 ? points : fallback;
+}
+
+function getCardStaggerDelayMs(index) {
+  const safe = Math.max(0, Math.floor(Number(index) || 0));
+  return Math.min(safe * 30, 240);
+}
+
+function formatOnThisDayChipLabel(data, { t, lang, formatNum = formatNumber }) {
+  const total = Math.max(0, Math.floor(Number(data?.total) || 0));
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
+  if (total <= 0 || groups.length === 0) return '';
+  if (groups.length === 1) {
+    const yearsAgo = Math.max(1, Math.floor(Number(groups[0]?.yearsAgo) || 1));
+    return t('memories.onThisDayChip', {
+      years: formatNum(yearsAgo, lang),
+      count: formatNum(total, lang),
+    });
+  }
+  return t('memories.onThisDayChipMulti', {
+    count: formatNum(total, lang),
+  });
+}
+
+function shouldShowYearReviewChip({
+  isOnline = true,
+  isSeason = false,
+  dismissed = false,
+  totalMedia = 0,
+} = {}) {
+  return Boolean(
+    isOnline && isSeason && !dismissed && Number(totalMedia || 0) >= 3,
+  );
+}
+
+function buildOnThisDayUrl(date = new Date()) {
+  const safe =
+    date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
+  const params = new URLSearchParams({
+    month: String(safe.getMonth() + 1),
+    day: String(safe.getDate()),
+  });
+  return `/api/gallery/memories/on-this-day?${params.toString()}`;
+}
+
+function resolveCardCoverSrc(card, { isOffline = false, resolveSrc } = {}) {
+  if (!card || typeof card !== 'object') {
+    return '';
+  }
+  const hasSignedUrl = Boolean(
+    String(card.thumbnailUrl || card.url || card.previewUrl || '').trim(),
+  );
+  if (!hasSignedUrl && !isOffline) {
+    return '';
+  }
+  return typeof resolveSrc === 'function' ? resolveSrc(card) : '';
+}
+/* testable-helpers:end */
 
 function sortCardsDesc(list) {
   return (Array.isArray(list) ? list : [])
@@ -144,14 +418,16 @@ const AlbumCoverImage = memo(function AlbumCoverImage({
       fetchPriority={eager ? 'high' : 'auto'}
       decoding="async"
       onError={() => {
+        const navOnline =
+          typeof navigator === 'undefined' ? true : navigator.onLine;
         if (isProxySrc && failedProxySrc !== coverSrc) {
-          if (card?.previewKey) {
+          if (card?.previewKey && shouldEvictCoverOnError(navOnline)) {
             void evictOfflinePreviewKey(
               card.previewKey,
               extractPreviewEtag(card),
             );
           }
-          if (directUrl && directUrl !== coverSrc) {
+          if (directUrl && directUrl !== coverSrc && navOnline !== false) {
             setFailedProxySrc(coverSrc);
             return;
           }
@@ -162,262 +438,6 @@ const AlbumCoverImage = memo(function AlbumCoverImage({
   );
 });
 
-function QuickNewAlbumModal({ open, onClose, onCreated }) {
-  const { t } = useI18n();
-  const csrfFetch = useCsrfFetch();
-  const modalRef = useRef(null);
-  const titleInputRef = useRef(null);
-  const isMountedRef = useRef(true);
-
-  const [title, setTitle] = useState('');
-  const [year, setYear] = useState(() => String(new Date().getFullYear()));
-  const [category, setCategory] = useState('');
-  const [manualCategory, setManualCategory] = useState(false);
-  const [showUrlField, setShowUrlField] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-
-  useDialogA11y({
-    open,
-    containerRef: modalRef,
-    initialFocusRef: titleInputRef,
-    onClose,
-    canClose: !submitting,
-  });
-
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    setTitle('');
-    setYear(String(new Date().getFullYear()));
-    setCategory('');
-    setManualCategory(false);
-    setShowUrlField(false);
-    setSubmitting(false);
-  }, [open]);
-
-  if (!open || typeof document === 'undefined') {
-    return null;
-  }
-
-  const effectiveCategory = manualCategory
-    ? category
-    : slugifyAlbumCategory(title);
-  const cleanYear = year.replace(/[^0-9]/g, '');
-  const previewPath =
-    cleanYear && effectiveCategory
-      ? `${cleanYear}/${effectiveCategory}`
-      : `${cleanYear || '2026'}/…`;
-
-  const handleTitleChange = (value) => {
-    setTitle(value);
-    if (!manualCategory) {
-      setCategory(slugifyAlbumCategory(value));
-    }
-  };
-
-  const handleCategoryChange = (value) => {
-    const cleaned = value.replace(/[^a-zA-Z]/g, '').toLowerCase();
-    setCategory(cleaned);
-    setManualCategory(true);
-  };
-
-  const handleSubmit = async (event) => {
-    event.preventDefault();
-    if (submitting) return;
-
-    const cleanTitle = title.trim();
-    if (!cleanTitle) {
-      notify({
-        status: 'warning',
-        message: t('galleryList.errorTitleRequired'),
-      });
-      return;
-    }
-    if (!isValidAlbumYear(cleanYear)) {
-      notify({
-        status: 'warning',
-        message: t('galleryList.errorYearInvalid'),
-      });
-      return;
-    }
-    if (!effectiveCategory || !CATEGORY_RE.test(effectiveCategory)) {
-      setShowUrlField(true);
-      notify({
-        status: 'warning',
-        message: t('galleryList.errorSlugInvalid'),
-      });
-      return;
-    }
-
-    const path = `${cleanYear}/${effectiveCategory}`;
-    setSubmitting(true);
-    try {
-      const res = await csrfFetch(CARDS_ADMIN_API, {
-        method: 'POST',
-        body: JSON.stringify({
-          path,
-          year: Number(cleanYear),
-          title: cleanTitle,
-        }),
-      });
-      const { data, status } = await parseApiResponse(
-        res,
-        t('galleryList.createError'),
-      );
-      if (!isMountedRef.current) return;
-      const createdPath = normalizeAlbumPath(data?.card?.path || path);
-      invalidateAllGalleryCaches();
-      notify({
-        status,
-        title: t('galleryList.createdTitle'),
-        message: t('galleryList.createdMessage', { title: cleanTitle }),
-      });
-      onCreated(createdPath);
-    } catch (err) {
-      if (!isMountedRef.current) return;
-      notifyError(err, t('galleryList.createError'));
-    } finally {
-      if (isMountedRef.current) {
-        setSubmitting(false);
-      }
-    }
-  };
-
-  return createPortal(
-    <div
-      className={styles.modalBackdrop}
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !submitting) {
-          onClose();
-        }
-      }}
-    >
-      <div
-        ref={modalRef}
-        className={styles.modal}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="new-album-title"
-        tabIndex={-1}
-      >
-        <div className={styles.modalHead}>
-          <h2 id="new-album-title" className={styles.modalTitle}>
-            {t('galleryList.modalTitle')}
-          </h2>
-          <button
-            type="button"
-            className={styles.modalClose}
-            onClick={onClose}
-            disabled={submitting}
-            aria-label={t('common.close')}
-          >
-            <X className={styles.iconSm} aria-hidden="true" />
-          </button>
-        </div>
-
-        <form className={styles.modalForm} onSubmit={handleSubmit}>
-          <label className={styles.modalField}>
-            <span className={styles.modalLabel}>
-              {t('galleryList.fieldTitle')}
-            </span>
-            <input
-              ref={titleInputRef}
-              type="text"
-              className={styles.modalInput}
-              value={title}
-              onChange={(e) => handleTitleChange(e.target.value)}
-              placeholder={t('galleryList.fieldTitlePlaceholder')}
-              maxLength={120}
-              disabled={submitting}
-              required
-            />
-          </label>
-
-          <label className={styles.modalField}>
-            <span className={styles.modalLabel}>
-              {t('galleryList.fieldYear')}
-            </span>
-            <input
-              type="text"
-              inputMode="numeric"
-              className={styles.modalInput}
-              value={year}
-              onChange={(e) =>
-                setYear(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))
-              }
-              placeholder="2026"
-              disabled={submitting}
-              required
-            />
-          </label>
-
-          <div className={styles.urlDisclosure}>
-            <button
-              type="button"
-              className={styles.urlToggle}
-              onClick={() => setShowUrlField((prev) => !prev)}
-              aria-expanded={showUrlField}
-            >
-              <span>
-                {t('galleryList.albumUrlLabel')}{' '}
-                <code className={styles.urlPreview}>/{previewPath}</code>
-              </span>
-              {showUrlField ? (
-                <ChevronUp className={styles.iconXs} aria-hidden="true" />
-              ) : (
-                <ChevronDown className={styles.iconXs} aria-hidden="true" />
-              )}
-            </button>
-
-            {showUrlField && (
-              <label className={styles.modalField}>
-                <span className={styles.modalHint}>
-                  {t('galleryList.urlHint')}
-                </span>
-                <input
-                  type="text"
-                  className={styles.modalInput}
-                  value={effectiveCategory}
-                  onChange={(e) => handleCategoryChange(e.target.value)}
-                  placeholder={t('galleryList.urlPlaceholder')}
-                  maxLength={48}
-                  disabled={submitting}
-                />
-              </label>
-            )}
-          </div>
-
-          <div className={styles.modalActions}>
-            <button
-              type="button"
-              className={styles.btnSecondary}
-              onClick={onClose}
-              disabled={submitting}
-            >
-              {t('common.cancel')}
-            </button>
-            <button
-              type="submit"
-              className={styles.btnPrimary}
-              disabled={submitting || !title.trim()}
-            >
-              {submitting ? t('common.creating') : t('common.create')}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
 export default function GalleryList() {
   const { lang, appName, t, tp } = useI18n();
   useTitle('');
@@ -425,24 +445,59 @@ export default function GalleryList() {
   const nav = useNavigate();
   const { canEdit } = useCheckSession();
   const { subscribeFolderUpdates } = useUpload();
+  const [scale] = useGalleryScale();
+  const { isOnline } = useOnlineStatus();
+  const isOffline =
+    !isOnline ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false);
+  const [onThisDayEnabled] = useOnThisDayEnabled();
 
   const [cards, setCards] = useState(null);
   const [videoAllCount, setVideoAllCount] = useState(0);
   const [recentUpdates, setRecentUpdates] = useState([]);
-  const [isOfflineMode, setIsOfflineMode] = useState(false);
   const [offlineEmpty, setOfflineEmpty] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [offlineCacheVersion, setOfflineCacheVersion] = useState(0);
   const [onlineRetryTick, setOnlineRetryTick] = useState(0);
   const [selectedYear, setSelectedYear] = useState('all');
-  const [newAlbumOpen, setNewAlbumOpen] = useState(false);
+  const [homeMapApiData, setHomeMapApiData] = useState(null);
+  const [cardsLoadedTick, setCardsLoadedTick] = useState(0);
+  const [logoReeling, setLogoReeling] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [onThisDayData, setOnThisDayData] = useState(null);
+  const [onThisDayOpen, setOnThisDayOpen] = useState(false);
+  const seasonalReviewYear = useMemo(() => getSeasonalReviewYear(), []);
+  const yearReviewSeasonActive = useMemo(() => isYearReviewSeason(), []);
+  const [yearReviewDismissed, setYearReviewDismissed] = useState(() =>
+    isYearReviewDismissed(getSeasonalReviewYear()),
+  );
+  const [yearReviewOpen, setYearReviewOpen] = useState(false);
 
   const hoverTimerRef = useRef(null);
+  const logoReelTimerRef = useRef(null);
   const prefetchedPathsRef = useRef(new Set());
   const prefetchAbortRef = useRef(null);
   const cardsRef = useRef(cards);
   cardsRef.current = cards;
+  const isOnlineRef = useRef(isOnline);
+  isOnlineRef.current = isOnline;
+  const prevOnlineRef = useRef(isOnline);
+  const lastNetworkRefreshAtRef = useRef(0);
   const cardsFetchAbortRef = useRef(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (logoReelTimerRef.current !== null) {
+        clearTimeout(logoReelTimerRef.current);
+        logoReelTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     return subscribeOfflineCacheStatus(() => {
@@ -470,6 +525,12 @@ export default function GalleryList() {
 
   const scheduleAlbumPrefetch = useCallback(
     (cardPath) => {
+      if (
+        !isOnlineRef.current ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
+        return;
+      }
       const cleanPath = normalizeAlbumPath(cardPath);
       if (!cleanPath || prefetchedPathsRef.current.has(cleanPath)) return;
       if (readMemoryFolderPrefetch(cleanPath)) {
@@ -479,6 +540,12 @@ export default function GalleryList() {
       cancelHoverPrefetch();
       hoverTimerRef.current = window.setTimeout(() => {
         hoverTimerRef.current = null;
+        if (
+          !isOnlineRef.current ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false)
+        ) {
+          return;
+        }
         if (prefetchedPathsRef.current.has(cleanPath)) return;
         prefetchedPathsRef.current.add(cleanPath);
 
@@ -498,16 +565,19 @@ export default function GalleryList() {
           signal: controller.signal,
         })
           .then((res) => {
-            if (res.status === 401 || res.status === 403) {
+            if (res.status === 401) {
+              if (controller.signal.aborted || !isMountedRef.current) {
+                return null;
+              }
               clearMemoryFolderPrefetch();
               invalidateSessionCache();
               invalidateAllGalleryCaches();
-              void clearAllOfflineCaches();
+              void clearAllOfflineCaches({ preserveShell: true });
               cancelHoverPrefetch();
               prefetchedPathsRef.current.clear();
               setCards(null);
               setVideoAllCount(0);
-              nav('/login', { replace: true });
+              nav('/login?reason=expired', { replace: true });
               return null;
             }
             if (!res.ok) {
@@ -530,8 +600,6 @@ export default function GalleryList() {
             if (firstItemWithUrl) {
               pinAllowedS3OriginFromUrl(firstItemWithUrl.url);
             }
-            // Держим hover-префетч в памяти с живыми подписанными URL,
-            // не записывая URL-less записи в localStorage (чтобы клик не вызывал 404 в SW).
             writeMemoryFolderPrefetch(
               cleanPath,
               {
@@ -540,10 +608,15 @@ export default function GalleryList() {
                 total: Number.isFinite(Number(data.total))
                   ? Number(data.total)
                   : data.items.length,
+                photoTotal: Number.isFinite(Number(data.photoTotal))
+                  ? Number(data.photoTotal)
+                  : null,
                 videoTotal: Number.isFinite(Number(data.videoTotal))
                   ? Number(data.videoTotal)
                   : null,
                 nextOffset: data.nextOffset ?? null,
+                map: data.map ?? null,
+                mapConfig: data.mapConfig ?? null,
               },
               { expectedEpoch: fetchEpoch },
             );
@@ -558,9 +631,27 @@ export default function GalleryList() {
 
   const loadCards = useCallback(() => {
     cardsFetchAbortRef.current?.abort();
+    cardsFetchAbortRef.current = null;
+
+    if (
+      !isOnlineRef.current ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ) {
+      if (!Array.isArray(cardsRef.current)) {
+        setOfflineEmpty(true);
+        setLoadFailed(false);
+      }
+      return Promise.resolve();
+    }
+
     const controller = new AbortController();
     cardsFetchAbortRef.current = controller;
     const fetchEpoch = getGalleryCacheEpoch();
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CARDS_FETCH_TIMEOUT_MS);
 
     return fetch(`${API}/cards`, {
       credentials: 'include',
@@ -568,23 +659,33 @@ export default function GalleryList() {
       signal: controller.signal,
     })
       .then((res) => {
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
+          if (controller.signal.aborted || !isMountedRef.current) {
+            return null;
+          }
           clearMemoryFolderPrefetch();
           invalidateSessionCache();
           invalidateAllGalleryCaches();
-          void clearAllOfflineCaches();
+          void clearAllOfflineCaches({ preserveShell: true });
           cancelHoverPrefetch();
           prefetchAbortRef.current?.abort();
           prefetchedPathsRef.current.clear();
-          if (!controller.signal.aborted) {
-            setCards(null);
-            setVideoAllCount(0);
-            setRecentUpdates([]);
-            setIsOfflineMode(false);
-            setOfflineEmpty(false);
-            setLoadFailed(false);
+          setCards(null);
+          setVideoAllCount(0);
+          setRecentUpdates([]);
+          setOfflineEmpty(false);
+          setLoadFailed(false);
+          setAccessDenied(false);
+          nav('/login?reason=expired', { replace: true });
+          return null;
+        }
+        if (res.status === 403) {
+          if (controller.signal.aborted || !isMountedRef.current) {
+            return null;
           }
-          nav('/login', { replace: true });
+          setAccessDenied(true);
+          setLoadFailed(false);
+          setOfflineEmpty(false);
           return null;
         }
         if (!res.ok) {
@@ -595,7 +696,7 @@ export default function GalleryList() {
         return res.json();
       })
       .then((d) => {
-        if (!d || controller.signal.aborted) return;
+        if (!d || controller.signal.aborted || !isMountedRef.current) return;
         const fresh = sortCardsDesc(d.cards || []);
         const firstThumb = fresh.find(
           (c) => typeof c?.thumbnailUrl === 'string' && c.thumbnailUrl,
@@ -610,11 +711,12 @@ export default function GalleryList() {
           ? d.recentUpdates
           : [];
         setCards(fresh);
+        setCardsLoadedTick((prev) => prev + 1);
         setVideoAllCount(freshVideos);
         setRecentUpdates(freshUpdates);
-        setIsOfflineMode(false);
         setOfflineEmpty(false);
         setLoadFailed(false);
+        setAccessDenied(false);
         if (
           isPersistentCachingAllowed() &&
           fetchEpoch === getGalleryCacheEpoch()
@@ -637,30 +739,53 @@ export default function GalleryList() {
         }
       })
       .catch((err) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) {
+        if (!isMountedRef.current) {
+          return;
+        }
+        if (
+          (err?.name === 'AbortError' || controller.signal.aborted) &&
+          !timedOut
+        ) {
           return;
         }
         if (err?.httpStatus) {
-          setIsOfflineMode(false);
           if (!Array.isArray(cardsRef.current)) {
             setLoadFailed(true);
+            setOfflineEmpty(false);
           }
           return;
         }
-        setIsOfflineMode(true);
         if (!Array.isArray(cardsRef.current)) {
           setOfflineEmpty(true);
+          setLoadFailed(false);
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(timeoutId);
+        if (cardsFetchAbortRef.current === controller) {
+          cardsFetchAbortRef.current = null;
         }
       });
   }, [nav, cancelHoverPrefetch]);
+
+  const triggerSilentNetworkRefresh = useCallback(() => {
+    const now = Date.now();
+    if (now - lastNetworkRefreshAtRef.current < NETWORK_REFRESH_DEDUPE_MS) {
+      return;
+    }
+    lastNetworkRefreshAtRef.current = now;
+    setOnlineRetryTick((prev) => prev + 1);
+    void loadCards();
+  }, [loadCards]);
 
   useEffect(() => {
     if (isPersistentCachingAllowed()) {
       try {
         const parsed = JSON.parse(localStorage.getItem(LS_KEY) || 'null');
-        const cacheFresh =
-          Date.now() - Number(parsed?.savedAt || 0) < LS_THUMBNAILS_MAX_AGE_MS;
-        if (Array.isArray(parsed?.cards) && cacheFresh) {
+        if (
+          Array.isArray(parsed?.cards) &&
+          isCardsCacheFresh(parsed?.savedAt)
+        ) {
           const cachedCards = sortCardsDesc(
             stripSignedThumbnailsForStorage(parsed.cards),
           );
@@ -684,23 +809,24 @@ export default function GalleryList() {
 
     void loadCards();
 
-    const onOffline = () => {
-      setIsOfflineMode(true);
+    const onNetworkRestored = () => {
+      triggerSilentNetworkRefresh();
     };
-    const onOnline = () => {
-      setOnlineRetryTick((prev) => prev + 1);
-      void loadCards();
-    };
-    window.addEventListener('offline', onOffline);
-    window.addEventListener('online', onOnline);
+    window.addEventListener('pg:network-restored', onNetworkRestored);
 
     return () => {
-      window.removeEventListener('offline', onOffline);
-      window.removeEventListener('online', onOnline);
+      window.removeEventListener('pg:network-restored', onNetworkRestored);
       cardsFetchAbortRef.current?.abort();
       cardsFetchAbortRef.current = null;
     };
-  }, [loadCards]);
+  }, [loadCards, triggerSilentNetworkRefresh]);
+
+  useEffect(() => {
+    if (!prevOnlineRef.current && isOnline) {
+      triggerSilentNetworkRefresh();
+    }
+    prevOnlineRef.current = isOnline;
+  }, [isOnline, triggerSilentNetworkRefresh]);
 
   // Автоматически обновляем обложки, счётчики и бейджи после завершения фоновой загрузки
   useEffect(() => {
@@ -731,31 +857,242 @@ export default function GalleryList() {
     return cards.filter((c) => Number(c?.year) === selectedYear);
   }, [cards, selectedYear]);
 
-  const summaryText = useMemo(() => {
-    if (!Array.isArray(cards)) return '';
-    const totalMedia = cards.reduce(
-      (sum, c) => sum + (Number(c?.imageCount) || 0),
-      0,
-    );
-    const totalVideos = Math.max(0, Number(videoAllCount) || 0);
-    const totalPhotos = Math.max(0, totalMedia - totalVideos);
+  // Тихо подгружаем «В этот день», если включено в настройках аккаунта и есть сеть
+  useEffect(() => {
+    if (!onThisDayEnabled) {
+      setOnThisDayData(null);
+      setOnThisDayOpen(false);
+      return undefined;
+    }
+    if (
+      !isOnline ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ) {
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      controller.abort();
+    }, CARDS_FETCH_TIMEOUT_MS);
+
+    const now = new Date();
+    fetch(buildOnThisDayUrl(now), {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted || !isMountedRef.current) return;
+        if (
+          data &&
+          Number(data.total) > 0 &&
+          Array.isArray(data.groups) &&
+          data.groups.length > 0
+        ) {
+          setOnThisDayData(data);
+        } else {
+          setOnThisDayData(null);
+        }
+      })
+      .catch(() => {
+        // Ошибка капсулы времени не мешает главной странице
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+      });
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [onThisDayEnabled, isOnline, onlineRetryTick]);
+
+  const handleBrandClick = useCallback(() => {
+    if (typeof window !== 'undefined' && window.scrollY > 10) {
+      window.scrollTo({
+        top: 0,
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      });
+      return;
+    }
+    setLogoReeling(true);
+    if (logoReelTimerRef.current !== null) {
+      clearTimeout(logoReelTimerRef.current);
+    }
+    logoReelTimerRef.current = window.setTimeout(() => {
+      logoReelTimerRef.current = null;
+      if (isMountedRef.current) {
+        setLogoReeling(false);
+      }
+    }, LOGO_REEL_DURATION_MS);
+
+    setRefreshing(true);
+    void Promise.resolve(loadCards()).finally(() => {
+      if (isMountedRef.current) {
+        setRefreshing(false);
+      }
+    });
+  }, [loadCards]);
+
+  const handleOpenMemoryItem = useCallback(
+    (item) => {
+      if (!item) return;
+      setOnThisDayOpen(false);
+      const folder = normalizeAlbumPath(item.folderPath);
+      if (!folder) return;
+      const query = item.key ? `?item=${encodeURIComponent(item.key)}` : '';
+      nav(`/${folder}${query}`);
+    },
+    [nav],
+  );
+
+  const handleDismissYearReviewSeason = useCallback(() => {
+    dismissYearReview(seasonalReviewYear);
+    setYearReviewDismissed(true);
+    setYearReviewOpen(false);
+  }, [seasonalReviewYear]);
+
+  const summaryCounts = useMemo(
+    () => computeGallerySummaryCounts(cards, videoAllCount),
+    [cards, videoAllCount],
+  );
+
+  const totalMediaCount = summaryCounts
+    ? summaryCounts.photos + summaryCounts.videos
+    : 0;
+
+  const onThisDayChipLabel = useMemo(
+    () =>
+      onThisDayEnabled
+        ? formatOnThisDayChipLabel(onThisDayData, { t, lang })
+        : '',
+    [onThisDayEnabled, onThisDayData, t, lang],
+  );
+
+  const showOnThisDayChip = Boolean(onThisDayChipLabel);
+  const showYearReviewChip = shouldShowYearReviewChip({
+    isOnline,
+    isSeason: yearReviewSeasonActive,
+    dismissed: yearReviewDismissed,
+    totalMedia: totalMediaCount,
+  });
+  const showChipsRow =
+    years.length >= 2 || showOnThisDayChip || showYearReviewChip;
+
+  const homeMapSummary = useMemo(() => computeHomeMapSummary(cards), [cards]);
+
+  useEffect(() => {
+    if (!homeMapSummary.hasLocations) {
+      setHomeMapApiData(null);
+      return undefined;
+    }
+    if (
+      homeMapSummary.totalGeoPhotos <= 0 ||
+      !isOnline ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ) {
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      controller.abort();
+    }, CARDS_FETCH_TIMEOUT_MS);
+
+    fetch(MAP_API, {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data || controller.signal.aborted || !isMountedRef.current) return;
+        const firstUrl =
+          (Array.isArray(data.items)
+            ? data.items.find((it) => typeof it?.url === 'string' && it.url)
+                ?.url
+            : '') ||
+          (Array.isArray(data.albumPins)
+            ? data.albumPins.find(
+                (pin) => typeof pin?.coverUrl === 'string' && pin.coverUrl,
+              )?.coverUrl
+            : '');
+        if (firstUrl) {
+          pinAllowedS3OriginFromUrl(firstUrl);
+        }
+        setHomeMapApiData(data);
+      })
+      .catch(() => {
+        // Офлайн или временная ошибка не критичны — показываем локальные точки
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+      });
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    homeMapSummary.hasLocations,
+    homeMapSummary.mappedAlbums,
+    homeMapSummary.totalGeoPhotos,
+    isOnline,
+    onlineRetryTick,
+    cardsLoadedTick,
+  ]);
+
+  const homeMapPoints = useMemo(
+    () => mergeHomeMapPoints(homeMapSummary.cardPoints, homeMapApiData),
+    [homeMapSummary.cardPoints, homeMapApiData],
+  );
+
+  const homeMapMetaText = useMemo(() => {
+    if (!homeMapSummary.hasLocations) return '';
+    if (homeMapSummary.totalGeoPhotos > 0) {
+      return t('map.homeCardMeta', {
+        places: formatNumber(homeMapSummary.mappedAlbums, lang),
+        photos: formatNumber(homeMapSummary.totalGeoPhotos, lang),
+      });
+    }
+    return t('map.placesCount', {
+      count: formatNumber(homeMapSummary.mappedAlbums, lang),
+    });
+  }, [homeMapSummary, lang, t]);
+
+  const summaryAria = useMemo(() => {
+    if (!summaryCounts) return '';
     const parts = [
-      tp('galleryList.albumsCount', cards.length, {
-        count: formatNumber(cards.length, lang),
-      }),
-      tp('common.photosCount', totalPhotos, {
-        count: formatNumber(totalPhotos, lang),
+      tp('galleryList.albumsCount', summaryCounts.albums, {
+        count: formatNumber(summaryCounts.albums, lang),
       }),
     ];
-    if (totalVideos > 0) {
+    if (summaryCounts.photos > 0 || summaryCounts.videos === 0) {
+      const formatted = formatNumber(summaryCounts.photos, lang);
       parts.push(
-        tp('common.videosCount', totalVideos, {
-          count: formatNumber(totalVideos, lang),
-        }),
+        translateWithFallback(
+          t,
+          'gallery.photoCountAria',
+          { count: formatted },
+          tp('common.photosCount', summaryCounts.photos, { count: formatted }),
+        ),
+      );
+    }
+    if (summaryCounts.videos > 0) {
+      const formatted = formatNumber(summaryCounts.videos, lang);
+      parts.push(
+        translateWithFallback(
+          t,
+          'gallery.videoCountAria',
+          { count: formatted },
+          tp('common.videosCount', summaryCounts.videos, { count: formatted }),
+        ),
       );
     }
     return parts.join(' · ');
-  }, [cards, videoAllCount, lang, tp]);
+  }, [summaryCounts, lang, t, tp]);
 
   const skeletonCount = 6;
   const skeletonCards = Array.from({ length: skeletonCount }, (_, i) => (
@@ -774,28 +1111,83 @@ export default function GalleryList() {
   return (
     <main className={styles.page}>
       <header className={styles.editorialHeader}>
-        <h1 className={styles.siteTitle}>{appName}</h1>
+        <h1 className={styles.siteTitle}>
+          <button
+            type="button"
+            className={styles.brandTitleBtn}
+            onClick={handleBrandClick}
+            aria-label={t('nav.refreshHomeAria')}
+            title={t('nav.refreshHomeAria')}
+          >
+            <BrandLogo size={28} reeling={logoReeling} loading={refreshing} />
+            <span className={styles.brandTitleText}>{appName}</span>
+          </button>
+        </h1>
 
         <div className={styles.headerMeta}>
-          {isOfflineMode && (
-            <span className={styles.offlinePill} role="status">
-              <WifiOff className={styles.offlineIcon} aria-hidden="true" />
-              <span>{t('common.offlineMode')}</span>
+          {summaryCounts && (
+            <span
+              className={styles.summary}
+              aria-label={summaryAria}
+              title={summaryAria}
+            >
+              <span className={styles.summaryItem} aria-hidden="true">
+                {tp('galleryList.albumsCount', summaryCounts.albums, {
+                  count: formatNumber(summaryCounts.albums, lang),
+                })}
+              </span>
+              {summaryCounts.photos > 0 && (
+                <>
+                  <span className={styles.summaryDot} aria-hidden="true">
+                    ·
+                  </span>
+                  <span className={styles.summaryStat} aria-hidden="true">
+                    <ImageIcon size={13} className={styles.summaryIcon} />
+                    <span>{formatNumber(summaryCounts.photos, lang)}</span>
+                  </span>
+                </>
+              )}
+              {summaryCounts.videos > 0 && (
+                <>
+                  <span className={styles.summaryDot} aria-hidden="true">
+                    ·
+                  </span>
+                  <span className={styles.summaryStat} aria-hidden="true">
+                    <Film size={13} className={styles.summaryIcon} />
+                    <span>{formatNumber(summaryCounts.videos, lang)}</span>
+                  </span>
+                </>
+              )}
             </span>
           )}
 
-          {summaryText && <span className={styles.summary}>{summaryText}</span>}
-
-          {canEdit && (
-            <button
-              type="button"
-              className={styles.newAlbumBtn}
-              onClick={() => setNewAlbumOpen(true)}
+          <div className={styles.headerUtilities}>
+            <Link
+              to="/stats"
+              className={styles.statsLink}
+              aria-label={t('gallery.openStats')}
+              title={t('gallery.openStats')}
             >
-              <Plus className={styles.iconXs} aria-hidden="true" />
-              <span>{t('galleryList.newAlbumBtn')}</span>
-            </button>
-          )}
+              <BarChart3 className={styles.iconXs} aria-hidden="true" />
+              <span className={styles.statsLinkText}>
+                {t('familyStats.navLabel')}
+              </span>
+            </Link>
+
+            {canEdit && (
+              <Link
+                to="/edit"
+                className={styles.manageAlbumsBtn}
+                aria-label={t('nav.manageAlbums')}
+                title={t('nav.manageAlbums')}
+              >
+                <FolderCog className={styles.iconXs} aria-hidden="true" />
+                <span className={styles.manageAlbumsText}>
+                  {t('nav.manageShort')}
+                </span>
+              </Link>
+            )}
+          </div>
         </div>
 
         <div className={styles.headerAccount}>
@@ -803,40 +1195,117 @@ export default function GalleryList() {
         </div>
       </header>
 
-      {years.length >= 2 && (
-        <div
-          className={styles.yearChips}
-          role="group"
-          aria-label={t('galleryList.yearFilterAria')}
-        >
-          <button
-            type="button"
-            className={`${styles.yearChip} ${selectedYear === 'all' ? styles.yearChipActive : ''}`}
-            aria-pressed={selectedYear === 'all'}
-            onClick={() => setSelectedYear('all')}
-          >
-            {t('common.all')}
-          </button>
-          {years.map((y) => (
-            <button
-              key={y}
-              type="button"
-              className={`${styles.yearChip} ${selectedYear === y ? styles.yearChipActive : ''}`}
-              aria-pressed={selectedYear === y}
-              onClick={() => setSelectedYear(y)}
-            >
-              {y}
-            </button>
-          ))}
+      {showChipsRow && (
+        <div className={styles.chipsSection}>
+          {years.length >= 2 && (
+            <div className={styles.yearChipsWrap}>
+              <div
+                className={styles.yearChips}
+                role="group"
+                aria-label={t('galleryList.yearFilterAria')}
+              >
+                <button
+                  type="button"
+                  className={`${styles.yearChip} ${selectedYear === 'all' ? styles.yearChipActive : ''}`}
+                  aria-pressed={selectedYear === 'all'}
+                  onClick={() => setSelectedYear('all')}
+                >
+                  {t('common.all')}
+                </button>
+                {years.map((y) => (
+                  <button
+                    key={y}
+                    type="button"
+                    className={`${styles.yearChip} ${selectedYear === y ? styles.yearChipActive : ''}`}
+                    aria-pressed={selectedYear === y}
+                    onClick={() => setSelectedYear(y)}
+                  >
+                    {y}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(showOnThisDayChip || showYearReviewChip) && (
+            <div className={styles.memoryChips}>
+              {showOnThisDayChip && (
+                <button
+                  type="button"
+                  className={styles.memoryChip}
+                  onClick={() => setOnThisDayOpen(true)}
+                >
+                  <span className={styles.memoryChipSpark} aria-hidden="true">
+                    ✦
+                  </span>
+                  <span>{onThisDayChipLabel}</span>
+                </button>
+              )}
+
+              {showYearReviewChip && (
+                <button
+                  type="button"
+                  className={`${styles.memoryChip} ${styles.memoryChipReview}`}
+                  onClick={() => setYearReviewOpen(true)}
+                >
+                  <span className={styles.memoryChipSpark} aria-hidden="true">
+                    ✦
+                  </span>
+                  <span>
+                    {t('memories.yearReviewChip', { year: seasonalReviewYear })}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {(offlineEmpty || loadFailed) && filteredCards === null ? (
-        <div className={styles.emptyState}>
+      {homeMapSummary.hasLocations && (
+        <Link
+          to="/map"
+          className={styles.mapCard}
+          aria-label={`${t('map.homeCardTitle')} — ${homeMapMetaText}`}
+        >
+          <div className={styles.mapCardVisual} aria-hidden="true">
+            <Suspense
+              fallback={<div className={styles.mapCardVisualFallback} />}
+            >
+              <PhotoMap
+                compact
+                interactive={false}
+                mode="silhouette"
+                points={homeMapPoints}
+                height="100%"
+                className={styles.mapCardCanvas}
+              />
+            </Suspense>
+            <div className={styles.mapCardScrim} />
+          </div>
+          <div className={styles.mapCardContent}>
+            <div className={styles.mapCardHead}>
+              <MapIcon className={styles.mapCardIcon} aria-hidden="true" />
+              <h2 className={styles.mapCardTitle}>{t('map.homeCardTitle')}</h2>
+            </div>
+            <p className={styles.mapCardMeta}>{homeMapMetaText}</p>
+          </div>
+          <ChevronRight className={styles.mapCardChevron} aria-hidden="true" />
+        </Link>
+      )}
+
+      {(offlineEmpty || loadFailed || accessDenied) &&
+      filteredCards === null ? (
+        <div
+          className={styles.emptyState}
+          role={loadFailed || accessDenied ? 'alert' : 'status'}
+          aria-live="polite"
+        >
           <p className={styles.emptyText}>
-            {loadFailed
-              ? t('galleryEdit.loadAlbumsError')
-              : t('galleryList.offlineEmpty')}
+            {accessDenied
+              ? t('errors.accessDenied')
+              : loadFailed
+                ? t('galleryEdit.loadAlbumsError')
+                : t('galleryList.offlineEmpty')}
           </p>
           <button
             type="button"
@@ -847,32 +1316,38 @@ export default function GalleryList() {
           </button>
         </div>
       ) : filteredCards !== null && filteredCards.length === 0 ? (
-        <div className={styles.emptyState}>
+        <div className={styles.emptyState} role="status" aria-live="polite">
           <p className={styles.emptyText}>
             {cards && cards.length > 0
               ? t('galleryList.emptyYear')
               : t('galleryList.emptyAll')}
           </p>
           {canEdit && (!cards || cards.length === 0) && (
-            <button
-              type="button"
-              className={styles.btnPrimary}
-              onClick={() => setNewAlbumOpen(true)}
-            >
-              {t('galleryList.createFirstAlbum')}
-            </button>
+            <Link to="/edit" className={styles.btnPrimary}>
+              <FolderCog className={styles.iconXs} aria-hidden="true" />
+              <span>{t('nav.manageAlbums')}</span>
+            </Link>
           )}
         </div>
       ) : (
-        <div className={styles.grid} data-cache-v={offlineCacheVersion}>
+        <div
+          className={styles.grid}
+          data-scale={scale}
+          data-cache-v={offlineCacheVersion}
+        >
           {filteredCards === null
             ? skeletonCards
             : filteredCards.map((c, index) => {
                 const cardPath = normalizeAlbumPath(
                   c.path || `${c.year}/${c.category}`,
                 );
-                const coverSrc = resolvePreviewSrc(c);
+                const coverSrc = resolveCardCoverSrc(c, {
+                  isOffline,
+                  resolveSrc: resolvePreviewSrc,
+                });
                 const newCount = Number(c.newCount) || 0;
+                const counts = extractCardCounts(c);
+                const countsAria = buildCardCountsAria(c, { lang, t, tp });
 
                 return (
                   <Link
@@ -882,7 +1357,10 @@ export default function GalleryList() {
                     onPointerLeave={cancelHoverPrefetch}
                     onFocus={() => scheduleAlbumPrefetch(cardPath)}
                     onBlur={cancelHoverPrefetch}
-                    className={styles.card}
+                    className={`${styles.card} ${styles.cardAnimated}`}
+                    style={{
+                      '--card-delay': `${getCardStaggerDelayMs(index)}ms`,
+                    }}
                   >
                     <AlbumCoverImage
                       card={c}
@@ -900,9 +1378,53 @@ export default function GalleryList() {
                       <h2 className={styles.cardTitle}>
                         {c.title || c.category}
                       </h2>
-                      <p className={styles.cardSubtitle}>
-                        {formatCardMediaMeta(c, { lang, t, tp })}
-                      </p>
+                      <div
+                        className={styles.cardSubtitle}
+                        aria-label={countsAria}
+                        title={countsAria}
+                      >
+                        {counts.year && (
+                          <span className={styles.metaYear} aria-hidden="true">
+                            {counts.year}
+                          </span>
+                        )}
+                        {counts.year && (
+                          <span className={styles.metaDot} aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        {counts.isEmpty ? (
+                          <span className={styles.metaEmpty} aria-hidden="true">
+                            {translateWithFallback(
+                              t,
+                              'gallery.emptyAlbumShort',
+                              undefined,
+                              '0',
+                            )}
+                          </span>
+                        ) : (
+                          <span
+                            className={styles.metaStatsGroup}
+                            aria-hidden="true"
+                          >
+                            {counts.photos > 0 && (
+                              <span className={styles.metaStat}>
+                                <ImageIcon
+                                  size={13}
+                                  className={styles.metaIcon}
+                                />
+                                <span>{formatNumber(counts.photos, lang)}</span>
+                              </span>
+                            )}
+                            {counts.videos > 0 && (
+                              <span className={styles.metaStat}>
+                                <Film size={13} className={styles.metaIcon} />
+                                <span>{formatNumber(counts.videos, lang)}</span>
+                              </span>
+                            )}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </Link>
                 );
@@ -910,15 +1432,27 @@ export default function GalleryList() {
         </div>
       )}
 
-      {canEdit && (
-        <QuickNewAlbumModal
-          open={newAlbumOpen}
-          onClose={() => setNewAlbumOpen(false)}
-          onCreated={(createdPath) => {
-            setNewAlbumOpen(false);
-            nav(`/${normalizeAlbumPath(createdPath)}`);
-          }}
-        />
+      {onThisDayOpen && onThisDayData && (
+        <Suspense fallback={null}>
+          <OnThisDayModal
+            open={onThisDayOpen}
+            onClose={() => setOnThisDayOpen(false)}
+            data={onThisDayData}
+            onOpenItem={handleOpenMemoryItem}
+          />
+        </Suspense>
+      )}
+
+      {yearReviewOpen && (
+        <Suspense fallback={null}>
+          <YearReviewModal
+            open={yearReviewOpen}
+            onClose={() => setYearReviewOpen(false)}
+            initialYear={seasonalReviewYear}
+            allowYearSwitch={false}
+            onDismissSeason={handleDismissYearReviewSeason}
+          />
+        </Suspense>
       )}
     </main>
   );

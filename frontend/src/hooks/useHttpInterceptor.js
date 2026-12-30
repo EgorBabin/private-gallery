@@ -36,7 +36,22 @@ function isSameOriginUrl(input) {
 
 function isPublicSharePath(pathname) {
   const lower = String(pathname || '').toLowerCase();
-  return lower === '/share' || lower.startsWith('/share/');
+  return (
+    lower === '/share' ||
+    lower.startsWith('/share/') ||
+    lower === '/drop' ||
+    lower.startsWith('/drop/')
+  );
+}
+
+function isLoginPath(pathname) {
+  const lower = String(pathname || '').toLowerCase();
+  return (
+    lower === '/login' ||
+    lower.startsWith('/login/') ||
+    lower === '/auth' ||
+    lower.startsWith('/auth/')
+  );
 }
 
 async function tryParseJson(response) {
@@ -63,6 +78,10 @@ export default function useHttpInterceptor({
 
   useLayoutEffect(() => {
     const handleUnauthorized = async (rawDest) => {
+      const currentPath = window.location?.pathname || '';
+      if (isPublicSharePath(currentPath)) {
+        return undefined;
+      }
       if (inflightUnauthorizedPromise) {
         return inflightUnauthorizedPromise;
       }
@@ -81,17 +100,20 @@ export default function useHttpInterceptor({
         } catch {
           // ignore event dispatch failures
         }
-        await clearAllOfflineCachesBounded(800);
+        await clearAllOfflineCachesBounded(800, { preserveShell: true });
 
-        const currentPath = window.location?.pathname || '';
-        if (isPublicSharePath(currentPath)) {
+        const latestPath = window.location?.pathname || '';
+        if (isPublicSharePath(latestPath) || isLoginPath(latestPath)) {
           return;
         }
 
         const cfg = navConfigRef.current;
-        const dest = resolveSafeRedirect(rawDest, cfg.redirectTo);
-        const currentFull = `${currentPath}${window.location?.search || ''}`;
-        if (currentPath === dest || currentFull === dest) {
+        let dest = resolveSafeRedirect(rawDest, cfg.redirectTo);
+        if (dest === '/login') {
+          dest = '/login?reason=expired';
+        }
+        const currentFull = `${latestPath}${window.location?.search || ''}`;
+        if (latestPath === dest || currentFull === dest) {
           return;
         }
 

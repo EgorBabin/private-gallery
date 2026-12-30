@@ -1,4 +1,5 @@
 import express from 'express';
+import path from 'path';
 import pool from '../db.js';
 import { formatSafeError, logAction } from '../utils/logger.js';
 import { AUDIT_CATEGORIES } from '../utils/auditLog.js';
@@ -9,17 +10,165 @@ import {
     deletePushSubscriptionsForUser,
     getPushDeviceSummaryByUser,
 } from '../utils/pushService.js';
-import { revokeAllUploadTokensForUser } from '../utils/uploadTokenStore.js';
+import {
+    isValidUploadTokenId,
+    revokeAllUploadTokensForUser,
+    revokeUploadToken,
+} from '../utils/uploadTokenStore.js';
 import {
     ALLOWED_LANGUAGES,
     getAppConfig,
+    getStripGpsByDefault,
+    getStripGpsDerived,
+    resolveDefaultStripGps,
+    resolveDefaultStripGpsDerived,
+    setStripGpsByDefault,
+    setStripGpsDerived,
     setUiLanguage,
 } from '../utils/appConfig.js';
+import { listAllActiveShareLinks } from '../utils/shareStore.js';
+import { listAllActiveDropLinks } from '../utils/dropStore.js';
+import { parseCardPath } from '../utils/cardsStore.js';
+import { parseSoftDeleteBase } from '../utils/deletionMarker.js';
+import { getSignedUrlForKey, listObjects } from '../utils/s3Client.js';
+import { purgePendingDeleteKeys } from '../workers/softDeleteSweeper.js';
+import {
+    deleteS3DbBackup,
+    getDbBackupConfig,
+    isValidBackupFileName,
+    listS3DbBackups,
+} from '../utils/dbBackup.js';
+import {
+    getActiveDbBackupJob,
+    publishDbBackupJobSingleFlight,
+} from '../utils/jobQueue.js';
 
 const LOGS_PAGE_DEFAULT = 100;
 const LOGS_PAGE_MAX = 300;
 const ONLINE_WINDOW_MIN = 5;
 const POSITIVE_INT_RE = /^\d+$/;
+const PREVIEW_ROOT = 'preview/';
+const MAX_PENDING_DELETE_S3_PAGES = 20;
+const MAX_CONTROL_PENDING_DELETIONS = 500;
+const PENDING_DELETE_SIGN_CONCURRENCY = 6;
+const MAX_MANUAL_PURGE_KEYS = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DB_BACKUP_LAST_STATUS_KEY = 'db_backup_last_status';
+
+function parseDbBackupLastStatus(rawValue) {
+    if (typeof rawValue !== 'string' || !rawValue.trim()) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(rawValue);
+        if (!parsed || typeof parsed !== 'object') {
+            return null;
+        }
+        const status =
+            parsed.status === 'ok' || parsed.status === 'error'
+                ? parsed.status
+                : null;
+        if (!status) {
+            return null;
+        }
+        const at =
+            typeof parsed.at === 'string' &&
+            Number.isFinite(Date.parse(parsed.at))
+                ? new Date(parsed.at).toISOString()
+                : null;
+        const fileName =
+            typeof parsed.fileName === 'string' && parsed.fileName.trim()
+                ? parsed.fileName.trim().slice(0, 128)
+                : null;
+        const error =
+            status === 'error' &&
+            typeof parsed.error === 'string' &&
+            parsed.error.trim()
+                ? parsed.error.trim().slice(0, 120)
+                : null;
+        return { status, at, fileName, error };
+    } catch {
+        return null;
+    }
+}
+
+function sanitizeS3Key(value) {
+    const raw = String(value || '').trim();
+    if (raw.includes('..') || raw.includes('\\') || raw.includes('\0')) {
+        return '';
+    }
+    return raw.replace(/^\/+/, '');
+}
+
+function stripExt(name) {
+    const ext = path.posix.extname(name);
+    return ext ? name.slice(0, -ext.length) : name;
+}
+
+function parsePendingDeletePreviewMeta(previewKey) {
+    const key = sanitizeS3Key(previewKey);
+    if (!key.startsWith(PREVIEW_ROOT)) {
+        return null;
+    }
+    const relative = key.slice(PREVIEW_ROOT.length);
+    const parts = relative.split('/').filter(Boolean);
+    if (parts.length !== 3) {
+        return null;
+    }
+    const parsedFolderPath = parseCardPath(`${parts[0]}/${parts[1]}`);
+    if (!parsedFolderPath) {
+        return null;
+    }
+    const fileName = parts[2] || '';
+    const ext = path.posix.extname(fileName);
+    if (!ext) {
+        return null;
+    }
+    const rawBase = stripExt(fileName);
+    const softDeleteMeta = parseSoftDeleteBase(rawBase);
+    if (!softDeleteMeta) {
+        return null;
+    }
+    const displayBase = softDeleteMeta.originalBase;
+    const isVideo = displayBase.startsWith('video_');
+    const name = isVideo ? displayBase.replace(/^video_/, '') : displayBase;
+    const deleteDueAt = softDeleteMeta.deleteAt;
+    const deleteCreatedAt = softDeleteMeta.deleteCreatedAt || null;
+    const deleteDaysLeft = Math.max(
+        0,
+        Math.ceil((deleteDueAt.getTime() - Date.now()) / DAY_MS),
+    );
+    return {
+        key,
+        folderPath: parsedFolderPath.path,
+        name,
+        isVideo,
+        deleteDueAt: deleteDueAt.toISOString(),
+        deleteCreatedAt: deleteCreatedAt ? deleteCreatedAt.toISOString() : null,
+        deleteDaysLeft,
+    };
+}
+
+async function mapWithConcurrency(items, limit, mapper) {
+    if (!Array.isArray(items) || items.length === 0) {
+        return [];
+    }
+    const results = new Array(items.length);
+    let cursor = 0;
+    async function worker() {
+        while (true) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= items.length) {
+                return;
+            }
+            results[idx] = await mapper(items[idx], idx);
+        }
+    }
+    const count = Math.min(limit, items.length);
+    await Promise.all(Array.from({ length: count }, () => worker()));
+    return results;
+}
 
 function parseStrictPositiveInt(raw) {
     if (typeof raw === 'number') {
@@ -43,6 +192,48 @@ export function createAdminRouter(deps = {}) {
     const ensureDbSchema = deps.ensureSchema || ensureSchema;
     const loadAppConfig = deps.getAppConfig || getAppConfig;
     const saveUiLanguage = deps.setUiLanguage || setUiLanguage;
+    const loadStripGpsByDefault =
+        deps.getStripGpsOriginals ||
+        deps.getStripGpsByDefault ||
+        (deps.query
+            ? () =>
+                  getStripGpsByDefault({
+                      query: queryFn,
+                      ensureSchema: ensureDbSchema,
+                  })
+            : deps.getAppConfig
+              ? async () => resolveDefaultStripGps()
+              : getStripGpsByDefault);
+    const saveStripGpsByDefault =
+        deps.setStripGpsOriginals ||
+        deps.setStripGpsByDefault ||
+        (deps.query
+            ? (val) =>
+                  setStripGpsByDefault(val, {
+                      query: queryFn,
+                      ensureSchema: ensureDbSchema,
+                  })
+            : setStripGpsByDefault);
+    const loadStripGpsDerived =
+        deps.getStripGpsDerived ||
+        (deps.query
+            ? () =>
+                  getStripGpsDerived({
+                      query: queryFn,
+                      ensureSchema: ensureDbSchema,
+                  })
+            : deps.getAppConfig
+              ? async () => resolveDefaultStripGpsDerived()
+              : getStripGpsDerived);
+    const saveStripGpsDerived =
+        deps.setStripGpsDerived ||
+        (deps.query
+            ? (val) =>
+                  setStripGpsDerived(val, {
+                      query: queryFn,
+                      ensureSchema: ensureDbSchema,
+                  })
+            : setStripGpsDerived);
     const loadPushSummary =
         deps.getPushDeviceSummaryByUser ||
         (() => getPushDeviceSummaryByUser({ query: queryFn }));
@@ -50,6 +241,59 @@ export function createAdminRouter(deps = {}) {
         deps.deletePushSubscriptionsForUser || deletePushSubscriptionsForUser;
     const revokeUploadTokensForUser =
         deps.revokeAllUploadTokensForUser || revokeAllUploadTokensForUser;
+    const revokeSingleUploadToken =
+        deps.revokeUploadToken ||
+        ((opts) =>
+            revokeUploadToken(opts, {
+                query: queryFn,
+                ensureSchema: ensureDbSchema,
+            }));
+    const loadAllActiveShares =
+        deps.listAllActiveShareLinks ||
+        (() =>
+            listAllActiveShareLinks({
+                query: queryFn,
+                ensureSchema: async () => {},
+            }));
+    const loadAllActiveDrops =
+        deps.listAllActiveDropLinks ||
+        (() =>
+            listAllActiveDropLinks({
+                query: queryFn,
+                ensureSchema: async () => {},
+            }));
+    const listS3Objects = deps.listObjects || listObjects;
+    const signUrl = deps.getSignedUrlForKey || getSignedUrlForKey;
+    const purgeKeys = deps.purgePendingDeleteKeys || purgePendingDeleteKeys;
+    const getBackupConfig = deps.getDbBackupConfig || getDbBackupConfig;
+    const listBackups = deps.listS3DbBackups || listS3DbBackups;
+    const deleteBackup = deps.deleteS3DbBackup || deleteS3DbBackup;
+    const checkBackupFileName =
+        deps.isValidBackupFileName || isValidBackupFileName;
+    const publishBackupJob =
+        deps.publishDbBackupJobSingleFlight || publishDbBackupJobSingleFlight;
+    const loadActiveBackupJob =
+        deps.getActiveDbBackupJob || getActiveDbBackupJob;
+    async function loadDbBackupLastStatus() {
+        if (typeof deps.getDbBackupLastStatus === 'function') {
+            return deps.getDbBackupLastStatus();
+        }
+        try {
+            const { rows } = await queryFn(
+                `SELECT value
+                 FROM public.app_settings
+                 WHERE key = $1
+                 LIMIT 1`,
+                [DB_BACKUP_LAST_STATUS_KEY],
+            );
+            return parseDbBackupLastStatus(rows?.[0]?.value);
+        } catch (err) {
+            if (err?.code === '42P01') {
+                return null;
+            }
+            throw err;
+        }
+    }
     const clearUserAuthCache =
         deps.invalidateUserAuthCache || invalidateUserAuthCache;
     const recordAction = deps.logAction || logAction;
@@ -81,17 +325,27 @@ export function createAdminRouter(deps = {}) {
         }
     }
 
-    // GET /api/admin/settings — глобальные настройки приложения (язык и имя из .env)
+    // GET /api/admin/settings — глобальные настройки приложения (язык, имя из .env и 2-переключательная политика GPS)
     router.get('/settings', async (req, res) => {
         void req;
         try {
-            const config = await loadAppConfig();
+            const [config, stripGpsOriginals, stripGpsDerived] =
+                await Promise.all([
+                    loadAppConfig(),
+                    loadStripGpsByDefault(),
+                    loadStripGpsDerived(),
+                ]);
+            const resolvedOriginals = Boolean(stripGpsOriginals);
+            const resolvedDerived = Boolean(stripGpsDerived);
             return sendSuccess(res, {
                 message: 'Настройки приложения загружены',
                 payload: {
                     language: config.language,
                     appName: config.appName,
                     appShortName: config.appShortName,
+                    stripGpsOriginals: resolvedOriginals,
+                    stripGpsDerived: resolvedDerived,
+                    stripGpsByDefault: resolvedOriginals,
                 },
             });
         } catch (err) {
@@ -103,12 +357,26 @@ export function createAdminRouter(deps = {}) {
         }
     });
 
-    // PUT /api/admin/settings — обновление языка интерфейса галереи ('ru' | 'en')
+    // PUT /api/admin/settings — обновление языка интерфейса ('ru' | 'en') и/или политики GPS (оригиналы + производные)
     router.put('/settings', async (req, res) => {
+        const hasLanguage = req.body?.language !== undefined;
+        const hasStripGpsOriginals = req.body?.stripGpsOriginals !== undefined;
+        const hasStripGpsAlias = req.body?.stripGpsByDefault !== undefined;
+        const hasStripGpsDerived = req.body?.stripGpsDerived !== undefined;
+        const hasAnyOriginals = hasStripGpsOriginals || hasStripGpsAlias;
+        if (!hasLanguage && !hasAnyOriginals && !hasStripGpsDerived) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Передайте хотя бы один параметр настроек',
+            });
+        }
+
         const rawLanguage = req.body?.language;
         if (
-            typeof rawLanguage !== 'string' ||
-            !ALLOWED_LANGUAGES.has(rawLanguage)
+            hasLanguage &&
+            (typeof rawLanguage !== 'string' ||
+                !ALLOWED_LANGUAGES.has(rawLanguage))
         ) {
             return sendError(res, {
                 httpStatus: 400,
@@ -116,28 +384,143 @@ export function createAdminRouter(deps = {}) {
                 message: 'Недопустимый язык интерфейса (разрешены ru или en)',
             });
         }
+
+        const rawStripGpsOriginals = req.body?.stripGpsOriginals;
+        if (hasStripGpsOriginals && typeof rawStripGpsOriginals !== 'boolean') {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    'Параметр stripGpsOriginals должен быть true или false',
+            });
+        }
+
+        const rawStripGpsAlias = req.body?.stripGpsByDefault;
+        if (hasStripGpsAlias && typeof rawStripGpsAlias !== 'boolean') {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    'Параметр stripGpsByDefault должен быть true или false',
+            });
+        }
+
+        if (
+            hasStripGpsOriginals &&
+            hasStripGpsAlias &&
+            rawStripGpsOriginals !== rawStripGpsAlias
+        ) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    'Параметры stripGpsOriginals и stripGpsByDefault не могут противоречить друг другу',
+            });
+        }
+
+        const rawStripGpsDerived = req.body?.stripGpsDerived;
+        if (hasStripGpsDerived && typeof rawStripGpsDerived !== 'boolean') {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Параметр stripGpsDerived должен быть true или false',
+            });
+        }
+
+        const nextStripGpsOriginals = hasStripGpsOriginals
+            ? rawStripGpsOriginals
+            : rawStripGpsAlias;
+
         try {
-            await saveUiLanguage(rawLanguage);
-            const config = await loadAppConfig();
-            recordAction(
-                req,
-                'Изменён язык интерфейса',
-                `language=${config.language}`,
-                {
-                    category: 'admin',
-                    meta: { language: config.language },
-                },
-            );
+            if (hasLanguage) {
+                await saveUiLanguage(rawLanguage);
+            }
+            if (hasAnyOriginals) {
+                await saveStripGpsByDefault(nextStripGpsOriginals);
+            }
+            if (hasStripGpsDerived) {
+                await saveStripGpsDerived(rawStripGpsDerived);
+            }
+            const [config, stripGpsOriginals, stripGpsDerived] =
+                await Promise.all([
+                    loadAppConfig(),
+                    loadStripGpsByDefault(),
+                    loadStripGpsDerived(),
+                ]);
+            const resolvedOriginals = Boolean(stripGpsOriginals);
+            const resolvedDerived = Boolean(stripGpsDerived);
+            const isLegacyOnlyOriginalsUpdate =
+                !hasLanguage &&
+                !hasStripGpsOriginals &&
+                !hasStripGpsDerived &&
+                hasStripGpsAlias;
+
+            if (isLegacyOnlyOriginalsUpdate) {
+                recordAction(
+                    req,
+                    'Изменена политика GPS по умолчанию',
+                    `stripGpsByDefault=${resolvedOriginals}`,
+                    {
+                        category: 'admin',
+                        meta: { stripGpsByDefault: resolvedOriginals },
+                    },
+                );
+            } else if (hasLanguage && !hasAnyOriginals && !hasStripGpsDerived) {
+                recordAction(
+                    req,
+                    'Изменён язык интерфейса',
+                    `language=${config.language}`,
+                    {
+                        category: 'admin',
+                        meta: { language: config.language },
+                    },
+                );
+            } else if (!hasLanguage) {
+                recordAction(
+                    req,
+                    'Изменена политика GPS по умолчанию',
+                    `stripGpsOriginals=${resolvedOriginals}, stripGpsDerived=${resolvedDerived}`,
+                    {
+                        category: 'admin',
+                        meta: {
+                            stripGpsOriginals: resolvedOriginals,
+                            stripGpsDerived: resolvedDerived,
+                            stripGpsByDefault: resolvedOriginals,
+                        },
+                    },
+                );
+            } else {
+                recordAction(
+                    req,
+                    'Обновлены настройки приложения',
+                    `language=${config.language}, stripGpsOriginals=${resolvedOriginals}, stripGpsDerived=${resolvedDerived}`,
+                    {
+                        category: 'admin',
+                        meta: {
+                            language: config.language,
+                            stripGpsOriginals: resolvedOriginals,
+                            stripGpsDerived: resolvedDerived,
+                            stripGpsByDefault: resolvedOriginals,
+                        },
+                    },
+                );
+            }
             return sendSuccess(res, {
                 message: 'Настройки приложения сохранены',
                 payload: {
                     language: config.language,
                     appName: config.appName,
                     appShortName: config.appShortName,
+                    stripGpsOriginals: resolvedOriginals,
+                    stripGpsDerived: resolvedDerived,
+                    stripGpsByDefault: resolvedOriginals,
                 },
             });
         } catch (err) {
-            if (err?.code === 'INVALID_LANGUAGE') {
+            if (
+                err?.code === 'INVALID_LANGUAGE' ||
+                err?.code === 'INVALID_STRIP_GPS'
+            ) {
                 return sendError(res, {
                     httpStatus: 400,
                     status: 'warning',
@@ -472,6 +855,516 @@ export function createAdminRouter(deps = {}) {
             return sendError(res, {
                 httpStatus: 500,
                 message: 'Не удалось завершить сессии',
+            });
+        }
+    });
+
+    async function loadPendingDeletionsOverview(cardTitleByPath) {
+        const rawItems = [];
+        let nextToken = undefined;
+        let isTruncated = false;
+
+        for (
+            let pageNum = 0;
+            pageNum < MAX_PENDING_DELETE_S3_PAGES;
+            pageNum += 1
+        ) {
+            const page = await listS3Objects(PREVIEW_ROOT, 1000, nextToken);
+            const contents = Array.isArray(page?.Contents) ? page.Contents : [];
+            const pendingOnPage = [];
+            for (const obj of contents) {
+                const key = sanitizeS3Key(obj?.Key);
+                if (!key || key.endsWith('/')) {
+                    continue;
+                }
+                const parsed = parsePendingDeletePreviewMeta(key);
+                if (!parsed) {
+                    continue;
+                }
+                pendingOnPage.push({ obj, key, parsed });
+            }
+
+            if (pendingOnPage.length > 0) {
+                const signed = await mapWithConcurrency(
+                    pendingOnPage,
+                    PENDING_DELETE_SIGN_CONCURRENCY,
+                    async ({ obj, key, parsed }) => {
+                        const url = await signUrl(key, 60 * 5, {
+                            skipHead: true,
+                        }).catch(() => null);
+                        return {
+                            ...parsed,
+                            albumTitle:
+                                cardTitleByPath.get(parsed.folderPath) ||
+                                parsed.folderPath,
+                            url,
+                            size: Number(obj?.Size) || 0,
+                            lastModified: obj?.LastModified || null,
+                        };
+                    },
+                );
+                rawItems.push(...signed);
+            }
+
+            isTruncated = Boolean(page?.IsTruncated);
+            nextToken = isTruncated
+                ? page?.NextContinuationToken || null
+                : null;
+            if (
+                !isTruncated ||
+                !nextToken ||
+                rawItems.length >= MAX_CONTROL_PENDING_DELETIONS
+            ) {
+                break;
+            }
+        }
+
+        const items = rawItems.sort((a, b) => {
+            const dueA = Date.parse(a.deleteDueAt || '');
+            const dueB = Date.parse(b.deleteDueAt || '');
+            if (
+                Number.isFinite(dueA) &&
+                Number.isFinite(dueB) &&
+                dueA !== dueB
+            ) {
+                return dueA - dueB;
+            }
+            return String(a.key || '').localeCompare(String(b.key || ''));
+        });
+
+        return { items, isTruncated };
+    }
+
+    // GET /api/admin/control-overview — единая панель контроля (корзина, ссылки, токены, бэкапы)
+    router.get('/control-overview', async (req, res) => {
+        void req;
+        try {
+            await ensureDbSchema();
+
+            const [cardsRes, activeSharesRaw, activeDropsRaw, tokensRes] =
+                await Promise.all([
+                    queryFn('SELECT path, title FROM public.cards').catch(
+                        () => ({
+                            rows: [],
+                        }),
+                    ),
+                    loadAllActiveShares().catch((err) => {
+                        console.error(
+                            'control-overview shares error:',
+                            formatSafeError(err),
+                        );
+                        return [];
+                    }),
+                    loadAllActiveDrops().catch((err) => {
+                        console.error(
+                            'control-overview drops error:',
+                            formatSafeError(err),
+                        );
+                        return [];
+                    }),
+                    queryFn(
+                        `SELECT t.id, t.user_id, t.label, t.created_at, t.last_used_at, t.expires_at,
+                            u.username
+                     FROM public.upload_tokens t
+                     LEFT JOIN public.users u ON u.id::text = t.user_id
+                     WHERE t.revoked_at IS NULL
+                       AND (t.expires_at IS NULL OR t.expires_at > NOW())
+                     ORDER BY t.created_at DESC`,
+                    ).catch((err) => {
+                        if (err?.code === '42P01') {
+                            return { rows: [] };
+                        }
+                        console.error(
+                            'control-overview upload tokens error:',
+                            formatSafeError(err),
+                        );
+                        return { rows: [] };
+                    }),
+                ]);
+
+            const cardTitleByPath = new Map(
+                (cardsRes?.rows || []).map((row) => [
+                    String(row.path || ''),
+                    String(row.title || row.path || ''),
+                ]),
+            );
+
+            let backupConfig = null;
+            try {
+                backupConfig = getBackupConfig();
+            } catch (cfgErr) {
+                console.error(
+                    'control-overview backup config error:',
+                    formatSafeError(cfgErr),
+                );
+                backupConfig = {
+                    enabled: false,
+                    prefix: '_backups/db',
+                    intervalHours: 24,
+                    retentionCount: 14,
+                    encrypted: false,
+                };
+            }
+
+            const [
+                pendingDeletions,
+                backupItems,
+                activeBackupJob,
+                backupLastStatus,
+            ] = await Promise.all([
+                loadPendingDeletionsOverview(cardTitleByPath).catch((err) => {
+                    console.error(
+                        'control-overview pending deletions error:',
+                        formatSafeError(err),
+                    );
+                    return { items: [], isTruncated: false };
+                }),
+                Promise.resolve()
+                    .then(() => listBackups())
+                    .catch((err) => {
+                        console.error(
+                            'control-overview backup list error:',
+                            formatSafeError(err),
+                        );
+                        return [];
+                    }),
+                Promise.resolve()
+                    .then(() => loadActiveBackupJob())
+                    .catch((err) => {
+                        console.error(
+                            'control-overview active backup job error:',
+                            formatSafeError(err),
+                        );
+                        return null;
+                    }),
+                Promise.resolve()
+                    .then(() => loadDbBackupLastStatus())
+                    .catch((err) => {
+                        console.error(
+                            'control-overview backup lastStatus error:',
+                            formatSafeError(err),
+                        );
+                        return null;
+                    }),
+            ]);
+
+            const activeShares = (activeSharesRaw || []).map((share) => ({
+                id: share.id,
+                folderPath: share.folderPath,
+                albumTitle:
+                    share.cardTitle ||
+                    cardTitleByPath.get(share.folderPath) ||
+                    share.folderPath,
+                label: share.label,
+                selectedCount: share.selectedCount,
+                allowDownload: share.allowDownload,
+                viewsCount: share.viewsCount,
+                maxViews: share.maxViews,
+                expiresAt: share.expiresAt,
+                createdBy: share.createdBy,
+                createdAt: share.createdAt,
+            }));
+
+            const activeDrops = (activeDropsRaw || []).map((drop) => ({
+                id: drop.id,
+                folderPath: drop.folderPath,
+                albumTitle:
+                    drop.cardTitle ||
+                    cardTitleByPath.get(drop.folderPath) ||
+                    drop.folderPath,
+                label: drop.label,
+                maxFiles: drop.maxFiles,
+                uploadedCount: drop.uploadedCount,
+                remainingFiles: drop.remainingFiles,
+                expiresAt: drop.expiresAt,
+                createdBy: drop.createdBy,
+                createdAt: drop.createdAt,
+            }));
+
+            const uploadTokens = (tokensRes?.rows || []).map((row) => ({
+                id: row.id,
+                userId: row.user_id,
+                username: row.username || null,
+                label: row.label,
+                createdAt: row.created_at
+                    ? new Date(row.created_at).toISOString()
+                    : null,
+                lastUsedAt: row.last_used_at
+                    ? new Date(row.last_used_at).toISOString()
+                    : null,
+                expiresAt: row.expires_at
+                    ? new Date(row.expires_at).toISOString()
+                    : null,
+            }));
+
+            return sendSuccess(res, {
+                message: 'Обзор управления загружен',
+                payload: {
+                    pendingDeletions,
+                    activeShares,
+                    activeDrops,
+                    uploadTokens,
+                    backups: {
+                        config: backupConfig,
+                        items: Array.isArray(backupItems) ? backupItems : [],
+                        activeJob: activeBackupJob || null,
+                        lastStatus: backupLastStatus || null,
+                    },
+                },
+            });
+        } catch (err) {
+            console.error(
+                'admin control-overview error:',
+                formatSafeError(err),
+            );
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось загрузить обзор управления',
+            });
+        }
+    });
+
+    // POST /api/admin/media-purge — принудительная безвозвратная очистка элементов корзины
+    router.post('/media-purge', async (req, res) => {
+        try {
+            const rawKeys = req.body?.keys;
+            if (
+                !Array.isArray(rawKeys) ||
+                rawKeys.length === 0 ||
+                rawKeys.length > MAX_MANUAL_PURGE_KEYS
+            ) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message: `Передайте от 1 до ${MAX_MANUAL_PURGE_KEYS} ключей корзины в поле keys[]`,
+                });
+            }
+
+            const validatedKeys = [];
+            const seen = new Set();
+            for (const rawKey of rawKeys) {
+                if (typeof rawKey !== 'string') {
+                    return sendError(res, {
+                        httpStatus: 400,
+                        status: 'warning',
+                        message: 'Некорректный ключ в keys[]',
+                    });
+                }
+                const parsed = parsePendingDeletePreviewMeta(rawKey);
+                if (!parsed) {
+                    return sendError(res, {
+                        httpStatus: 400,
+                        status: 'warning',
+                        message:
+                            'Все ключи должны указывать на файлы в корзине (pending deletion)',
+                    });
+                }
+                if (!seen.has(parsed.key)) {
+                    seen.add(parsed.key);
+                    validatedKeys.push(parsed.key);
+                }
+            }
+
+            const result = await purgeKeys(validatedKeys);
+            const purged = Array.isArray(result?.purged) ? result.purged : [];
+            const failed = Array.isArray(result?.failed) ? result.failed : [];
+
+            recordAction(
+                req,
+                'Принудительное удаление из корзины',
+                `purged=${purged.length}, failed=${failed.length}`,
+                {
+                    category: 'admin',
+                    meta: {
+                        purged: purged.length,
+                        failed: failed.length,
+                    },
+                },
+            );
+
+            return sendSuccess(res, {
+                message:
+                    failed.length > 0
+                        ? `Удалено навсегда: ${purged.length}, ошибок: ${failed.length}`
+                        : `Удалено навсегда: ${purged.length}`,
+                payload: { purged, failed },
+            });
+        } catch (err) {
+            console.error('admin media-purge error:', formatSafeError(err));
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось очистить выбранные файлы из корзины',
+            });
+        }
+    });
+
+    // DELETE /api/admin/upload-tokens/:id — отозвать любой персональный токен загрузки
+    router.delete('/upload-tokens/:id', async (req, res) => {
+        try {
+            const id = String(req.params.id || '').trim();
+            if (!isValidUploadTokenId(id)) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message: 'Некорректный id токена',
+                });
+            }
+
+            const revoked = await revokeSingleUploadToken({
+                id,
+                requesterUserId: String(req.session?.user?.id || 'admin'),
+                isAdmin: true,
+            });
+            if (!revoked) {
+                return sendError(res, {
+                    httpStatus: 404,
+                    status: 'warning',
+                    message: 'Токен загрузки не найден',
+                });
+            }
+
+            recordAction(
+                req,
+                'Отозван токен загрузки',
+                `${revoked.label} (${revoked.id})`,
+                {
+                    category: 'security',
+                    meta: {
+                        tokenId: revoked.id,
+                        targetUserId: revoked.userId,
+                    },
+                },
+            );
+
+            return sendSuccess(res, {
+                message: 'Токен загрузки отозван',
+                payload: { ok: true, id: revoked.id },
+            });
+        } catch (err) {
+            console.error(
+                'admin revoke upload token error:',
+                formatSafeError(err),
+            );
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось отозвать токен загрузки',
+            });
+        }
+    });
+
+    // GET /api/admin/backups — конфигурация, список S3-бэкапов БД и активная задача
+    router.get('/backups', async (req, res) => {
+        void req;
+        try {
+            const config = getBackupConfig();
+            const [items, activeJob, lastStatus] = await Promise.all([
+                listBackups(),
+                loadActiveBackupJob().catch(() => null),
+                loadDbBackupLastStatus().catch(() => null),
+            ]);
+            return sendSuccess(res, {
+                message: 'Список бэкапов загружен',
+                payload: {
+                    config,
+                    items: Array.isArray(items) ? items : [],
+                    activeJob: activeJob || null,
+                    lastStatus: lastStatus || null,
+                },
+            });
+        } catch (err) {
+            console.error('admin backups list error:', formatSafeError(err));
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось загрузить список бэкапов БД',
+            });
+        }
+    });
+
+    // POST /api/admin/backups — запустить создание бэкапа БД в S3 (single-flight)
+    router.post('/backups', async (req, res) => {
+        try {
+            const triggeredBy = String(
+                req.session?.user?.username || req.session?.user?.id || 'admin',
+            );
+            const result = await publishBackupJob({ triggeredBy });
+            if (!result?.enqueued) {
+                return sendError(res, {
+                    httpStatus: 409,
+                    status: 'warning',
+                    message: 'Создание бэкапа БД уже выполняется',
+                });
+            }
+
+            recordAction(
+                req,
+                'Запущен бэкап БД в S3',
+                `jobId=${result.jobId ?? ''}`,
+                {
+                    category: 'admin',
+                    meta: { jobId: result.jobId ?? null },
+                },
+            );
+
+            return sendSuccess(res, {
+                httpStatus: 202,
+                status: 'accepted',
+                message: 'Задача создания бэкапа БД поставлена в очередь',
+                payload: {
+                    enqueued: true,
+                    jobId: result.jobId ?? null,
+                },
+            });
+        } catch (err) {
+            console.error('admin backups trigger error:', formatSafeError(err));
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось запустить создание бэкапа БД',
+            });
+        }
+    });
+
+    // DELETE /api/admin/backups/:name — удалить файл бэкапа БД из S3
+    router.delete('/backups/:name', async (req, res) => {
+        try {
+            const name = String(req.params.name || '').trim();
+            if (!checkBackupFileName(name)) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message: 'Некорректное имя файла бэкапа',
+                });
+            }
+
+            const result = await deleteBackup(name);
+            if (!result?.deleted) {
+                return sendError(res, {
+                    httpStatus: 404,
+                    status: 'warning',
+                    message: 'Файл бэкапа не найден',
+                });
+            }
+
+            recordAction(req, 'Удалён бэкап БД из S3', name, {
+                category: 'admin',
+                meta: { fileName: name },
+            });
+
+            return sendSuccess(res, {
+                message: 'Бэкап удалён',
+                payload: { ok: true, deleted: true, name },
+            });
+        } catch (err) {
+            if (err?.code === 'INVALID_BACKUP_NAME' || err?.status === 400) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message: 'Некорректное имя файла бэкапа',
+                });
+            }
+            console.error('admin backups delete error:', formatSafeError(err));
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось удалить файл бэкапа',
             });
         }
     });

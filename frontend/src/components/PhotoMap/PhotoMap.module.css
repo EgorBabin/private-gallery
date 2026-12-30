@@ -1,0 +1,594 @@
+/* Корневой шрифт проекта 2rem (32px) — все размеры строго в px */
+.root {
+  position: relative;
+  width: 100%;
+  height: 420px;
+  overflow: hidden;
+  background: radial-gradient(
+    ellipse at 48% 36%,
+    #111c2d 0%,
+    #0b121c 58%,
+    #070c13 100%
+  );
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--color-text-primary);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.rootCompact {
+  height: 132px;
+  pointer-events: none;
+}
+
+.rootInteractive {
+  touch-action: none;
+  cursor: grab;
+}
+
+.rootDragging {
+  cursor: grabbing;
+}
+
+.rootPickMode {
+  cursor: crosshair;
+}
+
+/* Явный width/height 100% перебивает глобальное правило svg { width: 1em; height: 1em } из index.css */
+.mapSvg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.graticule {
+  fill: none;
+  stroke: rgba(190, 214, 248, 0.065);
+  stroke-width: 1px;
+}
+
+.graticuleTicks {
+  fill: none;
+  stroke: rgba(190, 214, 248, 0.16);
+  stroke-width: 1px;
+  stroke-linecap: round;
+}
+
+.graticuleLabel {
+  fill: rgba(186, 206, 232, 0.72);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.2px;
+  pointer-events: none;
+}
+
+.landmass {
+  fill: #172335;
+  stroke: rgba(124, 162, 230, 0.34);
+  stroke-width: 1px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.seaCutout {
+  fill: #0a111a;
+  stroke: rgba(124, 162, 230, 0.24);
+  stroke-width: 1px;
+  stroke-linejoin: round;
+}
+
+.riverTier1 {
+  fill: none;
+  stroke: rgba(125, 182, 248, 0.36);
+  stroke-width: 1.35px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.riverTier2 {
+  fill: none;
+  stroke: rgba(125, 182, 248, 0.34);
+  stroke-width: 1.2px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.radarRingInner {
+  fill: none;
+  stroke: rgba(95, 142, 255, 0.16);
+  stroke-width: 1px;
+}
+
+.radarRingMid {
+  fill: none;
+  stroke: rgba(95, 142, 255, 0.1);
+  stroke-width: 1px;
+}
+
+.radarRingOuter {
+  fill: none;
+  stroke: rgba(95, 142, 255, 0.07);
+  stroke-width: 1px;
+  stroke-dasharray: 4 4;
+}
+
+.radarRingCompactOuter {
+  fill: none;
+  stroke: rgba(95, 142, 255, 0.1);
+  stroke-width: 1px;
+  stroke-dasharray: 3 4;
+}
+
+.radarRingTeal {
+  stroke: rgba(94, 178, 174, 0.16);
+}
+
+.radarRingMid.radarRingTeal,
+.radarRingCompactOuter.radarRingTeal {
+  stroke: rgba(94, 178, 174, 0.11);
+}
+
+.radarRingOuter.radarRingTeal {
+  stroke: rgba(94, 178, 174, 0.08);
+}
+
+.radarTicks {
+  fill: none;
+  stroke: rgba(154, 190, 248, 0.26);
+  stroke-width: 1px;
+  stroke-linecap: round;
+}
+
+.radarTicksTeal {
+  stroke: rgba(132, 214, 210, 0.28);
+}
+
+.radarLabel {
+  fill: rgba(196, 214, 238, 0.78);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+/* Street tile layer */
+.tileLayer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tileLayerInverted {
+  filter: invert(100%) hue-rotate(198deg) brightness(0.84) contrast(1.06)
+    saturate(0.72);
+}
+
+.tileImg {
+  position: absolute;
+  display: block;
+  max-width: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.tileImgLoaded {
+  opacity: 1;
+}
+
+/* Pins & Clusters */
+.pinsLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pinCompact {
+  width: 30px;
+  height: 30px;
+  pointer-events: none;
+  cursor: default;
+}
+
+.pinCircle {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #141e2e;
+  box-shadow:
+    0 6px 18px rgba(2, 6, 12, 0.62),
+    0 0 0 1px rgba(8, 13, 20, 0.85);
+  transition:
+    transform 150ms ease,
+    box-shadow 150ms ease,
+    border-color 150ms ease;
+}
+
+.pinPhoto .pinCircle {
+  border: 2px solid rgba(95, 142, 255, 0.86);
+}
+
+.pinAlbum .pinCircle {
+  border: 2px solid rgba(94, 178, 174, 0.88);
+}
+
+.pin:hover .pinCircle,
+.pin:focus-visible .pinCircle {
+  transform: scale(1.1);
+  box-shadow:
+    0 10px 24px rgba(2, 6, 12, 0.72),
+    0 0 0 3px rgba(95, 142, 255, 0.28);
+}
+
+.pinCompact:hover .pinCircle {
+  transform: none;
+}
+
+.pinSelected {
+  z-index: 6;
+}
+
+.pinSelected .pinCircle {
+  transform: scale(1.12);
+  border-color: #93b5ff;
+  box-shadow:
+    0 10px 26px rgba(2, 6, 12, 0.76),
+    0 0 0 4px rgba(95, 142, 255, 0.36);
+}
+
+.pin:focus-visible {
+  border-radius: 999px;
+  outline: 2px solid var(--accent-1);
+  outline-offset: 3px;
+}
+
+.pinThumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pinFallback {
+  width: 100%;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(145deg, #1b2a42 0%, #101928 100%);
+  color: var(--accent-1);
+}
+
+.pinAlbum .pinFallback {
+  color: var(--accent-2);
+}
+
+.pinFallbackIcon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.pinCompact .pinFallbackIcon {
+  width: 13px;
+  height: 13px;
+}
+
+.pinBadge {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #101a2a;
+  border: 1.5px solid rgba(95, 142, 255, 0.85);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  box-shadow: 0 3px 10px rgba(2, 6, 12, 0.58);
+  pointer-events: none;
+}
+
+.pinAlbum .pinBadge {
+  border-color: rgba(94, 178, 174, 0.88);
+}
+
+.pinCompact .pinBadge {
+  top: -4px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 15px;
+}
+
+/* Pick mode manual pin */
+.pickedMarker {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.pickedHalo {
+  position: absolute;
+  bottom: -10px;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgba(94, 178, 174, 0.28);
+  border: 1.5px solid rgba(94, 178, 174, 0.72);
+}
+
+.pickedPinHead {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--accent-2);
+  color: #09111b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 8px 20px rgba(2, 6, 12, 0.65);
+  border: 2px solid #d5f5f3;
+}
+
+.pickedPinIcon {
+  width: 18px;
+  height: 18px;
+}
+
+.pickedDot {
+  width: 6px;
+  height: 6px;
+  margin-top: 2px;
+  border-radius: 999px;
+  background: #d5f5f3;
+  box-shadow: 0 2px 6px rgba(2, 6, 12, 0.6);
+}
+
+/* Floating HUD Controls */
+.modeSwitch {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 11px;
+  border: 1px solid var(--color-border-strong);
+  background: rgba(13, 19, 28, 0.94);
+  box-shadow: 0 8px 22px rgba(2, 6, 12, 0.5);
+}
+
+.modeBtn {
+  min-height: 36px;
+  height: auto;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color 130ms ease,
+    background-color 130ms ease;
+}
+
+.modeBtn:hover:not(:disabled) {
+  color: var(--color-text-primary);
+}
+
+.modeBtnActive {
+  background: rgba(95, 142, 255, 0.24);
+  color: var(--color-text-primary);
+}
+
+.modeBtn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.modeIcon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.zoomControls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.controlBtn {
+  min-width: 38px;
+  min-height: 38px;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--color-border-strong);
+  background: rgba(13, 19, 28, 0.94);
+  color: var(--color-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(2, 6, 12, 0.46);
+  transition:
+    border-color 130ms ease,
+    background-color 130ms ease;
+}
+
+.controlBtn:hover:not(:disabled) {
+  border-color: rgba(95, 142, 255, 0.65);
+  background: #172336;
+}
+
+.controlBtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.controlIcon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.attribution {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  z-index: 10;
+  max-width: calc(100% - 76px);
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--color-border);
+  background: rgba(10, 15, 23, 0.88);
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+}
+
+.streetsFallbackPill {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 10;
+  max-width: calc(100% - 76px);
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(215, 172, 98, 0.42);
+  background: rgba(13, 19, 28, 0.94);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  line-height: 1.35;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: 0 6px 18px rgba(2, 6, 12, 0.46);
+  pointer-events: none;
+}
+
+.fallbackIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--color-warning);
+  flex: 0 0 auto;
+}
+
+@media (max-width: 480px) {
+  .modeSwitch {
+    top: 10px;
+    left: 10px;
+  }
+
+  .modeBtn {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .zoomControls {
+    right: 10px;
+    bottom: 10px;
+  }
+
+  .controlBtn {
+    min-width: 38px;
+    min-height: 38px;
+    width: 38px;
+    height: 38px;
+  }
+
+  .streetsFallbackPill {
+    left: 10px;
+    bottom: 10px;
+    max-width: calc(100% - 68px);
+  }
+}
+
+@media (pointer: coarse) {
+  .modeBtn {
+    min-height: 40px;
+  }
+
+  .controlBtn {
+    min-width: 40px;
+    min-height: 40px;
+    width: 40px;
+    height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tileImg,
+  .pinCircle,
+  .modeBtn,
+  .controlBtn {
+    transition: none;
+  }
+}

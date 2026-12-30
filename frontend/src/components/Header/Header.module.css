@@ -1,97 +1,13 @@
 /* Корневой шрифт 32px — все размеры строго в px */
-.viewportGradient {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: calc(76px + env(safe-area-inset-bottom, 0px));
-  background: linear-gradient(
-    to top,
-    var(--color-header-bg-gradient) 0%,
-    var(--color-panel-bottom-glow) 100%
-  );
-  pointer-events: none;
-  z-index: 40;
-}
-
-.header {
-  z-index: 50;
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  pointer-events: none;
-}
-
-.nav {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 5px 8px;
-  border-radius: 999px;
-  background-color: var(--color-header-bg-solid);
-  border: 1px solid var(--color-border-strong);
-  box-shadow: 0 12px 30px rgba(3, 7, 14, 0.52);
-}
-
-.dockLink {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 36px;
-  border-radius: 999px;
-  text-decoration: none;
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  transition:
-    color 140ms ease,
-    background-color 140ms ease,
-    transform 100ms ease;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.dockLink:hover {
-  color: var(--color-text-primary);
-  background: rgba(231, 237, 246, 0.06);
-}
-
-.dockLink:active {
-  transform: scale(0.92);
-}
-
-.dockLink:focus-visible {
-  outline: 2px solid var(--accent-1);
-  outline-offset: 2px;
-}
-
-.dockIcon {
-  width: 20px;
-  height: 20px;
-}
-
-.activeLink {
-  color: var(--accent-1);
-  background: rgba(95, 142, 255, 0.12);
-}
-
-.activeLink .dockIcon {
-  filter: drop-shadow(0 0 6px var(--color-header-active-shadow));
-}
-
-/* --- Zero-Chrome кнопка наверх на главной для user --- */
 .scrollTopFab {
   position: fixed;
-  right: 20px;
-  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  right: max(16px, env(safe-area-inset-right, 0px));
+  bottom: max(18px, env(safe-area-inset-bottom, 0px));
   z-index: 50;
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: 999px;
   border: 1px solid var(--color-border-strong);
   background: var(--color-header-bg-solid);
@@ -99,21 +15,27 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 10px 24px rgba(3, 7, 14, 0.45);
+  box-shadow: 0 10px 26px rgba(3, 7, 14, 0.48);
   cursor: pointer;
+  animation: header-fab-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transition:
     border-color 140ms ease,
+    background-color 140ms ease,
     transform 120ms ease;
   -webkit-tap-highlight-color: transparent;
 }
 
 .scrollTopFab:hover {
   border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+}
+
+.scrollTopFab:hover .fabIcon {
   transform: translateY(-2px);
 }
 
 .scrollTopFab:active {
-  transform: scale(0.94);
+  transform: scale(0.96);
 }
 
 .scrollTopFab:focus-visible {
@@ -124,113 +46,38 @@
 .fabIcon {
   width: 18px;
   height: 18px;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* --- Zero-Chrome минималистичная плашка внутри альбома для user --- */
-.albumPillWrap {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
-  z-index: 50;
-  display: flex;
-  justify-content: center;
-  pointer-events: none;
-  padding: 0 12px;
+@media (max-width: 640px) {
+  :global(html[data-offline-banner='true']) .scrollTopFab {
+    bottom: calc(max(18px, env(safe-area-inset-bottom, 0px)) + 72px);
+  }
 }
 
-.albumPill {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--color-border-strong);
-  background: var(--color-header-bg-solid);
-  box-shadow: 0 10px 28px rgba(3, 7, 14, 0.5);
-  font-size: 13px;
-  line-height: 1;
+@keyframes header-fab-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
-.pillIconBtn {
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition:
-    color 120ms ease,
-    background-color 120ms ease;
-}
-
-.pillIconBtn:hover {
-  color: var(--color-text-primary);
-  background: rgba(231, 237, 246, 0.08);
-}
-
-.pillIconBtn:focus-visible {
-  outline: 2px solid var(--accent-1);
-  outline-offset: 1px;
-}
-
-.pillIcon {
-  width: 16px;
-  height: 16px;
-}
-
-.pillDivider {
-  width: 1px;
-  height: 16px;
-  background: var(--color-border-strong);
-  flex: 0 0 auto;
-}
-
-.pillFilterGroup {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0 2px;
-}
-
-.pillFilterBtn {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    color 120ms ease,
-    background-color 120ms ease;
-}
-
-.pillFilterBtn:hover {
-  color: var(--color-text-primary);
-}
-
-.pillFilterActive {
-  color: var(--color-text-primary);
-  background: rgba(95, 142, 255, 0.2);
-}
-
-@media (pointer: coarse) {
-  .pillIconBtn {
-    width: 38px;
-    height: 38px;
+@media (prefers-reduced-motion: reduce) {
+  .scrollTopFab {
+    animation: none;
+    transition: none;
   }
 
-  .pillFilterBtn {
-    height: 34px;
-    padding: 0 12px;
+  .fabIcon {
+    transition: none;
+  }
+
+  .scrollTopFab:hover .fabIcon,
+  .scrollTopFab:active {
+    transform: none;
   }
 }

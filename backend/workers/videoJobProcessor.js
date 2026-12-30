@@ -17,7 +17,10 @@ import { setJobProgress } from '../utils/s3Cache.js';
 import { syncCardByPath } from '../utils/galleryCardSync.js';
 import { enqueueAlbumUploadNotification } from '../utils/pushService.js';
 import { normalizeEtag } from '../utils/folderListing.js';
-import { saveDimensions } from '../utils/mediaDimensions.js';
+import {
+    normalizeMediaCoordinates,
+    saveDimensions,
+} from '../utils/mediaDimensions.js';
 import { computeFastContentFingerprint } from '../utils/contentFingerprint.js';
 import { parseCardPath } from '../utils/cardsStore.js';
 import { VIDEO_EXTENSIONS, decodeSourceImage } from '../utils/sourceDecoder.js';
@@ -223,6 +226,19 @@ function normalizeVideoJob(rawPayload) {
         );
     }
 
+    const stripGps = Boolean(payload.stripGps);
+    const stripGpsDerived =
+        payload.stripGpsDerived !== undefined
+            ? Boolean(payload.stripGpsDerived)
+            : true;
+    const saveMapCoords =
+        payload.saveMapCoords !== undefined
+            ? Boolean(payload.saveMapCoords)
+            : !stripGps;
+    const coords = saveMapCoords
+        ? normalizeMediaCoordinates(payload.latitude, payload.longitude)
+        : { latitude: null, longitude: null };
+
     return {
         folderPath,
         baseName,
@@ -233,7 +249,11 @@ function normalizeVideoJob(rawPayload) {
         coverSourceKey,
         origExt,
         galleryUid,
-        stripGps: Boolean(payload.stripGps),
+        stripGps,
+        stripGpsDerived,
+        saveMapCoords,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
         cleanupSource: Boolean(payload.cleanupSource),
         notifyFamily: payload.notifyFamily !== false,
         uploaderUserId:
@@ -503,6 +523,16 @@ export async function processVideoJob(rawPayload, context = {}) {
                 ? Math.round(Number(meta.duration))
                 : null;
         const takenAt = meta?.takenAt || null;
+        let latitude = null;
+        let longitude = null;
+        if (job.saveMapCoords) {
+            const resolvedCoords = normalizeMediaCoordinates(
+                job.latitude ?? meta?.location?.latitude,
+                job.longitude ?? meta?.location?.longitude,
+            );
+            latitude = resolvedCoords.latitude;
+            longitude = resolvedCoords.longitude;
+        }
         const container = resolveOriginalContainerFormat(meta, job.origExt);
         const effectiveExt = container.ext;
         if (
@@ -612,7 +642,9 @@ export async function processVideoJob(rawPayload, context = {}) {
                 null,
                 { uid: galleryUid, signal },
             );
-            uploadedKeys.push(effectiveOriginalVideoKey);
+            if (effectiveOriginalVideoKey !== job.sourceKey) {
+                uploadedKeys.push(effectiveOriginalVideoKey);
+            }
             originalAlreadyWebFaststart = singleRemuxFastPathEligible;
             // Дальше работаем с очищенным оригиналом и сразу удаляем сырой файл с диска
             await fs.unlink(rawInputPath).catch(() => {});
@@ -643,7 +675,9 @@ export async function processVideoJob(rawPayload, context = {}) {
                 null,
                 { uid: galleryUid, signal },
             );
-            uploadedKeys.push(effectiveOriginalVideoKey);
+            if (effectiveOriginalVideoKey !== job.sourceKey) {
+                uploadedKeys.push(effectiveOriginalVideoKey);
+            }
             await fs.unlink(rawInputPath).catch(() => {});
             workingVideoPath = normalizedPath;
             workingMeta = {
@@ -694,6 +728,9 @@ export async function processVideoJob(rawPayload, context = {}) {
         }
 
         // 3. Smart Fast-Path или перекодирование единой веб-версии (<=1080p, без апскейла)
+        // Производные веб-версии очищаются по умолчанию; сохраняют GPS только когда
+        // явно отключены ОБА флага (stripGps === false && stripGpsDerived === false).
+        const stripDerivedMetadata = job.stripGps || job.stripGpsDerived;
         const workingStat = await fs.stat(workingVideoPath);
         const progressStart = 18;
         const progressSpan = 76; // 18..94%
@@ -758,6 +795,7 @@ export async function processVideoJob(rawPayload, context = {}) {
                     rendition,
                     {
                         signal,
+                        stripMetadata: stripDerivedMetadata,
                         onProgress: async (renditionPct) => {
                             const overall = Math.min(
                                 94,
@@ -788,6 +826,8 @@ export async function processVideoJob(rawPayload, context = {}) {
                     await remuxWeb(workingVideoPath, outPath, workingMeta, {
                         signal,
                         fileSizeBytes: workingStat.size,
+                        stripMetadata: stripDerivedMetadata,
+                        stripSei: stripDerivedMetadata,
                     });
                 } catch (fastErr) {
                     const msg = String(fastErr?.message || '');
@@ -855,6 +895,9 @@ export async function processVideoJob(rawPayload, context = {}) {
                 takenAt,
                 fileSize: rawFileSize,
                 contentHash,
+                uploaderUserId: job.uploaderUserId,
+                latitude,
+                longitude,
             }).catch((err) => {
                 console.error(
                     'Failed to save video preview dimensions',

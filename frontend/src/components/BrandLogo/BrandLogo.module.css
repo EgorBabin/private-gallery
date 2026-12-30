@@ -1,0 +1,121 @@
+/* Корневой шрифт 2rem (32px) — все размеры строго в px */
+.root {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--brand-logo-size, 28px);
+  height: var(--brand-logo-size, 28px);
+  flex: 0 0 auto;
+  line-height: 0;
+  color: var(--color-text-primary, #e7edf6);
+}
+
+.svg {
+  display: block;
+  width: var(--brand-logo-size, 28px);
+  height: var(--brand-logo-size, 28px);
+  overflow: visible;
+}
+
+.heroFrame {
+  transition: opacity 220ms ease;
+}
+
+.outerRail {
+  stroke: currentColor;
+  stroke-width: 2.4;
+}
+
+.innerRail {
+  stroke: currentColor;
+  stroke-opacity: 0.78;
+  stroke-width: 1.7;
+}
+
+.sprockets {
+  stroke: var(--accent-1, #5f8eff);
+  stroke-width: 2.55;
+  stroke-dasharray: 3.4 4.6;
+  stroke-dashoffset: 2.98;
+}
+
+.crossbars {
+  stroke: currentColor;
+  stroke-width: 26;
+  stroke-dasharray: 2.2 29.8;
+  stroke-dashoffset: 22.28;
+}
+
+/* Idle: 100% still */
+.idle .sprockets,
+.idle .crossbars {
+  animation: none;
+}
+
+/* One-shot 480ms downward frame & sprocket advance on click */
+.reeling .crossbars {
+  animation: brand-reel-crossbars 480ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.reeling .sprockets {
+  animation: brand-reel-sprockets 480ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.reeling .heroFrame {
+  animation: brand-reel-glow 480ms ease 1;
+}
+
+/* Calm continuous reel during loading states */
+.loading .crossbars {
+  animation: brand-reel-crossbars 1.6s linear infinite;
+}
+
+.loading .sprockets {
+  animation: brand-reel-sprockets 1.6s linear infinite;
+}
+
+.loading .heroFrame {
+  opacity: 0;
+}
+
+@keyframes brand-reel-crossbars {
+  from {
+    stroke-dashoffset: 22.28;
+  }
+  to {
+    stroke-dashoffset: -9.72;
+  }
+}
+
+@keyframes brand-reel-sprockets {
+  from {
+    stroke-dashoffset: 2.98;
+  }
+  to {
+    stroke-dashoffset: -29.02;
+  }
+}
+
+@keyframes brand-reel-glow {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  45% {
+    opacity: 0.22;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reeling .crossbars,
+  .reeling .sprockets,
+  .reeling .heroFrame,
+  .loading .crossbars,
+  .loading .sprockets {
+    animation: none;
+  }
+
+  .heroFrame {
+    transition: none;
+  }
+}

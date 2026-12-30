@@ -13,8 +13,16 @@ import {
     getMediaEntry,
     splitFileName,
 } from '../utils/folderListing.js';
-import { getMediaMetadataForPreviews } from '../utils/mediaDimensions.js';
-import { resolveActiveShareByToken } from '../utils/shareStore.js';
+import {
+    formatOriginalFormat,
+    getMediaMetadataForPreviews,
+    isInlineViewableImageKey,
+} from '../utils/mediaDimensions.js';
+import {
+    issueShareViewGrant,
+    resolveActiveShareByToken,
+    verifyShareViewGrant,
+} from '../utils/shareStore.js';
 import { formatSafeError } from '../utils/logger.js';
 import { parseMediaKey } from './gallery.js';
 
@@ -99,11 +107,36 @@ export function validateSharePreviewKey(rawKey, shareFolderPath) {
     return { ok: true, key, media };
 }
 
+function buildAllowedKeySet(share) {
+    return Array.isArray(share?.selectedItems)
+        ? new Set(share.selectedItems)
+        : null;
+}
+
+function extractShareGrant(req) {
+    const headerVal =
+        typeof req.get === 'function' ? req.get('x-share-grant') : null;
+    if (typeof headerVal === 'string' && headerVal.trim()) {
+        return headerVal.trim();
+    }
+    const queryVal = req.query?.grant;
+    if (typeof queryVal === 'string' && queryVal.trim()) {
+        return queryVal.trim();
+    }
+    return null;
+}
+
+function hasMaxViewsLimit(share) {
+    return share?.maxViews !== null && share?.maxViews !== undefined;
+}
+
 export function createShareRouter(deps = {}) {
     const router = express.Router();
 
     const resolveShare =
         deps.resolveActiveShareByToken || resolveActiveShareByToken;
+    const issueGrant = deps.issueShareViewGrant || issueShareViewGrant;
+    const verifyGrant = deps.verifyShareViewGrant || verifyShareViewGrant;
     const loadPreviews = deps.getFolderPreviews || getFolderPreviews;
     const loadMediaEntry = deps.getMediaEntry || getMediaEntry;
     const loadPreviewMetadata = deps.getMediaMetadataForPreviews || null;
@@ -126,7 +159,41 @@ export function createShareRouter(deps = {}) {
         );
     }
 
-    async function buildShareMediaPayload(media, entry, share) {
+    async function loadSingleShareMetadata(previewKey, etag) {
+        try {
+            if (loadPreviewMetadata) {
+                const map = await loadPreviewMetadata(
+                    [{ key: previewKey, etag: etag || null }],
+                    {
+                        includeUploader: false,
+                        includeLocation: false,
+                        includeCaption: false,
+                    },
+                );
+                return map?.get(previewKey) || null;
+            }
+            if (loadDimensionsLegacy) {
+                if (!etag) {
+                    return null;
+                }
+                const map = await loadDimensionsLegacy([etag]);
+                return map?.get(etag) || null;
+            }
+            const map = await getMediaMetadataForPreviews(
+                [{ key: previewKey, etag: etag || null }],
+                {
+                    includeUploader: false,
+                    includeLocation: false,
+                    includeCaption: false,
+                },
+            );
+            return map?.get(previewKey) || null;
+        } catch {
+            return null;
+        }
+    }
+
+    async function buildShareMediaPayload(media, entry, share, meta = null) {
         if (!entry) {
             return null;
         }
@@ -139,6 +206,26 @@ export function createShareRouter(deps = {}) {
             share,
             SHARE_SIGNED_URL_MAX_TTL_SEC,
         );
+        const mediaType = isVideo ? 'video' : 'photo';
+        const originalFormat = formatOriginalFormat(entry.o);
+        const originalInlineViewable =
+            !isVideo &&
+            allowDownload &&
+            Boolean(entry.o) &&
+            isInlineViewableImageKey(entry.o);
+        // Гостевой режим НИКОГДА не отдаёт uploaderName или uploadedAt;
+        // takenAt и cameraModel отдаются только при allowDownload === true.
+        const richMeta = {
+            mediaType,
+            originalFormat,
+            originalInlineViewable,
+            width: meta?.width ?? null,
+            height: meta?.height ?? null,
+            fileSize: meta?.fileSize ?? null,
+            durationSec: meta?.durationSec ?? null,
+            takenAt: allowDownload ? meta?.takenAt || null : null,
+            cameraModel: allowDownload ? meta?.cameraModel || null : null,
+        };
 
         if (isVideo) {
             const bareBase = baseNameOnly.replace(/^video_/, '');
@@ -177,6 +264,7 @@ export function createShareRouter(deps = {}) {
                 preview: { key: previewKey, url: previewUrl },
                 videos,
                 original,
+                ...richMeta,
             };
         }
 
@@ -213,10 +301,11 @@ export function createShareRouter(deps = {}) {
             original,
             preview: { key: previewKey, url: previewUrl },
             ...screens,
+            ...richMeta,
         };
     }
 
-    // GET /api/share/:token?limit=...&offset=...&type=video
+    // GET /api/share/:token?limit=...&offset=...&type=all|photo|video
     router.get('/:token', async (req, res) => {
         try {
             const requestedLimit = parseNonNegativeInt(req.query.limit);
@@ -225,17 +314,32 @@ export function createShareRouter(deps = {}) {
                     ? Math.min(requestedLimit, SHARE_PAGE_MAX_LIMIT)
                     : SHARE_PAGE_DEFAULT_LIMIT;
             const offset = parseNonNegativeInt(req.query.offset) ?? 0;
+            const rawType = String(req.query.type || '')
+                .trim()
+                .toLowerCase();
             const filterType =
-                String(req.query.type || '')
-                    .trim()
-                    .toLowerCase() === 'video'
+                rawType === 'video'
                     ? 'video'
-                    : 'all';
+                    : rawType === 'photo'
+                      ? 'photo'
+                      : 'all';
 
-            const shouldIncrementViews =
-                req.method !== 'HEAD' && offset === 0 && filterType !== 'video';
-            const share = await resolveShare(req.params.token, {
+            const token = req.params.token;
+            const nowMs = nowFn();
+            const rawGrant = extractShareGrant(req);
+            const hasValidGrant = Boolean(
+                rawGrant && verifyGrant(rawGrant, token, { nowMs }),
+            );
+            const isHead = req.method === 'HEAD';
+            const isPrimaryVisit =
+                !isHead && offset === 0 && filterType === 'all';
+            const shouldIncrementViews = isPrimaryVisit && !hasValidGrant;
+
+            const share = await resolveShare(token, {
                 incrementViews: shouldIncrementViews,
+                ...(isHead && !hasValidGrant
+                    ? { requireRemainingViews: true }
+                    : {}),
             });
             if (!share) {
                 return res
@@ -243,17 +347,58 @@ export function createShareRouter(deps = {}) {
                     .json({ error: 'Ссылка недействительна или истекла' });
             }
 
+            const limited = hasMaxViewsLimit(share);
+            if (limited) {
+                const viewsCountNum = Number(share.viewsCount) || 0;
+                const maxViewsNum = Number(share.maxViews);
+                if (isHead) {
+                    if (
+                        hasValidGrant
+                            ? viewsCountNum > maxViewsNum
+                            : viewsCountNum >= maxViewsNum
+                    ) {
+                        return res.status(404).json({
+                            error: 'Ссылка недействительна или истекла',
+                        });
+                    }
+                } else if (!isPrimaryVisit) {
+                    // Защита от обхода max_views через ?type=photo|video или ?offset>0 без grant
+                    if (!hasValidGrant || viewsCountNum > maxViewsNum) {
+                        return res.status(404).json({
+                            error: 'Ссылка недействительна или истекла',
+                        });
+                    }
+                } else if (hasValidGrant && viewsCountNum > maxViewsNum) {
+                    return res.status(404).json({
+                        error: 'Ссылка недействительна или истекла',
+                    });
+                }
+            }
+
+            const viewGrant = hasValidGrant
+                ? rawGrant
+                : !isHead
+                  ? issueGrant(token, share, { nowMs })
+                  : null;
+
+            const allowedKeys = buildAllowedKeySet(share);
             const folderItems = await loadPreviews(share.folderPath);
             const entries = [];
+            let photoTotal = 0;
             let videoTotal = 0;
             for (const obj of folderItems || []) {
                 const { base: rawBase } = splitFileName(obj.key);
                 if (!rawBase || parseSoftDeleteBase(rawBase)) {
                     continue;
                 }
+                if (allowedKeys !== null && !allowedKeys.has(obj.key)) {
+                    continue;
+                }
                 const isVideo = rawBase.startsWith('video_');
                 if (isVideo) {
                     videoTotal += 1;
+                } else {
+                    photoTotal += 1;
                 }
                 entries.push({
                     obj,
@@ -271,7 +416,9 @@ export function createShareRouter(deps = {}) {
             const filteredEntries =
                 filterType === 'video'
                     ? entries.filter((entry) => entry.isVideo)
-                    : entries;
+                    : filterType === 'photo'
+                      ? entries.filter((entry) => !entry.isVideo)
+                      : entries;
             const total = filteredEntries.length;
             const pageEntries = filteredEntries.slice(offset, offset + limit);
             const nextOffset =
@@ -288,6 +435,11 @@ export function createShareRouter(deps = {}) {
                         key: entry.obj.key,
                         etag: entry.obj.etag,
                     })),
+                    {
+                        includeUploader: false,
+                        includeLocation: false,
+                        includeCaption: false,
+                    },
                 ).catch(() => new Map());
             } else if (loadDimensionsLegacy) {
                 keyedByPreview = false;
@@ -300,6 +452,11 @@ export function createShareRouter(deps = {}) {
                         key: entry.obj.key,
                         etag: entry.obj.etag,
                     })),
+                    {
+                        includeUploader: false,
+                        includeLocation: false,
+                        includeCaption: false,
+                    },
                 ).catch(() => new Map());
             }
 
@@ -332,10 +489,23 @@ export function createShareRouter(deps = {}) {
                             : null,
                         fileSize: meta?.fileSize ?? null,
                         isVideo: entry.isVideo,
+                        mediaType: entry.isVideo ? 'video' : 'photo',
                         name: entry.name,
                     };
                 }),
             );
+
+            const selectedCount =
+                share.selectedCount !== undefined
+                    ? share.selectedCount
+                    : allowedKeys !== null
+                      ? allowedKeys.size
+                      : null;
+            const maxViews = share.maxViews ?? null;
+            const viewsCount =
+                share.viewsCount !== undefined && share.viewsCount !== null
+                    ? Number(share.viewsCount)
+                    : null;
 
             return res.json({
                 status: 'success',
@@ -344,12 +514,23 @@ export function createShareRouter(deps = {}) {
                     year: share.cardYear,
                     allowDownload,
                     expiresAt: share.expiresAt,
+                    viewsCount,
+                    maxViews,
+                    selectedCount,
                 },
                 items,
                 total,
                 allTotal,
+                photoTotal,
                 videoTotal,
+                viewsCount,
+                maxViews,
+                selectedCount,
+                allowDownload,
+                expiresAt: share.expiresAt,
+                viewGrant,
                 hasMore,
+                isTruncated: hasMore,
                 nextOffset,
             });
         } catch (err) {
@@ -361,10 +542,21 @@ export function createShareRouter(deps = {}) {
     // GET /api/share/:token/media?key=...
     router.get('/:token/media', async (req, res) => {
         try {
-            const share = await resolveShare(req.params.token, {
+            const token = req.params.token;
+            const rawGrant = extractShareGrant(req);
+            const hasValidGrant = Boolean(
+                rawGrant && verifyGrant(rawGrant, token, { nowMs: nowFn() }),
+            );
+            const share = await resolveShare(token, {
                 incrementViews: false,
             });
-            if (!share) {
+            if (
+                !share ||
+                (hasMaxViewsLimit(share) &&
+                    (!hasValidGrant ||
+                        (Number(share.viewsCount) || 0) >
+                            Number(share.maxViews)))
+            ) {
                 return res
                     .status(404)
                     .json({ error: 'Ссылка недействительна или истекла' });
@@ -378,8 +570,12 @@ export function createShareRouter(deps = {}) {
                 req.query.key,
                 share.folderPath,
             );
-            if (!check.ok) {
-                // Единообразный 404 без оракула существования soft-deleted файлов
+            const allowedKeys = buildAllowedKeySet(share);
+            if (
+                !check.ok ||
+                (allowedKeys !== null && !allowedKeys.has(check.key))
+            ) {
+                // Единообразный 404 без оракула существования soft-deleted или невыбранных файлов
                 return res.status(404).json({ error: 'Файл не найден' });
             }
 
@@ -391,10 +587,12 @@ export function createShareRouter(deps = {}) {
                 return res.status(404).json({ error: 'Файл не найден' });
             }
 
+            const meta = await loadSingleShareMetadata(check.key, entry.e);
             const payload = await buildShareMediaPayload(
                 check.media,
                 entry,
                 share,
+                meta,
             );
             return res.json(payload);
         } catch (err) {
@@ -406,10 +604,21 @@ export function createShareRouter(deps = {}) {
     // GET /api/share/:token/download?key=...
     router.get('/:token/download', async (req, res) => {
         try {
-            const share = await resolveShare(req.params.token, {
+            const token = req.params.token;
+            const rawGrant = extractShareGrant(req);
+            const hasValidGrant = Boolean(
+                rawGrant && verifyGrant(rawGrant, token, { nowMs: nowFn() }),
+            );
+            const share = await resolveShare(token, {
                 incrementViews: false,
             });
-            if (!share) {
+            if (
+                !share ||
+                (hasMaxViewsLimit(share) &&
+                    (!hasValidGrant ||
+                        (Number(share.viewsCount) || 0) >
+                            Number(share.maxViews)))
+            ) {
                 return res
                     .status(404)
                     .json({ error: 'Ссылка недействительна или истекла' });
@@ -429,7 +638,11 @@ export function createShareRouter(deps = {}) {
                 req.query.key,
                 share.folderPath,
             );
-            if (!check.ok) {
+            const allowedKeys = buildAllowedKeySet(share);
+            if (
+                !check.ok ||
+                (allowedKeys !== null && !allowedKeys.has(check.key))
+            ) {
                 return res.status(404).json({ error: 'Файл не найден' });
             }
 

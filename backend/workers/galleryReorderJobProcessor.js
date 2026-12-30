@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import path from 'path';
+import pool from '../db.js';
 import {
     copyObjectInS3,
     deleteFromS3,
@@ -7,13 +8,11 @@ import {
     isMultipartEtag,
     uploadToS3,
 } from '../utils/s3Client.js';
+import { ensureSchema } from '../utils/schema.js';
 import { syncCardByPath } from '../utils/galleryCardSync.js';
-import {
-    getCardByPath,
-    parseCardPath,
-    updateCardPreviewKey,
-} from '../utils/cardsStore.js';
+import { parseCardPath } from '../utils/cardsStore.js';
 import { renameMediaMetadataKeys } from '../utils/mediaDimensions.js';
+import { remapShareSelectedItems } from '../utils/shareStore.js';
 import {
     JOB_HEARTBEAT_INTERVAL_MS,
     startJobLockHeartbeat,
@@ -548,20 +547,33 @@ export async function processGalleryReorderJob(rawPayload, context = {}) {
     const s3Head = deps.headObjectMeta || headObjectMeta;
     const s3Upload = deps.uploadToS3 || uploadToS3;
     const syncCard = deps.syncCardByPath || syncCardByPath;
+    const hasExplicitDb =
+        typeof deps.connect === 'function' ||
+        (deps.pool && typeof deps.pool.connect === 'function');
+    const connectDb =
+        typeof deps.connect === 'function'
+            ? deps.connect
+            : deps.pool && typeof deps.pool.connect === 'function'
+              ? () => deps.pool.connect()
+              : deps.syncCardByPath
+                ? null
+                : () => pool.connect();
+    const ensureDbSchema =
+        deps.ensureSchema || (hasExplicitDb ? async () => {} : ensureSchema);
     const getCard =
-        deps.getCardByPath !== undefined
-            ? deps.getCardByPath
-            : deps.syncCardByPath
-              ? null
-              : getCardByPath;
+        deps.getCardByPath !== undefined ? deps.getCardByPath : null;
     const updateCardPreview =
         deps.updateCardPreviewKey !== undefined
             ? deps.updateCardPreviewKey
-            : deps.syncCardByPath
-              ? null
-              : updateCardPreviewKey;
+            : null;
     const renameMetadata =
         deps.renameMediaMetadataKeys || renameMediaMetadataKeys;
+    const remapShares =
+        deps.remapShareSelectedItems !== undefined
+            ? deps.remapShareSelectedItems
+            : deps.syncCardByPath && !hasExplicitDb
+              ? null
+              : remapShareSelectedItems;
     const touchLock = deps.touchJobLock || touchJobLock;
     const maxAttempts = deps.maxAttempts || MAX_ATTEMPTS;
     const retryDelayMs = deps.retryDelayMs ?? RETRY_DELAY_MS;
@@ -842,6 +854,142 @@ export async function processGalleryReorderJob(rawPayload, context = {}) {
         });
     };
 
+    const applyPostS3DbRenamesAtomic = async () => {
+        await ensureDbSchema();
+
+        for (
+            let dbAttempt = 1;
+            dbAttempt <= METADATA_RENAME_MAX_ATTEMPTS;
+            dbAttempt += 1
+        ) {
+            throwIfAborted();
+            const client = await connectDb();
+            let preferredPreviewKey = null;
+            let releaseWithDestroy = false;
+            try {
+                await client.query('BEGIN');
+                const markerRes = await client.query(
+                    `INSERT INTO public.applied_rename_jobs (job_id)
+                     VALUES ($1)
+                     ON CONFLICT (job_id) DO NOTHING
+                     RETURNING job_id`,
+                    [job.jobId],
+                );
+                if (!markerRes?.rows || markerRes.rows.length === 0) {
+                    // DB-переименования уже были зафиксированы в предыдущей попытке до сбоя:
+                    // пропускаем все 3 DB-мутации (исключает потерю метаданных, обратный swap,
+                    // утечку нерасшаренного фото в гостевой ссылке и повторный ремап обложки).
+                    await client.query('COMMIT');
+                    return { skipped: true, preferredPreviewKey: null };
+                }
+
+                await renameMetadata(job.moves, {
+                    client,
+                    ensureTable: async () => {},
+                });
+
+                if (typeof remapShares === 'function') {
+                    await remapShares(job.folderPath, job.moves, {
+                        client,
+                        ensureSchema: async () => {},
+                    });
+                }
+
+                if (typeof getCard === 'function') {
+                    const existingCard = await getCard(job.folderPath, {
+                        client,
+                    });
+                    if (existingCard?.previewKey) {
+                        const remapped = resolveRemappedPreviewKey(
+                            existingCard.previewKey,
+                            job.folderPath,
+                            job.moves,
+                        );
+                        const currentNorm = normalizePreviewKeyForMatch(
+                            existingCard.previewKey,
+                        );
+                        if (remapped && remapped !== currentNorm) {
+                            preferredPreviewKey = remapped;
+                            if (
+                                typeof updateCardPreview === 'function' &&
+                                existingCard.id
+                            ) {
+                                await updateCardPreview(
+                                    existingCard.id,
+                                    remapped,
+                                    { client },
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    const cardRes = await client.query(
+                        `SELECT id, preview_key
+                         FROM public.cards
+                         WHERE path = $1
+                         FOR UPDATE`,
+                        [job.folderPath],
+                    );
+                    const existingCard = cardRes?.rows?.[0] || null;
+                    if (existingCard?.preview_key) {
+                        const remapped = resolveRemappedPreviewKey(
+                            existingCard.preview_key,
+                            job.folderPath,
+                            job.moves,
+                        );
+                        const currentNorm = normalizePreviewKeyForMatch(
+                            existingCard.preview_key,
+                        );
+                        if (remapped && remapped !== currentNorm) {
+                            preferredPreviewKey = remapped;
+                            if (existingCard.id) {
+                                await client.query(
+                                    `UPDATE public.cards
+                                     SET preview_etag = CASE
+                                             WHEN preview_key IS DISTINCT FROM $1 THEN NULL
+                                             ELSE preview_etag
+                                         END,
+                                         preview_key = $1,
+                                         updated_at = CURRENT_TIMESTAMP
+                                     WHERE id = $2`,
+                                    [remapped, existingCard.id],
+                                );
+                            }
+                        }
+                    }
+                }
+
+                await client.query('COMMIT');
+                return { skipped: false, preferredPreviewKey };
+            } catch (dbErr) {
+                try {
+                    await client.query('ROLLBACK');
+                } catch {
+                    releaseWithDestroy = true;
+                }
+                if (
+                    lockGuard.isLockLost() ||
+                    signal.aborted ||
+                    dbErr?.name === 'AbortError'
+                ) {
+                    throw dbErr;
+                }
+                if (dbAttempt >= METADATA_RENAME_MAX_ATTEMPTS) {
+                    console.error(
+                        'Failed to apply atomic post-S3 DB renames after reorder',
+                        formatSafeReorderError(dbErr),
+                    );
+                    throw dbErr;
+                }
+                await sleep(150 * dbAttempt, signal);
+            } finally {
+                client.release(releaseWithDestroy);
+            }
+        }
+
+        return { skipped: false, preferredPreviewKey: null };
+    };
+
     const renameMetadataWithRetry = async (moves) => {
         for (
             let metaAttempt = 1;
@@ -860,6 +1008,31 @@ export async function processGalleryReorderJob(rawPayload, context = {}) {
                     return;
                 }
                 await sleep(150 * metaAttempt, signal).catch(() => {});
+            }
+        }
+    };
+
+    const remapSharesWithRetry = async (folderPath, moves) => {
+        if (typeof remapShares !== 'function') {
+            return;
+        }
+        for (
+            let shareAttempt = 1;
+            shareAttempt <= METADATA_RENAME_MAX_ATTEMPTS;
+            shareAttempt += 1
+        ) {
+            try {
+                await remapShares(folderPath, moves);
+                return;
+            } catch (shareErr) {
+                if (shareAttempt >= METADATA_RENAME_MAX_ATTEMPTS) {
+                    console.error(
+                        'Failed to remap share_links selected_items after reorder',
+                        formatSafeReorderError(shareErr),
+                    );
+                    return;
+                }
+                await sleep(150 * shareAttempt, signal).catch(() => {});
             }
         }
     };
@@ -920,40 +1093,51 @@ export async function processGalleryReorderJob(rawPayload, context = {}) {
                 throwIfAborted();
                 await cleanupAfterSuccess(job.moves);
 
-                throwIfAborted();
-                await renameMetadataWithRetry(job.moves);
-
                 let preferredPreviewKey = null;
-                if (typeof getCard === 'function') {
-                    try {
-                        const existingCard = await getCard(job.folderPath);
-                        if (existingCard?.previewKey) {
-                            const remapped = resolveRemappedPreviewKey(
-                                existingCard.previewKey,
-                                job.folderPath,
-                                job.moves,
-                            );
-                            const currentNorm = normalizePreviewKeyForMatch(
-                                existingCard.previewKey,
-                            );
-                            if (remapped && remapped !== currentNorm) {
-                                preferredPreviewKey = remapped;
-                                if (
-                                    typeof updateCardPreview === 'function' &&
-                                    existingCard.id
-                                ) {
-                                    await updateCardPreview(
-                                        existingCard.id,
-                                        remapped,
-                                    );
+                if (typeof connectDb === 'function') {
+                    throwIfAborted();
+                    const dbRenameResult = await applyPostS3DbRenamesAtomic();
+                    preferredPreviewKey =
+                        dbRenameResult?.preferredPreviewKey || null;
+                } else {
+                    throwIfAborted();
+                    await renameMetadataWithRetry(job.moves);
+
+                    throwIfAborted();
+                    await remapSharesWithRetry(job.folderPath, job.moves);
+
+                    if (typeof getCard === 'function') {
+                        try {
+                            const existingCard = await getCard(job.folderPath);
+                            if (existingCard?.previewKey) {
+                                const remapped = resolveRemappedPreviewKey(
+                                    existingCard.previewKey,
+                                    job.folderPath,
+                                    job.moves,
+                                );
+                                const currentNorm = normalizePreviewKeyForMatch(
+                                    existingCard.previewKey,
+                                );
+                                if (remapped && remapped !== currentNorm) {
+                                    preferredPreviewKey = remapped;
+                                    if (
+                                        typeof updateCardPreview ===
+                                            'function' &&
+                                        existingCard.id
+                                    ) {
+                                        await updateCardPreview(
+                                            existingCard.id,
+                                            remapped,
+                                        );
+                                    }
                                 }
                             }
+                        } catch (coverErr) {
+                            console.error(
+                                'Failed to remap custom card cover after reorder',
+                                formatSafeReorderError(coverErr),
+                            );
                         }
-                    } catch (coverErr) {
-                        console.error(
-                            'Failed to remap custom card cover after reorder',
-                            formatSafeReorderError(coverErr),
-                        );
                     }
                 }
 

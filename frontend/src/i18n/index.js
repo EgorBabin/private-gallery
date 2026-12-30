@@ -56,20 +56,28 @@ function sanitizeConfigString(raw, maxLen) {
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
 }
 
+function readEnvDefaultLanguage() {
+  const env = import.meta?.env || {};
+  return normalizeLanguage(env.VITE_DEFAULT_LANGUAGE || 'ru');
+}
+
 function readStoredLanguage() {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      return normalizeLanguage(
-        window.localStorage.getItem(UI_LANG_STORAGE_KEY),
-      );
-    }
-    if (typeof localStorage !== 'undefined') {
-      return normalizeLanguage(localStorage.getItem(UI_LANG_STORAGE_KEY));
+      const stored = window.localStorage.getItem(UI_LANG_STORAGE_KEY);
+      if (stored) {
+        return normalizeLanguage(stored);
+      }
+    } else if (typeof localStorage !== 'undefined') {
+      const stored = localStorage.getItem(UI_LANG_STORAGE_KEY);
+      if (stored) {
+        return normalizeLanguage(stored);
+      }
     }
   } catch {
     // ignore storage errors
   }
-  return 'ru';
+  return readEnvDefaultLanguage();
 }
 
 function writeStoredLanguage(lang) {
@@ -149,11 +157,26 @@ if (
   });
 }
 
+function applyNoTranslate(el) {
+  if (!el) return;
+  el.setAttribute?.('translate', 'no');
+  el.classList?.add?.('notranslate');
+}
+
 function syncDocumentMeta(state) {
   if (typeof document === 'undefined') return;
   try {
     if (document.documentElement) {
       document.documentElement.lang = state.lang;
+      applyNoTranslate(document.documentElement);
+    }
+    applyNoTranslate(document.body);
+    applyNoTranslate(document.getElementById?.('root'));
+    const contentLang = document.querySelector?.(
+      'meta[http-equiv="Content-Language"]',
+    );
+    if (contentLang) {
+      contentLang.setAttribute('content', state.lang);
     }
     const appleTitle = document.querySelector?.(
       'meta[name="apple-mobile-web-app-title"]',
@@ -165,10 +188,23 @@ function syncDocumentMeta(state) {
     if (ogTitle && state.appName) {
       ogTitle.setAttribute('content', state.appName);
     }
+    if (state.appName) {
+      const currentTitle = String(document.title || '').trim();
+      if (
+        !currentTitle ||
+        currentTitle === en['common.appNameDefault'] ||
+        currentTitle === ru['common.appNameDefault'] ||
+        currentTitle === '%VITE_APP_NAME%'
+      ) {
+        document.title = state.appName;
+      }
+    }
   } catch {
     // ignore DOM sync errors
   }
 }
+
+syncDocumentMeta(currentState);
 
 function commitState(nextState, { persistLang = true } = {}) {
   const changed =
@@ -393,6 +429,14 @@ export async function refreshAppConfig({
   signal,
   timeoutMs = APP_CONFIG_TIMEOUT_MS,
 } = {}) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return currentState;
+    }
+  } catch {
+    // ignore navigator access errors
+  }
+
   const doFetch =
     typeof fetchImpl === 'function'
       ? fetchImpl
@@ -494,13 +538,31 @@ export function I18nProvider({ children }) {
     getI18nSnapshot,
     getI18nSnapshot,
   );
-  const [configReady, setConfigReady] = useState(false);
+  const [configReady, setConfigReady] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
 
   useEffect(() => {
     syncDocumentMeta(snap);
   }, [snap]);
 
   useEffect(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setConfigReady(true);
+      const handleRestored = () => {
+        void refreshAppConfig({ timeoutMs: APP_CONFIG_TIMEOUT_MS });
+      };
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pg:network-restored', handleRestored, {
+          once: true,
+        });
+        return () => {
+          window.removeEventListener('pg:network-restored', handleRestored);
+        };
+      }
+      return undefined;
+    }
+
     const controller = new AbortController();
     let active = true;
     const readyTimer = setTimeout(() => {

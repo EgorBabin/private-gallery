@@ -1532,7 +1532,7 @@ test('H-7, H-8, L-3: galleryReorderJobProcessor & gallerySoftDeleteJobProcessor 
     assert.deepEqual(syncedFolders, ['2026/trip']);
 });
 
-test('H-9: mediaDimensions saveDimensions replaces stale metadata on etag change and renameMediaMetadataKeys deletes orphaned target rows', async () => {
+test('H-9: mediaDimensions saveDimensions replaces stale metadata on etag change and renameMediaMetadataKeys deletes only vacated/replaced keys while preserving unreplaced targets on retry', async () => {
     const sqls = [];
     await saveDimensions(
         'etag-new',
@@ -1553,8 +1553,10 @@ test('H-9: mediaDimensions saveDimensions replaces stale metadata on etag change
     );
     assert.match(sqls[1], /IS DISTINCT FROM EXCLUDED\.etag/);
 
-    const renameSqls = [];
-    await renameMediaMetadataKeys(
+    // 1. Retry/absent source without any move targeting 2.webp from an existing source row
+    // MUST NOT delete an existing row already sitting at 2.webp (prevents soft-delete/reorder retry wipeout)
+    const absentSourceSqls = [];
+    const absentCount = await renameMediaMetadataKeys(
         [
             {
                 sourceKey: 'preview/2026/trip/1.webp',
@@ -1565,18 +1567,71 @@ test('H-9: mediaDimensions saveDimensions replaces stale metadata on etag change
             ensureTable: async () => {},
             client: {
                 query: async (sql, params) => {
-                    renameSqls.push({
+                    absentSourceSqls.push({
                         sql: sql.replace(/\s+/g, ' ').trim(),
                         params,
                     });
-                    return { rows: [] }; // legacy source had 0 rows!
+                    return { rows: [] };
                 },
             },
         },
     );
-    assert.equal(renameSqls.length, 2);
-    assert.match(renameSqls[1].sql, /DELETE FROM public\.media_metadata/);
-    assert.ok(renameSqls[1].params[0].includes('preview/2026/trip/2.webp'));
+    assert.equal(absentCount, 0);
+    assert.equal(absentSourceSqls.length, 1);
+    assert.match(absentSourceSqls[0].sql, /^SELECT /);
+
+    // 2. When 2.webp HAS a row and moves to 3.webp (while legacy 1.webp moves onto 2.webp),
+    // 2.webp IS vacated and deleted so legacy 1.webp never inherits 2.webp's old metadata.
+    const vacatedSqls = [];
+    const vacatedCount = await renameMediaMetadataKeys(
+        [
+            {
+                sourceKey: 'preview/2026/trip/1.webp',
+                targetKey: 'preview/2026/trip/2.webp',
+            },
+            {
+                sourceKey: 'preview/2026/trip/2.webp',
+                targetKey: 'preview/2026/trip/3.webp',
+            },
+        ],
+        {
+            ensureTable: async () => {},
+            client: {
+                query: async (sql, params) => {
+                    const clean = sql.replace(/\s+/g, ' ').trim();
+                    vacatedSqls.push({ sql: clean, params });
+                    if (clean.startsWith('SELECT ')) {
+                        return {
+                            rows: [
+                                {
+                                    preview_key: 'preview/2026/trip/2.webp',
+                                    folder_path: '2026/trip',
+                                    etag: 'e2',
+                                    duration_sec: null,
+                                    taken_at: null,
+                                    camera_model: 'Canon',
+                                    file_size: 100,
+                                    content_hash: null,
+                                    created_at: '2026-06-01T00:00:00.000Z',
+                                    uploader_user_id: null,
+                                    latitude: null,
+                                    longitude: null,
+                                    views_count: 0,
+                                    caption: null,
+                                    caption_updated_by: null,
+                                },
+                            ],
+                        };
+                    }
+                    return { rows: [] };
+                },
+            },
+        },
+    );
+    assert.equal(vacatedCount, 1);
+    assert.match(vacatedSqls[1].sql, /DELETE FROM public\.media_metadata/);
+    assert.ok(vacatedSqls[1].params[0].includes('preview/2026/trip/2.webp'));
+    assert.ok(vacatedSqls[1].params[0].includes('preview/2026/trip/3.webp'));
 });
 
 test('M-2 & M-3: reconcile rethrows AbortError in decode catch & sanitizes status errors; pushBatchWorker aborts AbortSignal on stop', async () => {
@@ -2212,7 +2267,7 @@ test('Review #53 Item 6 & 7 & 8: photoJobProcessor stripGps env default, multipa
     );
     assert.match(
         dimSqls[1],
-        /created_at = CASE WHEN public\.media_metadata\.etag IS DISTINCT FROM EXCLUDED\.etag THEN CURRENT_TIMESTAMP/,
+        /created_at = CASE WHEN public\.media_metadata\.etag IS NOT NULL AND public\.media_metadata\.etag IS DISTINCT FROM EXCLUDED\.etag THEN CURRENT_TIMESTAMP/,
     );
 });
 

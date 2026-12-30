@@ -15,18 +15,25 @@ import GalleryList from '@/pages/Gallery/GalleryList';
 import GalleryView from '@/pages/Gallery/GalleryView';
 // админка, вход, шаринг и 404 нужны редко: отдельные чанки, не в основном бандле
 const GalleryEdit = lazy(() => import('@/pages/Gallery/GalleryEdit'));
+const FamilyStats = lazy(() => import('@/pages/Stats/FamilyStats'));
+const MapPage = lazy(() => import('@/pages/Map/MapPage'));
+const PlaceGalleryPage = lazy(() => import('@/pages/Map/PlaceGalleryPage'));
 const Users = lazy(() => import('@/pages/Admin/Users'));
 const AdminStats = lazy(() => import('@/pages/Admin/Stats'));
 const AdminLogs = lazy(() => import('@/pages/Admin/Logs'));
+const AdminControl = lazy(() => import('@/pages/Admin/Control'));
 const Login = lazy(() => import('@/pages/Login/Login'));
 const ShareView = lazy(() => import('@/pages/Share/ShareView'));
+const DropUploadPage = lazy(() => import('@/pages/Drop/DropUploadPage'));
 const ShareTargetPage = lazy(
   () => import('@/pages/ShareTarget/ShareTargetPage'),
 );
 const NotFound = lazy(() => import('@/pages/404/404'));
 // components
+import BrandLogo from '@/components/BrandLogo/BrandLogo';
 import ScrollProgressBar from '@/components/ScrollProgressBar/ScrollProgressBar';
 import Header from '@/components/Header/Header';
+import OfflineBanner from '@/components/OfflineBanner/OfflineBanner';
 import InstallBanner from '@/components/InstallBanner/InstallBanner';
 // context & hooks
 import { UploadProvider } from '@/context/UploadContext';
@@ -34,6 +41,7 @@ import { I18nProvider, useI18n } from '@/i18n';
 import { useCheckSession } from '@/hooks/useCheckSession';
 import useHttpInterceptor from './hooks/useHttpInterceptor';
 import { useScrollFix } from '@/hooks/useScrollFix';
+import '@/utils/galleryScale';
 import { sileoDefaultOptions } from '@/utils/notifications';
 import {
   getAllowedS3Origin,
@@ -47,7 +55,7 @@ const PRELOAD_HEALTHY_CLEAR_MS = 10_000;
 const YEAR_PARAM_RE = /^\d{1,4}$/;
 const CATEGORY_PARAM_RE = /^[A-Za-z]+$/;
 const SCROLL_PROGRESS_VISIBLE_RE =
-  /^\/(?:$|edit(?:\/\d{1,4}\/[a-z]+|\/admin)?\/?$|admin(?:\/(?:stats|logs))?\/?$|share\/[^/]+\/?$|share-target\/?$|\d{1,4}\/[a-z]+\/?$)/i;
+  /^\/(?:$|stats\/?$|map\/place\/?$|edit(?:\/\d{1,4}\/[a-z]+|\/admin)?\/?$|admin(?:\/(?:stats|logs|control))?\/?$|share\/[^/]+\/?$|share-target\/?$|\d{1,4}\/[a-z]+\/?$)/i;
 
 function ErrorFallback() {
   const { t } = useI18n();
@@ -168,6 +176,9 @@ function useVitePreloadRecovery() {
     }, PRELOAD_HEALTHY_CLEAR_MS);
 
     const handlePreloadError = (event) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
       let shouldReload = false;
       try {
         const lastTs = Number(
@@ -406,6 +417,27 @@ function ClearShareQueueAndRedirect({ to = '/login' }) {
   return <Navigate to={to} replace />;
 }
 
+function RouteLoadingFallback() {
+  const { t } = useI18n();
+
+  return (
+    <div
+      style={{
+        minHeight: '60dvh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '24px',
+      }}
+      role="status"
+      aria-live="polite"
+      aria-label={t('common.loading')}
+    >
+      <BrandLogo size={38} loading decorative />
+    </div>
+  );
+}
+
 function RequireRole({
   allowedRoles,
   deniedFallback = null,
@@ -413,13 +445,14 @@ function RequireRole({
   clearShareTargetOnUnauth = false,
   children,
 }) {
-  const { authenticated, loading, user, networkError, retry } =
+  const { authenticated, loading, user, offlineSession, networkError, retry } =
     useCheckSession();
 
   if (loading) {
-    return null;
+    return <RouteLoadingFallback />;
   }
-  if (!authenticated) {
+  const hasSession = authenticated || offlineSession;
+  if (!hasSession) {
     if (networkError && allowOfflineWait) {
       return <ShareTargetOfflineWait onRetry={retry} />;
     }
@@ -443,7 +476,18 @@ function ValidatedGalleryView() {
   ) {
     return <NotFound />;
   }
-  return <GalleryView />;
+  return <GalleryView key={`${year}/${category}`} />;
+}
+
+function ValidatedGalleryEdit() {
+  const { year, category } = useParams();
+  if (
+    !YEAR_PARAM_RE.test(String(year || '')) ||
+    !CATEGORY_PARAM_RE.test(String(category || ''))
+  ) {
+    return <NotFound />;
+  }
+  return <GalleryEdit />;
 }
 
 function AppInner() {
@@ -455,7 +499,9 @@ function AppInner() {
     lowerPath === '/auth' ||
     lowerPath.startsWith('/auth/') ||
     lowerPath === '/share' ||
-    lowerPath.startsWith('/share/');
+    lowerPath.startsWith('/share/') ||
+    lowerPath === '/drop' ||
+    lowerPath.startsWith('/drop/');
   const showScrollProgress = SCROLL_PROGRESS_VISIBLE_RE.test(
     location.pathname || '/',
   );
@@ -470,6 +516,7 @@ function AppInner() {
       <UploadProvider>
         {showScrollProgress && <ScrollProgressBar />}
         <Header />
+        {!isPublicAuthOrShare && <OfflineBanner />}
         <InstallBanner />
         <Toaster
           position="top-center"
@@ -477,9 +524,33 @@ function AppInner() {
           options={sileoDefaultOptions}
         />
 
-        <Suspense fallback={null}>
+        <Suspense fallback={<RouteLoadingFallback />}>
           <Routes>
             <Route path="/" element={<GalleryList />} />
+            <Route
+              path="/stats"
+              element={
+                <RequireRole allowedRoles={['admin', 'editor', 'user']}>
+                  <FamilyStats />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="/map"
+              element={
+                <RequireRole allowedRoles={['admin', 'editor', 'user']}>
+                  <MapPage />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="/map/place"
+              element={
+                <RequireRole allowedRoles={['admin', 'editor', 'user']}>
+                  <PlaceGalleryPage />
+                </RequireRole>
+              }
+            />
             <Route
               path="/share-target"
               element={
@@ -505,7 +576,7 @@ function AppInner() {
               path="/edit/:year/:category"
               element={
                 <RequireRole allowedRoles={['admin', 'editor']}>
-                  <GalleryEdit />
+                  <ValidatedGalleryEdit />
                 </RequireRole>
               }
             />
@@ -518,6 +589,7 @@ function AppInner() {
               }
             />
             <Route path="/share/:token" element={<ShareView />} />
+            <Route path="/drop/:token" element={<DropUploadPage />} />
             <Route path="/:year/:category" element={<ValidatedGalleryView />} />
             <Route
               path="/admin"
@@ -540,6 +612,14 @@ function AppInner() {
               element={
                 <RequireRole allowedRoles={['admin']}>
                   <AdminLogs />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="/admin/control"
+              element={
+                <RequireRole allowedRoles={['admin']}>
+                  <AdminControl />
                 </RequireRole>
               }
             />

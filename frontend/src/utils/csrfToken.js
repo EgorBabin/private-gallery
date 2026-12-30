@@ -3,17 +3,31 @@ import { ApiError } from './apiResponse.js';
 import { invalidateAllGalleryCaches } from './galleryCache.js';
 import { clearAllOfflineCaches } from './offlinePreviewCache.js';
 
+export const CSRF_FETCH_TIMEOUT_MS = 15_000;
+
 let cachedCsrfToken = null;
-let inflightCsrfPromise = null;
-let inflightRefreshToken = null;
-let inflightIsRefresh = false;
+let inflightEntry = null;
 let csrfGeneration = 0;
+
+function createCsrfAbortError() {
+  const err = new Error(t('upload.cancelledMessage'));
+  err.name = 'AbortError';
+  err.status = 'warning';
+  return err;
+}
+
+function createCsrfTimeoutError() {
+  const err = new ApiError(t('errors.csrfFetchFailed'), {
+    status: 'error',
+    httpStatus: 0,
+  });
+  err.isTimeout = true;
+  return err;
+}
 
 export function invalidateCsrfToken() {
   cachedCsrfToken = null;
-  inflightCsrfPromise = null;
-  inflightRefreshToken = null;
-  inflightIsRefresh = false;
+  inflightEntry = null;
   csrfGeneration += 1;
 }
 
@@ -35,16 +49,20 @@ export function isInvalidCsrfResponse(httpStatus, data) {
   return errText === 'invalid csrf token';
 }
 
-async function fetchCsrfToken(fetchImpl = fetch) {
-  const res = await fetchImpl('/api/csrf-token', {
+async function fetchCsrfToken(fetchImpl = fetch, { signal } = {}) {
+  const init = {
     credentials: 'include',
     headers: { Accept: 'application/json' },
-  });
+  };
+  if (signal) {
+    init.signal = signal;
+  }
+  const res = await fetchImpl('/api/csrf-token', init);
   if (!res.ok) {
     if (res.status === 401) {
       invalidateCsrfToken();
       invalidateAllGalleryCaches();
-      void clearAllOfflineCaches();
+      void clearAllOfflineCaches({ preserveShell: true });
       try {
         if (
           typeof window !== 'undefined' &&
@@ -68,32 +86,115 @@ async function fetchCsrfToken(fetchImpl = fetch) {
   return data.csrfToken;
 }
 
+function waitForInflightCsrf(entry, { signal, timeoutMs }) {
+  if (signal?.aborted) {
+    return Promise.reject(createCsrfAbortError());
+  }
+
+  const effectiveTimeoutMs =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : CSRF_FETCH_TIMEOUT_MS;
+
+  entry.waiters += 1;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+
+    const release = (abandoned) => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (abandoned && entry.waiters === 0) {
+        if (inflightEntry === entry) {
+          inflightEntry = null;
+        }
+        try {
+          entry.controller.abort();
+        } catch {
+          // ignore abort errors
+        }
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      release(true);
+      reject(createCsrfAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      release(true);
+      reject(createCsrfTimeoutError());
+    }, effectiveTimeoutMs);
+
+    entry.promise.then(
+      (token) => {
+        if (settled) return;
+        settled = true;
+        release(false);
+        resolve(token);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        release(false);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function getCsrfToken({
   forceRefresh = false,
   failedToken = null,
   fetchImpl = fetch,
+  signal,
+  timeoutMs = CSRF_FETCH_TIMEOUT_MS,
 } = {}) {
+  if (signal?.aborted) {
+    throw createCsrfAbortError();
+  }
   if (forceRefresh) {
     if (failedToken && cachedCsrfToken && cachedCsrfToken !== failedToken) {
       return cachedCsrfToken;
     }
     if (
-      inflightCsrfPromise &&
-      inflightIsRefresh &&
-      (!failedToken || inflightRefreshToken === failedToken)
+      inflightEntry &&
+      inflightEntry.isRefresh &&
+      (!failedToken || inflightEntry.refreshToken === failedToken)
     ) {
-      return inflightCsrfPromise;
+      return waitForInflightCsrf(inflightEntry, { signal, timeoutMs });
     }
     invalidateCsrfToken();
   }
   if (cachedCsrfToken) {
     return cachedCsrfToken;
   }
-  if (!inflightCsrfPromise) {
+  if (!inflightEntry) {
     const gen = csrfGeneration;
-    inflightIsRefresh = Boolean(forceRefresh);
-    inflightRefreshToken = forceRefresh ? failedToken : null;
-    const promise = fetchCsrfToken(fetchImpl)
+    const controller = new AbortController();
+    const entry = {
+      controller,
+      waiters: 0,
+      isRefresh: Boolean(forceRefresh),
+      refreshToken: forceRefresh ? failedToken : null,
+      promise: null,
+    };
+    const promise = fetchCsrfToken(fetchImpl, { signal: controller.signal })
       .then((next) => {
         if (gen === csrfGeneration) {
           cachedCsrfToken = next;
@@ -101,13 +202,14 @@ export async function getCsrfToken({
         return next;
       })
       .finally(() => {
-        if (inflightCsrfPromise === promise) {
-          inflightCsrfPromise = null;
-          inflightIsRefresh = false;
-          inflightRefreshToken = null;
+        if (inflightEntry === entry) {
+          inflightEntry = null;
         }
       });
-    inflightCsrfPromise = promise;
+    // Prevent unhandled rejection when all waiting callers abort/timeout first
+    promise.catch(() => {});
+    entry.promise = promise;
+    inflightEntry = entry;
   }
-  return inflightCsrfPromise;
+  return waitForInflightCsrf(inflightEntry, { signal, timeoutMs });
 }

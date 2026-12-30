@@ -1,5 +1,6 @@
+/* __PG_SW_BUILD_REV__ */
 const PREVIEW_CACHE = 'pg-previews-v1';
-const SHELL_CACHE = 'pg-shell-v1';
+const SHELL_CACHE = 'pg-shell-v2';
 const META_CACHE = 'pg-meta-v1';
 const ACTIVE_CACHES = new Set([PREVIEW_CACHE, SHELL_CACHE, META_CACHE]);
 const CACHE_PREFIX = 'pg-';
@@ -13,6 +14,9 @@ const APPROX_BYTES_PER_PREVIEW = 38000;
 const PREVIEW_PROXY_PATH = '/__pg_preview__';
 const SHARE_TARGET_PATH = '/share-target';
 const SHELL_INDEX_KEY = '/index.html';
+const SW_PRECACHE_MANIFEST_PATH = '/sw-precache.json';
+const NAV_FETCH_TIMEOUT_MS = 3500;
+const PRECACHE_ASSET_RE = /^\/assets\/[A-Za-z0-9._/-]+\.(?:js|css)$/;
 
 const META_OFFLINE_ENABLED_KEY = '/__pg_meta__/offline-enabled';
 const META_ALLOWED_ORIGIN_KEY = '/__pg_meta__/allowed-s3-origin';
@@ -20,9 +24,9 @@ const META_ALLOWED_ORIGIN_KEY = '/__pg_meta__/allowed-s3-origin';
 const SHARE_TARGET_DB_NAME = 'pg-share-target-db';
 const SHARE_TARGET_DB_VERSION = 1;
 const SHARE_TARGET_STORE = 'shared_files';
-const SHARE_TARGET_MAX_FILES = 15;
-const SHARE_TARGET_MAX_FILE_BYTES = 512 * 1024 * 1024;
-const SHARE_TARGET_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const SHARE_TARGET_MAX_FILES = 150;
+const SHARE_TARGET_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+const SHARE_TARGET_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024;
 
 const PREVIEW_KEY_RE = /^preview\/\d{1,4}\/[A-Za-z]+\/[^/?#\\]+$/;
 const ETAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -32,7 +36,7 @@ const STATIC_ICON_RE =
   /^\/(?:icon-(?:192|512)|icon-maskable-512|apple-touch-icon|badge-72|favicon\.(?:dark|light))\.(?:png|svg)$/;
 const AMZ_DATE_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/;
 const AUTHORIZED_GALLERY_CLIENT_RE =
-  /^(?:\/|\/\d{1,4}\/[a-z]+\/?|\/edit(?:\/\d{1,4}\/[a-z]+|\/admin)?\/?|\/admin(?:\/(?:stats|logs))?\/?)$/;
+  /^(?:\/|\/\d{1,4}\/[a-z]+\/?|\/stats\/?|\/map(?:\/place)?\/?|\/share-target\/?|\/edit(?:\/\d{1,4}\/[a-z]+|\/admin)?\/?|\/admin(?:\/(?:stats|logs|control))?\/?)$/;
 const UNSAFE_NOTIFICATION_CHARS_RE =
   // eslint-disable-next-line no-control-regex
   /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -486,6 +490,8 @@ function isSensitiveOrNonCacheableNavPath(pathname) {
     lower.startsWith('/auth/') ||
     lower === '/share' ||
     lower.startsWith('/share/') ||
+    lower === '/drop' ||
+    lower.startsWith('/drop/') ||
     lower === '/api' ||
     lower.startsWith('/api/') ||
     isShareTargetNavPath(lower) ||
@@ -816,6 +822,7 @@ async function broadcastAuthClearedToClients(excludeClientId = '') {
 async function clearAllCachesAndData({
   excludeClientId = '',
   broadcast = true,
+  preserveShell = false,
 } = {}) {
   cacheEpoch += 1;
   allowedS3OriginMemory = '';
@@ -831,7 +838,12 @@ async function clearAllCachesAndData({
     const keys = await self.caches.keys();
     const deleteResults = await Promise.allSettled(
       keys
-        .filter((name) => name.startsWith(CACHE_PREFIX) && name !== META_CACHE)
+        .filter(
+          (name) =>
+            name.startsWith(CACHE_PREFIX) &&
+            name !== META_CACHE &&
+            (!preserveShell || name !== SHELL_CACHE),
+        )
         .map((name) => self.caches.delete(name)),
     );
     if (deleteResults.some((res) => res.status === 'rejected')) {
@@ -1109,7 +1121,7 @@ async function handlePreviewRequest(event, url) {
   }
 
   if (!u) {
-    if (offlineEnabled && e === 'v1') {
+    if (offlineEnabled) {
       try {
         const cache = await self.caches.open(PREVIEW_CACHE);
         const fallbackHit = await findFallbackCachedPreviewByKey(cache, k);
@@ -1171,7 +1183,7 @@ async function handlePreviewRequest(event, url) {
           cache: 'no-store',
         });
       } catch {
-        if (offlineEnabled && e === 'v1') {
+        if (offlineEnabled) {
           try {
             const cache = await self.caches.open(PREVIEW_CACHE);
             const fallbackHit = await findFallbackCachedPreviewByKey(cache, k);
@@ -1206,7 +1218,7 @@ async function handlePreviewRequest(event, url) {
             markOriginCorsUnsupported(targetOrigin);
           }
         } catch {
-          if (offlineEnabled && e === 'v1') {
+          if (offlineEnabled) {
             try {
               const cache = await self.caches.open(PREVIEW_CACHE);
               const fallbackHit = await findFallbackCachedPreviewByKey(
@@ -1265,8 +1277,36 @@ async function handlePreviewRequest(event, url) {
   return response;
 }
 
-function isAllowedSharedMediaFile(entry) {
+const AMBIGUOUS_SHARE_FALLBACK_EXTENSIONS = new Set([
+  '.tmp',
+  '.temp',
+  '.part',
+  '.download',
+  '.bin',
+  '.dat',
+  '.file',
+  '.cache',
+]);
+const NUMERIC_SHARE_DOT_SUFFIX_RE = /^\.\d+(?:[_-]\d+)*$/;
+
+function isAmbiguousShareFallbackExtension(ext) {
+  if (!ext) return true;
+  return (
+    AMBIGUOUS_SHARE_FALLBACK_EXTENSIONS.has(ext) ||
+    NUMERIC_SHARE_DOT_SUFFIX_RE.test(ext)
+  );
+}
+
+function isShareableFileEntry(entry) {
   if (!entry || typeof entry === 'string') return false;
+  return (
+    (typeof File !== 'undefined' && entry instanceof File) ||
+    (typeof entry.arrayBuffer === 'function' && typeof entry.name === 'string')
+  );
+}
+
+function isAllowedSharedMediaFile(entry) {
+  if (!isShareableFileEntry(entry)) return false;
   const size = Number(entry.size);
   if (
     !Number.isFinite(size) ||
@@ -1275,50 +1315,68 @@ function isAllowedSharedMediaFile(entry) {
   ) {
     return false;
   }
-  const hasFileInterface =
-    (typeof File !== 'undefined' && entry instanceof File) ||
-    (typeof entry.arrayBuffer === 'function' && typeof entry.name === 'string');
-  if (!hasFileInterface) return false;
 
   const name = String(entry.name || '').trim();
   const dot = name.lastIndexOf('.');
   const ext = dot >= 0 ? name.slice(dot).toLowerCase() : '';
   const mime = String(entry.type || '')
     .trim()
-    .toLowerCase();
+    .toLowerCase()
+    .split(';')[0]
+    .trim();
 
-  if (ext) {
-    return ALLOWED_SHARE_EXTENSIONS.has(ext);
-  }
-  if (!mime || mime === 'image/svg+xml') {
+  if (ext === '.svg' || mime === 'image/svg+xml' || mime.includes('svg')) {
     return false;
   }
-  return mime.startsWith('image/') || mime.startsWith('video/');
+  if (ext && ALLOWED_SHARE_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  // Android content:// names without an extension or with numeric/temp suffixes
+  // (IMG_2025.08.15, 1000012345.tmp) fall back to valid non-SVG image/* or video/* MIME.
+  if (!isAmbiguousShareFallbackExtension(ext)) {
+    return false;
+  }
+  if (mime && (mime.startsWith('image/') || mime.startsWith('video/'))) {
+    return true;
+  }
+  return false;
 }
 
 async function handleShareTargetPost(request) {
   if (request.mode && request.mode !== 'navigate') {
     return new Response('Forbidden', { status: 403 });
   }
-  const fetchSite = String(
-    request.headers?.get?.('sec-fetch-site') || '',
-  ).toLowerCase();
-  if (fetchSite && fetchSite !== 'none' && fetchSite !== 'same-origin') {
-    return new Response('Forbidden', { status: 403 });
-  }
+  // Android Intent.ACTION_SEND triggers Sec-Fetch-Site: cross-site with
+  // Origin: null (or absent) and Referer: android-app://... (or absent).
+  // Block cross-site web <form> CSRF by rejecting external HTTP(S) Origin/Referer.
   const originHeader = String(request.headers?.get?.('origin') || '').trim();
+  const lowerOrigin = originHeader.toLowerCase();
   if (
     originHeader &&
-    originHeader !== 'null' &&
+    lowerOrigin !== 'null' &&
+    !lowerOrigin.startsWith('android-app://') &&
     originHeader !== self.location.origin
   ) {
     return new Response('Forbidden', { status: 403 });
+  }
+  const refererHeader = String(request.headers?.get?.('referer') || '').trim();
+  if (/^https?:\/\//i.test(refererHeader)) {
+    let refOrigin = '';
+    try {
+      refOrigin = new URL(refererHeader).origin;
+    } catch {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (refOrigin !== self.location.origin) {
+      return new Response('Forbidden', { status: 403 });
+    }
   }
 
   try {
     const formData = await request.formData();
     const rawItems = formData.getAll('media');
-    const validFiles = rawItems.filter(isAllowedSharedMediaFile);
+    const candidateFiles = rawItems.filter(isShareableFileEntry);
+    const validFiles = candidateFiles.filter(isAllowedSharedMediaFile);
 
     const files = [];
     let totalBytes = 0;
@@ -1331,7 +1389,7 @@ async function handleShareTargetPost(request) {
       totalBytes += size;
       files.push(file);
     }
-    const dropped = Math.max(0, validFiles.length - files.length);
+    const dropped = Math.max(0, candidateFiles.length - files.length);
 
     await saveShareTargetFiles(files);
     const params = new URLSearchParams({
@@ -1356,6 +1414,123 @@ async function handleShareTargetPost(request) {
   }
 }
 
+function isValidPrecachePath(rawPath) {
+  if (
+    typeof rawPath !== 'string' ||
+    !rawPath.startsWith('/') ||
+    rawPath.includes('..') ||
+    rawPath.includes('\\') ||
+    hasControlChars(rawPath)
+  ) {
+    return false;
+  }
+  return (
+    rawPath === SHELL_INDEX_KEY ||
+    rawPath === '/manifest.webmanifest' ||
+    PRECACHE_ASSET_RE.test(rawPath)
+  );
+}
+
+async function precacheAppShellAssets() {
+  const epoch = cacheEpoch;
+  let manifestData;
+  try {
+    const manifestRes = await fetch(
+      `${self.location.origin}${SW_PRECACHE_MANIFEST_PATH}`,
+      { cache: 'no-store' },
+    );
+    if (!manifestRes?.ok) {
+      return;
+    }
+    manifestData = await manifestRes.json();
+  } catch {
+    return;
+  }
+
+  const rawUrls = Array.isArray(manifestData)
+    ? manifestData
+    : Array.isArray(manifestData?.urls)
+      ? manifestData.urls
+      : [];
+  const validUrls = Array.from(
+    new Set(rawUrls.filter(isValidPrecachePath)),
+  ).slice(0, MAX_SHELL_ENTRIES);
+  if (validUrls.length === 0 || epoch !== cacheEpoch) {
+    return;
+  }
+
+  let cache;
+  try {
+    cache = await self.caches.open(SHELL_CACHE);
+  } catch {
+    return;
+  }
+
+  const batchSize = 6;
+  for (let i = 0; i < validUrls.length; i += batchSize) {
+    if (epoch !== cacheEpoch) {
+      return;
+    }
+    const batch = validUrls.slice(i, i + batchSize);
+    await Promise.allSettled(
+      batch.map(async (assetPath) => {
+        if (epoch !== cacheEpoch) return;
+        const req = new Request(`${self.location.origin}${assetPath}`, {
+          method: 'GET',
+        });
+        const isShellDoc =
+          assetPath === SHELL_INDEX_KEY ||
+          assetPath === '/manifest.webmanifest';
+        if (!isShellDoc) {
+          const existing = await cache.match(req);
+          if (existing) return;
+        }
+
+        const res = await fetch(req, isShellDoc ? { cache: 'no-cache' } : {});
+        if (!res?.ok || res.type === 'opaque' || res.type === 'error') {
+          return;
+        }
+        const ct = String(res.headers?.get?.('content-type') || '')
+          .trim()
+          .toLowerCase();
+        if (assetPath === SHELL_INDEX_KEY) {
+          if (!ct.includes('text/html')) return;
+        } else if (ct.includes('text/html')) {
+          return;
+        }
+        if (epoch !== cacheEpoch) return;
+        await cache.put(req, res.clone()).catch(() => {});
+      }),
+    );
+  }
+
+  if (epoch === cacheEpoch) {
+    await pruneShellCache(cache);
+  }
+}
+
+async function fetchNavigationWithTimeout(
+  request,
+  timeoutMs = NAV_FETCH_TIMEOUT_MS,
+) {
+  let timer = null;
+  try {
+    const fetchPromise = fetch(request);
+    // Avoid unhandled rejection if timeout settles before fetch rejects
+    fetchPromise.catch(() => {});
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('Navigation fetch timed out'));
+      }, timeoutMs);
+    });
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function handleNavigationRequest(request, url) {
   const epoch = cacheEpoch;
   const nonCacheable = isSensitiveOrNonCacheableNavPath(url.pathname);
@@ -1366,7 +1541,7 @@ async function handleNavigationRequest(request, url) {
   });
 
   try {
-    const networkRes = await fetch(request);
+    const networkRes = await fetchNavigationWithTimeout(request);
     if (
       epoch === cacheEpoch &&
       !nonCacheable &&
@@ -1443,7 +1618,7 @@ async function handleStaleWhileRevalidateIcon(event, request) {
   try {
     const cache = await self.caches.open(SHELL_CACHE);
     const cached = await cache.match(request);
-    const networkPromise = fetch(request)
+    const networkPromise = fetch(request, { cache: 'no-cache' })
       .then(async (res) => {
         const contentType = String(
           res.headers?.get?.('content-type') || '',
@@ -1472,7 +1647,12 @@ async function handleStaleWhileRevalidateIcon(event, request) {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(self.skipWaiting());
+  event.waitUntil(
+    (async () => {
+      await precacheAppShellAssets().catch(() => {});
+      await self.skipWaiting();
+    })(),
+  );
 });
 
 self.addEventListener('activate', (event) => {
@@ -1488,6 +1668,7 @@ self.addEventListener('activate', (event) => {
       } catch {
         // ignore cache cleanup errors
       }
+      await precacheAppShellAssets().catch(() => {});
       await self.clients.claim();
     })(),
   );
@@ -1508,7 +1689,10 @@ self.addEventListener('fetch', (event) => {
 
   const lowerPath = url.pathname.toLowerCase();
 
-  if (request.method === 'POST' && lowerPath === SHARE_TARGET_PATH) {
+  if (
+    request.method === 'POST' &&
+    (lowerPath === SHARE_TARGET_PATH || lowerPath === `${SHARE_TARGET_PATH}/`)
+  ) {
     event.respondWith(handleShareTargetPost(request));
     return;
   }
@@ -1521,6 +1705,7 @@ self.addEventListener('fetch', (event) => {
     lowerPath === '/api' ||
     lowerPath.startsWith('/api/') ||
     lowerPath === '/sw.js' ||
+    lowerPath === SW_PRECACHE_MANIFEST_PATH ||
     lowerPath === '/manifest.webmanifest'
   ) {
     return;
@@ -1652,6 +1837,14 @@ self.addEventListener('message', (event) => {
   const isGalleryClientSource = hasExplicitSource
     ? isAuthorizedClientUrl(sourceUrl, { allowAnySameOrigin: false })
     : true;
+  let isShareTargetSource = false;
+  if (hasExplicitSource && isSameOriginSource && sourceUrl) {
+    try {
+      isShareTargetSource = isShareTargetNavPath(new URL(sourceUrl).pathname);
+    } catch {
+      isShareTargetSource = false;
+    }
+  }
 
   if (!isSameOriginSource) {
     reply({ ok: false, error: 'Forbidden' });
@@ -1663,6 +1856,7 @@ self.addEventListener('message', (event) => {
       clearAllCachesAndData({
         excludeClientId: sourceId,
         broadcast: data.broadcast !== false,
+        preserveShell: data.preserveShell === true,
       })
         .then((result) => {
           reply({
@@ -1736,6 +1930,10 @@ self.addEventListener('message', (event) => {
   }
 
   if (data.type === 'SET_OFFLINE_ENABLED') {
+    if (isShareTargetSource) {
+      reply({ ok: false, error: 'Forbidden' });
+      return;
+    }
     event.waitUntil(
       setOfflineEnabled(Boolean(data.enabled)).then((enabled) => {
         reply({ ok: true, enabled });

@@ -4,10 +4,11 @@
 
 export const GALLERY_ITEMS_CACHE_KEY = 'gallery_items_cache_v2';
 export const GALLERY_CARDS_CACHE_KEY = 'gallery_cards_cache';
-export const GALLERY_ITEMS_CACHE_MAX_FOLDERS = 8;
-// подписанные ссылки стабильны 1 час (S3_SIGNED_URL_WINDOW_SEC) и живут
-// минимум ещё час после получения: кэш моложе часа всегда с рабочими ссылками
-export const GALLERY_ITEMS_CACHE_MAX_AGE_MS = 50 * 60 * 1000;
+export const GALLERY_ITEMS_CACHE_MAX_FOLDERS = 30;
+export const GALLERY_ITEMS_CACHE_MAX_ITEMS = 300;
+// Подписанные URL очищаются перед записью (превью обслуживает SW), поэтому
+// офлайн-каталог безопасно хранится до 14 дней и мгновенно очищается при выходе/401.
+export const GALLERY_ITEMS_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 const LEGACY_GALLERY_ITEMS_CACHE_KEY = 'gallery_items_cache';
 const LAST_UPLOAD_FOLDER_STORAGE_KEY = 'gallery_last_upload_folder';
@@ -120,14 +121,56 @@ export function writeGalleryFolderCache(
       parsed && typeof parsed === 'object' && !Array.isArray(parsed)
         ? parsed
         : {};
-    root[key] = { ...entry, updatedAt: Date.now() };
+    const cappedEntry = Array.isArray(entry.items)
+      ? {
+          ...entry,
+          items: entry.items.slice(0, GALLERY_ITEMS_CACHE_MAX_ITEMS),
+          updatedAt: Date.now(),
+        }
+      : { ...entry, updatedAt: Date.now() };
+    root[key] = cappedEntry;
     const keep = Object.entries(root)
       .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
       .slice(0, GALLERY_ITEMS_CACHE_MAX_FOLDERS);
-    store.setItem(
-      GALLERY_ITEMS_CACHE_KEY,
-      JSON.stringify(Object.fromEntries(keep)),
-    );
+
+    while (keep.length > 0) {
+      try {
+        store.setItem(
+          GALLERY_ITEMS_CACHE_KEY,
+          JSON.stringify(Object.fromEntries(keep)),
+        );
+        return;
+      } catch (err) {
+        if (err?.name !== 'QuotaExceededError' && keep.length === 1) {
+          return;
+        }
+        // Вытесняем самую старую папку (кроме текущей, если есть другие)
+        if (keep.length > 1) {
+          let evictIdx = keep.length - 1;
+          if (keep[evictIdx][0] === key) {
+            evictIdx -= 1;
+          }
+          keep.splice(evictIdx, 1);
+          continue;
+        }
+        // Даже одна папка не помещается — аккуратно урезаем число элементов
+        const onlyEntry = keep[0][1];
+        if (Array.isArray(onlyEntry?.items) && onlyEntry.items.length > 20) {
+          keep[0] = [
+            keep[0][0],
+            {
+              ...onlyEntry,
+              items: onlyEntry.items.slice(
+                0,
+                Math.floor(onlyEntry.items.length / 2),
+              ),
+            },
+          ];
+          continue;
+        }
+        return;
+      }
+    }
   } catch {
     // переполнение или запрет localStorage не критичны
   }

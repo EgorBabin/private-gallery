@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig, loadEnv } from 'vite';
@@ -37,7 +38,17 @@ function escapeHtmlAttr(value) {
     .replace(/>/g, '&gt;');
 }
 
+function normalizeDefaultLanguage(raw) {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  return clean === 'en' ? 'en' : 'ru';
+}
+
 function resolveAppMeta(env) {
+  const defaultLanguage = normalizeDefaultLanguage(
+    env.VITE_DEFAULT_LANGUAGE || env.DEFAULT_LANGUAGE || '',
+  );
   const rawAppName = sanitizeMetaValue(
     env.VITE_APP_NAME || env.APP_NAME || env.VITE_NAME || '',
     80,
@@ -46,12 +57,15 @@ function resolveAppMeta(env) {
     env.VITE_APP_SHORT_NAME || env.APP_SHORT_NAME || '',
     32,
   );
-  const appName = rawAppName || 'Private Gallery';
+  const defaultName =
+    defaultLanguage === 'en' ? 'Private Gallery' : 'Приватная галерея';
+  const defaultShortName = defaultLanguage === 'en' ? 'Gallery' : 'Галерея';
+  const appName = rawAppName || defaultName;
   const shortName =
     rawShortName ||
     (rawAppName ? rawAppName.slice(0, 16).trim() : '') ||
-    'Gallery';
-  return { rawAppName, rawShortName, appName, shortName };
+    defaultShortName;
+  return { defaultLanguage, rawAppName, rawShortName, appName, shortName };
 }
 
 function buildUpdatedManifest(manifestPath, appName, shortName) {
@@ -81,7 +95,7 @@ function resolveSafeOgUrl(env) {
 }
 
 function appMetaPlugin(env, rootDir) {
-  const { appName, shortName } = resolveAppMeta(env);
+  const { defaultLanguage, appName, shortName } = resolveAppMeta(env);
   const escapedName = escapeHtmlAttr(appName);
   const safeOgUrl = resolveSafeOgUrl(env);
   const escapedOgUrl = safeOgUrl ? escapeHtmlAttr(safeOgUrl) : '';
@@ -102,9 +116,14 @@ function appMetaPlugin(env, rootDir) {
     transformIndexHtml: {
       order: 'pre',
       handler(html) {
-        let out = html.replace(/%VITE_APP_NAME%/g, escapedName);
+        let out = html
+          .replace(/%VITE_DEFAULT_LANGUAGE%/g, defaultLanguage)
+          .replace(/%VITE_APP_NAME%/g, () => escapedName);
         if (escapedOgUrl) {
-          out = out.replace(/%VITE_PROTOCOL%%VITE_DOMAIN%\//g, escapedOgUrl);
+          out = out.replace(
+            /%VITE_PROTOCOL%%VITE_DOMAIN%\//g,
+            () => escapedOgUrl,
+          );
         } else {
           out = out.replace(
             /^[ \t]*<meta\s+property="og:url"\s+content="%VITE_PROTOCOL%%VITE_DOMAIN%\/"\s*\/>\r?\n?/m,
@@ -131,7 +150,7 @@ function appMetaPlugin(env, rootDir) {
             'Content-Type',
             'application/manifest+json; charset=utf-8',
           );
-          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.setHeader('Cache-Control', 'no-cache');
           res.end(updated);
         } catch {
           next();
@@ -159,19 +178,94 @@ function appMetaPlugin(env, rootDir) {
   };
 }
 
+function collectPrecacheUrls(outDir) {
+  const urls = [];
+  if (fs.existsSync(path.join(outDir, 'index.html'))) {
+    urls.push('/index.html');
+  }
+  if (fs.existsSync(path.join(outDir, 'manifest.webmanifest'))) {
+    urls.push('/manifest.webmanifest');
+  }
+
+  const assetsDir = path.join(outDir, 'assets');
+  const assetUrls = [];
+  const walk = (dir, relPrefix) => {
+    if (!fs.existsSync(dir)) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(fullPath, relPath);
+      } else if (
+        entry.isFile() &&
+        (entry.name.endsWith('.js') || entry.name.endsWith('.css'))
+      ) {
+        assetUrls.push(`/assets/${relPath}`);
+      }
+    }
+  };
+  walk(assetsDir, '');
+  assetUrls.sort();
+  return [...urls, ...assetUrls];
+}
+
+const SW_BUILD_REV_RE = /\/\* (?:__PG_SW_BUILD_REV__|pg-sw-rev:[0-9a-f]+) \*\//;
+
+function swPrecachePlugin(rootDir) {
+  let resolvedOutDir = path.join(rootDir, 'dist');
+  let shouldWriteBundle = true;
+
+  return {
+    name: 'sw-precache-manifest',
+    configResolved(config) {
+      resolvedOutDir = path.resolve(config.root, config.build.outDir);
+      shouldWriteBundle = config.build?.write !== false;
+    },
+    closeBundle(error) {
+      if (error || !shouldWriteBundle) {
+        return;
+      }
+      if (!fs.existsSync(resolvedOutDir)) {
+        return;
+      }
+      const urls = collectPrecacheUrls(resolvedOutDir);
+      const manifestJson = `${JSON.stringify({ urls }, null, 2)}\n`;
+      const manifestPath = path.join(resolvedOutDir, 'sw-precache.json');
+      fs.writeFileSync(manifestPath, manifestJson, 'utf8');
+
+      const distSwPath = path.join(resolvedOutDir, 'sw.js');
+      if (fs.existsSync(distSwPath)) {
+        const buildRev = crypto
+          .createHash('sha256')
+          .update(manifestJson, 'utf8')
+          .digest('hex')
+          .slice(0, 16);
+        const revStamp = `/* pg-sw-rev:${buildRev} */`;
+        const swSource = fs.readFileSync(distSwPath, 'utf8');
+        const stamped = SW_BUILD_REV_RE.test(swSource)
+          ? swSource.replace(SW_BUILD_REV_RE, revStamp)
+          : `${revStamp}\n${swSource}`;
+        fs.writeFileSync(distSwPath, stamped, 'utf8');
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
   const rootDir = fileURLToPath(new URL('.', import.meta.url));
   const env = loadEnv(mode, rootDir, '');
-  const { rawAppName, rawShortName } = resolveAppMeta(env);
+  const { defaultLanguage, rawAppName, rawShortName } = resolveAppMeta(env);
 
   return {
     base: '/',
     define: {
       'import.meta.env.VITE_APP_NAME': JSON.stringify(rawAppName),
       'import.meta.env.VITE_APP_SHORT_NAME': JSON.stringify(rawShortName),
+      'import.meta.env.VITE_DEFAULT_LANGUAGE': JSON.stringify(defaultLanguage),
     },
-    plugins: [react(), appMetaPlugin(env, rootDir)],
+    plugins: [react(), appMetaPlugin(env, rootDir), swPrecachePlugin(rootDir)],
     resolve: {
       alias: {
         '@': fileURLToPath(new URL('./src', import.meta.url)),

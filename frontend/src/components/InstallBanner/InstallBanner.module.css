@@ -10,11 +10,6 @@
   pointer-events: none;
   font-size: 13px;
   line-height: 1.35;
-  transition: bottom 160ms ease;
-}
-
-.wrapAboveDock {
-  bottom: calc(68px + env(safe-area-inset-bottom, 0px));
 }
 
 .banner {
@@ -30,6 +25,18 @@
   background: rgba(16, 23, 34, 0.96);
   box-shadow: 0 12px 32px rgba(2, 6, 12, 0.52);
   color: var(--color-text-primary);
+  animation: install-banner-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes install-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .leadingIcon {
@@ -70,8 +77,8 @@
 }
 
 .installBtn {
-  height: 30px;
-  padding: 0 12px;
+  min-height: 36px;
+  padding: 6px 14px;
   border-radius: 999px;
   border: 1px solid rgba(95, 142, 255, 0.55);
   background: var(--accent-1-strong);
@@ -81,11 +88,17 @@
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: opacity 130ms ease;
+  transition:
+    opacity 130ms ease,
+    transform 100ms ease;
 }
 
 .installBtn:hover:not(:disabled) {
   opacity: 0.92;
+}
+
+.installBtn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .installBtn:disabled {
@@ -100,8 +113,10 @@
 }
 
 .dismissBtn {
-  width: 28px;
-  height: 28px;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
   border-radius: 999px;
   background: transparent;
   color: var(--color-text-secondary);
@@ -112,12 +127,17 @@
   cursor: pointer;
   transition:
     color 120ms ease,
-    background-color 120ms ease;
+    background-color 120ms ease,
+    transform 100ms ease;
 }
 
 .dismissBtn:hover {
   color: var(--color-text-primary);
   background: rgba(231, 237, 246, 0.08);
+}
+
+.dismissBtn:active {
+  transform: scale(0.94);
 }
 
 .closeIcon {
@@ -133,11 +153,11 @@
   }
 
   .lead {
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .sub {
-    font-size: 11px;
+    font-size: 12px;
   }
 }
 
@@ -145,5 +165,21 @@
   .dismissBtn {
     width: 36px;
     height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .banner {
+    animation: none;
+  }
+
+  .installBtn,
+  .dismissBtn {
+    transition: none;
+  }
+
+  .installBtn:active:not(:disabled),
+  .dismissBtn:active {
+    transform: none;
   }
 }

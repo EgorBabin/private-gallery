@@ -142,6 +142,9 @@ function tiffReader(buf, tiffStart, limit) {
     const le = order === 'II';
     const u16 = (pos) => (le ? buf.readUInt16LE(pos) : buf.readUInt16BE(pos));
     const u32 = (pos) => (le ? buf.readUInt32LE(pos) : buf.readUInt32BE(pos));
+    const i32 = (pos) => (le ? buf.readInt32LE(pos) : buf.readInt32BE(pos));
+    const f32 = (pos) => (le ? buf.readFloatLE(pos) : buf.readFloatBE(pos));
+    const f64 = (pos) => (le ? buf.readDoubleLE(pos) : buf.readDoubleBE(pos));
     const u64 = (pos) => {
         const val = le ? buf.readBigUInt64LE(pos) : buf.readBigUInt64BE(pos);
         return val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : null;
@@ -162,7 +165,18 @@ function tiffReader(buf, tiffStart, limit) {
             offset >= 0 &&
             size >= 0 &&
             tiffStart + offset + size <= limit;
-        return { u16, u32, u64, inside, magic, isBigTiff: true };
+        return {
+            le,
+            u16,
+            u32,
+            i32,
+            f32,
+            f64,
+            u64,
+            inside,
+            magic,
+            isBigTiff: true,
+        };
     }
     if (![42, 0x4f52, 0x524f, 0x5352, 0x5253, 0x55].includes(magic)) {
         return null;
@@ -172,7 +186,18 @@ function tiffReader(buf, tiffStart, limit) {
         offset >= 0 &&
         size >= 0 &&
         tiffStart + offset + size <= limit;
-    return { u16, u32, u64, inside, magic, isBigTiff: false };
+    return {
+        le,
+        u16,
+        u32,
+        i32,
+        f32,
+        f64,
+        u64,
+        inside,
+        magic,
+        isBigTiff: false,
+    };
 }
 
 /**
@@ -969,11 +994,15 @@ function readIsoBox(buf, pos, end) {
     };
 }
 
-function readUintBE(buf, pos, byteLen) {
+const ALLOWED_ILOC_FIELD_SIZES = new Set([0, 4, 8]);
+const MAX_ILOC_EXTENTS_PER_ITEM = 1024;
+
+function readUintBE(buf, pos, byteLen, limit = buf.length) {
     if (byteLen === 0) {
         return 0;
     }
-    if (pos + byteLen > buf.length) {
+    const maxEnd = Math.min(limit, buf.length);
+    if (pos < 0 || pos + byteLen > maxEnd) {
         return null;
     }
     if (byteLen === 4) {
@@ -1158,6 +1187,9 @@ function parseIsoIlocAndPlan(
     }
     const version = buf[start];
     if (version > 2) {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
         return;
     }
     if (version === 2 && start + 10 > end) {
@@ -1169,10 +1201,24 @@ function parseIsoIlocAndPlan(
     const indexSize =
         version === 1 || version === 2 ? buf[start + 5] & 0x0f : 0;
 
+    if (
+        !ALLOWED_ILOC_FIELD_SIZES.has(offsetSize) ||
+        !ALLOWED_ILOC_FIELD_SIZES.has(lengthSize) ||
+        !ALLOWED_ILOC_FIELD_SIZES.has(baseOffsetSize) ||
+        !ALLOWED_ILOC_FIELD_SIZES.has(indexSize)
+    ) {
+        if (state) {
+            state.unstrippedWarning = true;
+        }
+        return;
+    }
+
     let pos = start + 6;
     const itemCount =
         version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
     pos += version < 2 ? 2 : 4;
+
+    const extentEntrySize = indexSize + offsetSize + lengthSize;
 
     for (let i = 0; i < itemCount && pos < end; i += 1) {
         if (pos + (version < 2 ? 2 : 4) > end) {
@@ -1197,7 +1243,7 @@ function parseIsoIlocAndPlan(
         const dataRefIndex = buf.readUInt16BE(pos);
         pos += 2;
 
-        const baseOffset = readUintBE(buf, pos, baseOffsetSize);
+        const baseOffset = readUintBE(buf, pos, baseOffsetSize, end);
         if (baseOffset === null) {
             break;
         }
@@ -1209,25 +1255,64 @@ function parseIsoIlocAndPlan(
         const extentCount = buf.readUInt16BE(pos);
         pos += 2;
 
+        if (
+            extentCount > 0 &&
+            (extentEntrySize === 0 ||
+                extentCount > MAX_ILOC_EXTENTS_PER_ITEM ||
+                pos + extentCount * extentEntrySize > end)
+        ) {
+            if (state) {
+                state.unstrippedWarning = true;
+            }
+            break;
+        }
+
         const itemInfo = items.get(itemId) || null;
+        const isExif = Boolean(itemInfo && itemInfo.itemType === 'Exif');
+        const isXmp = Boolean(
+            itemInfo &&
+                ((itemInfo.itemType === 'mime' &&
+                    /xmp|rdf\+xml/i.test(itemInfo.contentType)) ||
+                    itemInfo.itemType === 'XMP ' ||
+                    itemInfo.itemType === 'xmp '),
+        );
+        const isMetadataItem = isExif || isXmp;
         const itemExtents = [];
         for (let e = 0; e < extentCount; e += 1) {
             if (indexSize > 0) {
+                if (pos + indexSize > end) {
+                    if (state) {
+                        state.unstrippedWarning = true;
+                    }
+                    return;
+                }
                 pos += indexSize;
             }
-            const extentOffset = readUintBE(buf, pos, offsetSize);
+            const extentOffset = readUintBE(buf, pos, offsetSize, end);
             if (extentOffset === null) {
+                if (isMetadataItem && state) {
+                    state.unstrippedWarning = true;
+                }
                 return;
             }
             pos += offsetSize;
 
-            const extentLength = readUintBE(buf, pos, lengthSize);
+            const extentLength = readUintBE(buf, pos, lengthSize, end);
             if (extentLength === null) {
+                if (isMetadataItem && state) {
+                    state.unstrippedWarning = true;
+                }
                 return;
             }
             pos += lengthSize;
 
-            if (!itemInfo || dataRefIndex !== 0 || extentLength <= 0) {
+            if (!isMetadataItem) {
+                continue;
+            }
+            if (dataRefIndex !== 0) {
+                if (state) {
+                    state.unstrippedWarning = true;
+                }
                 continue;
             }
             const base =
@@ -1237,28 +1322,34 @@ function parseIsoIlocAndPlan(
                       ? idatPayloadStart
                       : null;
             if (base === null) {
+                if (state) {
+                    state.unstrippedWarning = true;
+                }
+                continue;
+            }
+            if (lengthSize === 0 || extentLength <= 0) {
+                if (state) {
+                    state.unstrippedWarning = true;
+                }
                 continue;
             }
             const extStart = base + baseOffset + extentOffset;
             const extEnd = extStart + extentLength;
-            if (extStart < 0 || extEnd > buf.length) {
+            if (
+                !Number.isSafeInteger(extStart) ||
+                !Number.isSafeInteger(extEnd) ||
+                extStart < 0 ||
+                extEnd > buf.length
+            ) {
+                if (state) {
+                    state.unstrippedWarning = true;
+                }
                 continue;
             }
             itemExtents.push([extStart, extEnd]);
         }
 
-        if (!itemInfo || itemExtents.length === 0) {
-            continue;
-        }
-
-        const isExif = itemInfo.itemType === 'Exif';
-        const isXmp =
-            (itemInfo.itemType === 'mime' &&
-                /xmp|rdf\+xml/i.test(itemInfo.contentType)) ||
-            itemInfo.itemType === 'XMP ' ||
-            itemInfo.itemType === 'xmp ';
-
-        if (!isExif && !isXmp) {
+        if (!isMetadataItem || itemExtents.length === 0) {
             continue;
         }
 
@@ -1283,7 +1374,11 @@ function parseIsoIlocAndPlan(
                 (acc, [s, e]) => acc + (e - s),
                 0,
             );
-            if (totalLen <= MAX_TIFF_XMP_BYTES) {
+            if (totalLen > MAX_TIFF_XMP_BYTES) {
+                if (state) {
+                    state.unstrippedWarning = true;
+                }
+            } else {
                 const combined = Buffer.concat(
                     itemExtents.map(([s, e]) => buf.subarray(s, e)),
                 );
@@ -2295,4 +2390,1202 @@ export function stripLocation(input, optsOrExt = {}, maybeOpts = null) {
 export function hasLocation(input) {
     const result = stripLocation(input, { inPlace: false });
     return result.changed || Boolean(result.unstrippedWarning);
+}
+
+// --- Zero-deps извлечение GPS-координат (EXIF GPS IFD 0x8825 + XMP) ---
+
+const GPS_LAT_REF_TAG = 0x0001;
+const GPS_LAT_TAG = 0x0002;
+const GPS_LON_REF_TAG = 0x0003;
+const GPS_LON_TAG = 0x0004;
+
+function normalizeExtractedCoords(rawLat, rawLon) {
+    const lat = Number(rawLat);
+    const lon = Number(rawLon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return null;
+    }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        return null;
+    }
+    // Отбрасываем Null Island (0, 0) — типовой мусор камер без GPS-фикса
+    if (Math.abs(lat) < 1e-6 && Math.abs(lon) < 1e-6) {
+        return null;
+    }
+    const roundedLat = Math.round(lat * 1e6) / 1e6;
+    const roundedLon = Math.round(lon * 1e6) / 1e6;
+    return {
+        latitude: Object.is(roundedLat, -0) ? 0 : roundedLat,
+        longitude: Object.is(roundedLon, -0) ? 0 : roundedLon,
+    };
+}
+
+function readGpsAsciiRef(buf, tiffStart, entry, reader, type, valueCount) {
+    if (type !== 2 && type !== 1 && type !== 7) {
+        return null;
+    }
+    if (valueCount === null || valueCount === 0 || valueCount > 32) {
+        return null;
+    }
+    const inlineCap = reader.isBigTiff ? 8 : 4;
+    const valuePosDelta = reader.isBigTiff ? 12 : 8;
+    let slice;
+    if (valueCount <= inlineCap) {
+        slice = buf.subarray(
+            entry + valuePosDelta,
+            entry + valuePosDelta + valueCount,
+        );
+    } else {
+        const valueOffset = reader.isBigTiff
+            ? reader.u64(entry + valuePosDelta)
+            : reader.u32(entry + valuePosDelta);
+        if (!reader.inside(valueOffset, valueCount)) {
+            return null;
+        }
+        slice = buf.subarray(
+            tiffStart + valueOffset,
+            tiffStart + valueOffset + valueCount,
+        );
+    }
+    const nul = slice.indexOf(0);
+    const clean = (nul >= 0 ? slice.subarray(0, nul) : slice)
+        .toString('latin1')
+        .trim()
+        .toUpperCase();
+    return clean ? clean[0] : null;
+}
+
+function readGpsDmsNumbers(buf, tiffStart, entry, reader, type, valueCount) {
+    const typeSize = TYPE_SIZES[type];
+    if (!typeSize || valueCount === null || valueCount < 1 || valueCount > 3) {
+        return null;
+    }
+    const totalBytes = typeSize * valueCount;
+    const inlineCap = reader.isBigTiff ? 8 : 4;
+    const valuePosDelta = reader.isBigTiff ? 12 : 8;
+
+    let dataPos;
+    if (totalBytes <= inlineCap) {
+        dataPos = entry + valuePosDelta;
+    } else {
+        const valueOffset = reader.isBigTiff
+            ? reader.u64(entry + valuePosDelta)
+            : reader.u32(entry + valuePosDelta);
+        if (!reader.inside(valueOffset, totalBytes)) {
+            return null;
+        }
+        dataPos = tiffStart + valueOffset;
+    }
+
+    const nums = [];
+    for (let i = 0; i < valueCount; i += 1) {
+        const p = dataPos + i * typeSize;
+        if (type === 5) {
+            const num = reader.u32(p);
+            const den = reader.u32(p + 4);
+            if (den === 0) {
+                return null;
+            }
+            nums.push(num / den);
+        } else if (type === 10) {
+            const num = reader.i32(p);
+            const den = reader.i32(p + 4);
+            if (den === 0) {
+                return null;
+            }
+            nums.push(num / den);
+        } else if (type === 11) {
+            nums.push(reader.f32(p));
+        } else if (type === 12) {
+            nums.push(reader.f64(p));
+        } else {
+            return null;
+        }
+    }
+
+    if (nums.some((n) => !Number.isFinite(n))) {
+        return null;
+    }
+    if (nums.length === 1) {
+        return nums[0];
+    }
+    const deg = nums[0];
+    const min = nums[1] ?? 0;
+    const sec = nums[2] ?? 0;
+    if (min < 0 || min > 60 || sec < 0 || sec > 60) {
+        return null;
+    }
+    const sign = deg < 0 || Object.is(deg, -0) ? -1 : 1;
+    return sign * (Math.abs(deg) + min / 60 + sec / 3600);
+}
+
+function extractGpsFromIfd(buf, tiffStart, limit, reader, gpsOffset) {
+    const { u16, u32, u64, inside, isBigTiff } = reader;
+    const countSize = isBigTiff ? 8 : 2;
+    const entrySize = isBigTiff ? 20 : 12;
+
+    if (!inside(gpsOffset, countSize)) {
+        return null;
+    }
+    const count = isBigTiff
+        ? u64(tiffStart + gpsOffset)
+        : u16(tiffStart + gpsOffset);
+    if (
+        count === null ||
+        count === 0 ||
+        count > MAX_GPS_IFD_ENTRIES ||
+        !inside(gpsOffset, countSize + count * entrySize)
+    ) {
+        return null;
+    }
+
+    let latRef = null;
+    let lonRef = null;
+    let latVal = null;
+    let lonVal = null;
+
+    for (let i = 0; i < count; i += 1) {
+        const entry = tiffStart + gpsOffset + countSize + i * entrySize;
+        const tag = u16(entry);
+        const type = u16(entry + 2);
+        const valueCount = isBigTiff ? u64(entry + 4) : u32(entry + 4);
+
+        if (tag === GPS_LAT_REF_TAG) {
+            latRef = readGpsAsciiRef(
+                buf,
+                tiffStart,
+                entry,
+                reader,
+                type,
+                valueCount,
+            );
+        } else if (tag === GPS_LON_REF_TAG) {
+            lonRef = readGpsAsciiRef(
+                buf,
+                tiffStart,
+                entry,
+                reader,
+                type,
+                valueCount,
+            );
+        } else if (tag === GPS_LAT_TAG) {
+            latVal = readGpsDmsNumbers(
+                buf,
+                tiffStart,
+                entry,
+                reader,
+                type,
+                valueCount,
+            );
+        } else if (tag === GPS_LON_TAG) {
+            lonVal = readGpsDmsNumbers(
+                buf,
+                tiffStart,
+                entry,
+                reader,
+                type,
+                valueCount,
+            );
+        }
+    }
+
+    if (latVal === null || lonVal === null) {
+        return null;
+    }
+
+    // Применяем знак полушария; невалидный Ref (или отсутствующий при неотрицательном значении) отклоняем
+    if (latRef !== null) {
+        if (latRef !== 'N' && latRef !== 'S') {
+            return null;
+        }
+        latVal = latRef === 'S' ? -Math.abs(latVal) : Math.abs(latVal);
+    } else if (latVal >= 0) {
+        return null;
+    }
+
+    if (lonRef !== null) {
+        if (lonRef !== 'E' && lonRef !== 'W') {
+            return null;
+        }
+        lonVal = lonRef === 'W' ? -Math.abs(lonVal) : Math.abs(lonVal);
+    } else if (lonVal >= 0) {
+        return null;
+    }
+
+    return normalizeExtractedCoords(latVal, lonVal);
+}
+
+function extractGpsFromTiff(buf, tiffStart, limit) {
+    const reader = tiffReader(buf, tiffStart, limit);
+    if (!reader) {
+        return null;
+    }
+    const { u16, u32, u64, inside, isBigTiff } = reader;
+    const countSize = isBigTiff ? 8 : 2;
+    const entrySize = isBigTiff ? 20 : 12;
+    const offsetFieldSize = isBigTiff ? 8 : 4;
+    const valuePosDelta = isBigTiff ? 12 : 8;
+    const inlineCap = isBigTiff ? 8 : 4;
+
+    const visited = new Set();
+    let xmpFallback = null;
+
+    const scanIfdChain = (startOffset, depth) => {
+        let ifdOffset = startOffset;
+        let chainSteps = 0;
+
+        while (
+            ifdOffset !== null &&
+            ifdOffset > 0 &&
+            depth <= 4 &&
+            chainSteps < MAX_IFD_CHAIN
+        ) {
+            if (visited.has(ifdOffset) || !inside(ifdOffset, countSize)) {
+                break;
+            }
+            visited.add(ifdOffset);
+            chainSteps += 1;
+
+            const count = isBigTiff
+                ? u64(tiffStart + ifdOffset)
+                : u16(tiffStart + ifdOffset);
+            if (
+                count === null ||
+                count === 0 ||
+                count > 1000 ||
+                !inside(ifdOffset, countSize + count * entrySize)
+            ) {
+                break;
+            }
+
+            for (let i = 0; i < count; i += 1) {
+                const entry = tiffStart + ifdOffset + countSize + i * entrySize;
+                const tag = u16(entry);
+                const type = u16(entry + 2);
+                const valueCount = isBigTiff ? u64(entry + 4) : u32(entry + 4);
+                if (valueCount === null) {
+                    continue;
+                }
+
+                if (tag === GPS_IFD_TAG && valueCount === 1) {
+                    const validPtrType = isBigTiff
+                        ? type === 4 ||
+                          type === 13 ||
+                          type === 16 ||
+                          type === 18
+                        : type === 4 || type === 13;
+                    if (!validPtrType) {
+                        continue;
+                    }
+                    const gpsOffset = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    if (gpsOffset && gpsOffset > 0) {
+                        const coords = extractGpsFromIfd(
+                            buf,
+                            tiffStart,
+                            limit,
+                            reader,
+                            gpsOffset,
+                        );
+                        if (coords) {
+                            return coords;
+                        }
+                    }
+                } else if (
+                    tag === SUB_IFD_TAG &&
+                    valueCount > 0 &&
+                    valueCount <= 32
+                ) {
+                    const isPtr = isBigTiff
+                        ? type === 4 ||
+                          type === 13 ||
+                          type === 16 ||
+                          type === 18
+                        : type === 4 || type === 13;
+                    if (!isPtr) {
+                        continue;
+                    }
+                    const ptrSize = type === 16 || type === 18 ? 8 : 4;
+                    if (valueCount === 1) {
+                        const subOff =
+                            ptrSize === 8
+                                ? u64(entry + valuePosDelta)
+                                : u32(entry + valuePosDelta);
+                        const found = scanIfdChain(subOff, depth + 1);
+                        if (found) {
+                            return found;
+                        }
+                    } else {
+                        const listOffset = isBigTiff
+                            ? u64(entry + valuePosDelta)
+                            : u32(entry + valuePosDelta);
+                        if (inside(listOffset, valueCount * ptrSize)) {
+                            for (let j = 0; j < valueCount; j += 1) {
+                                const itemPos =
+                                    tiffStart + listOffset + j * ptrSize;
+                                const subOff =
+                                    ptrSize === 8 ? u64(itemPos) : u32(itemPos);
+                                const found = scanIfdChain(subOff, depth + 1);
+                                if (found) {
+                                    return found;
+                                }
+                            }
+                        }
+                    }
+                } else if (
+                    tag === EXIF_IFD_TAG &&
+                    valueCount === 1 &&
+                    depth === 0
+                ) {
+                    const exifOff = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    const found = scanIfdChain(exifOff, depth + 1);
+                    if (found) {
+                        return found;
+                    }
+                } else if (
+                    !xmpFallback &&
+                    tag === XMP_TIFF_TAG &&
+                    (type === 1 || type === 2 || type === 7) &&
+                    valueCount > inlineCap &&
+                    valueCount <= MAX_TIFF_XMP_BYTES
+                ) {
+                    const valueOffset = isBigTiff
+                        ? u64(entry + valuePosDelta)
+                        : u32(entry + valuePosDelta);
+                    if (inside(valueOffset, valueCount)) {
+                        const xmpText = buf.toString(
+                            'utf8',
+                            tiffStart + valueOffset,
+                            tiffStart + valueOffset + valueCount,
+                        );
+                        xmpFallback = extractGpsFromXmpText(xmpText);
+                    }
+                }
+            }
+
+            const nextPtrPos = ifdOffset + countSize + count * entrySize;
+            if (!inside(nextPtrPos, offsetFieldSize)) {
+                break;
+            }
+            ifdOffset = isBigTiff
+                ? u64(tiffStart + nextPtrPos)
+                : u32(tiffStart + nextPtrPos);
+        }
+        return null;
+    };
+
+    const firstIfd = isBigTiff ? u64(tiffStart + 8) : u32(tiffStart + 4);
+    return scanIfdChain(firstIfd, 0) || xmpFallback;
+}
+
+function parseXmpCoordinateValue(rawValue, rawRef, isLat) {
+    if (typeof rawValue !== 'string') {
+        return null;
+    }
+    const text = rawValue.trim();
+    if (!text) {
+        return null;
+    }
+
+    const posLetters = isLat ? 'N' : 'E';
+    const negLetters = isLat ? 'S' : 'W';
+    const validRefs = isLat ? new Set(['N', 'S']) : new Set(['E', 'W']);
+
+    let body = text;
+    let hemi = null;
+    const lastChar = body[body.length - 1].toUpperCase();
+    if (validRefs.has(lastChar)) {
+        hemi = lastChar;
+        body = body.slice(0, -1).trim();
+    } else if (typeof rawRef === 'string' && rawRef.trim()) {
+        const refChar = rawRef.trim()[0].toUpperCase();
+        if (validRefs.has(refChar)) {
+            hemi = refChar;
+        }
+    }
+
+    let numeric = null;
+    const dmsMatch = body.match(
+        /^([+-]?\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)$/,
+    );
+    if (dmsMatch) {
+        const deg = Number(dmsMatch[1]);
+        const min = Number(dmsMatch[2]);
+        const sec = Number(dmsMatch[3]);
+        if (
+            Number.isFinite(deg) &&
+            Number.isFinite(min) &&
+            Number.isFinite(sec) &&
+            min >= 0 &&
+            min <= 60 &&
+            sec >= 0 &&
+            sec <= 60
+        ) {
+            const sign =
+                dmsMatch[1].startsWith('-') || deg < 0 || Object.is(deg, -0)
+                    ? -1
+                    : 1;
+            numeric = sign * (Math.abs(deg) + min / 60 + sec / 3600);
+        }
+    } else {
+        const dmMatch = body.match(
+            /^([+-]?\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)$/,
+        );
+        if (dmMatch) {
+            const deg = Number(dmMatch[1]);
+            const min = Number(dmMatch[2]);
+            if (
+                Number.isFinite(deg) &&
+                Number.isFinite(min) &&
+                min >= 0 &&
+                min <= 60
+            ) {
+                const sign =
+                    dmMatch[1].startsWith('-') || deg < 0 || Object.is(deg, -0)
+                        ? -1
+                        : 1;
+                numeric = sign * (Math.abs(deg) + min / 60);
+            }
+        } else if (/^[+-]?\d+(?:\.\d+)?$/.test(body)) {
+            const val = Number(body);
+            if (Number.isFinite(val)) {
+                numeric = val;
+            }
+        }
+    }
+
+    if (numeric === null || !Number.isFinite(numeric)) {
+        return null;
+    }
+    if (hemi === negLetters) {
+        return -Math.abs(numeric);
+    }
+    if (hemi === posLetters) {
+        return Math.abs(numeric);
+    }
+    return numeric;
+}
+
+function readXmpField(xml, localName) {
+    const attrRe = new RegExp(
+        `(?:^|[ \\t\\r\\n])(?:[A-Za-z_][\\w.-]*:)?${localName}[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:"([^"]+)"|'([^']+)')`,
+    );
+    const attrMatch = attrRe.exec(xml);
+    if (attrMatch) {
+        return attrMatch[1] ?? attrMatch[2] ?? null;
+    }
+    const elemRe = new RegExp(
+        `<(?:[A-Za-z_][\\w.-]*:)?${localName}(?=[ \\t\\r\\n>])[^>]*>([^<]+)<\\/(?:[A-Za-z_][\\w.-]*:)?${localName}[ \\t\\r\\n]*>`,
+    );
+    const elemMatch = elemRe.exec(xml);
+    if (elemMatch) {
+        return elemMatch[1] ?? null;
+    }
+    return null;
+}
+
+function extractGpsFromXmpText(text) {
+    if (!text || !/gpslatitude|gpslongitude/i.test(text)) {
+        return null;
+    }
+    const rawLat =
+        readXmpField(text, 'GPSLatitude') || readXmpField(text, 'GpsLatitude');
+    const rawLon =
+        readXmpField(text, 'GPSLongitude') ||
+        readXmpField(text, 'GpsLongitude');
+    if (!rawLat || !rawLon) {
+        return null;
+    }
+    const rawLatRef = readXmpField(text, 'GPSLatitudeRef');
+    const rawLonRef = readXmpField(text, 'GPSLongitudeRef');
+    const lat = parseXmpCoordinateValue(rawLat, rawLatRef, true);
+    const lon = parseXmpCoordinateValue(rawLon, rawLonRef, false);
+    if (lat === null || lon === null) {
+        return null;
+    }
+    return normalizeExtractedCoords(lat, lon);
+}
+
+function extractGpsFromIsoExifPayload(buf, start, end) {
+    if (end - start < 8) {
+        return null;
+    }
+    const tiffHeaderOffset = buf.readUInt32BE(start);
+    const tiffStart = start + 4 + tiffHeaderOffset;
+    if (tiffStart + 8 <= end) {
+        const res = extractGpsFromTiff(buf, tiffStart, end);
+        if (res) {
+            return res;
+        }
+    }
+    return extractGpsFromTiff(buf, start, end);
+}
+
+function extractGpsFromIsoIloc(buf, start, end, items, idatPayloadStart) {
+    if (start + 8 > end) {
+        return null;
+    }
+    const version = buf[start];
+    if (version > 2) {
+        return null;
+    }
+    if (version === 2 && start + 10 > end) {
+        return null;
+    }
+    const offsetSize = (buf[start + 4] >> 4) & 0x0f;
+    const lengthSize = buf[start + 4] & 0x0f;
+    const baseOffsetSize = (buf[start + 5] >> 4) & 0x0f;
+    const indexSize =
+        version === 1 || version === 2 ? buf[start + 5] & 0x0f : 0;
+
+    if (
+        !ALLOWED_ILOC_FIELD_SIZES.has(offsetSize) ||
+        !ALLOWED_ILOC_FIELD_SIZES.has(lengthSize) ||
+        !ALLOWED_ILOC_FIELD_SIZES.has(baseOffsetSize) ||
+        !ALLOWED_ILOC_FIELD_SIZES.has(indexSize)
+    ) {
+        return null;
+    }
+
+    let pos = start + 6;
+    const itemCount =
+        version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
+    pos += version < 2 ? 2 : 4;
+
+    const extentEntrySize = indexSize + offsetSize + lengthSize;
+    let xmpFallback = null;
+
+    for (let i = 0; i < itemCount && pos < end; i += 1) {
+        if (pos + (version < 2 ? 2 : 4) > end) {
+            break;
+        }
+        const itemId =
+            version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
+        pos += version < 2 ? 2 : 4;
+
+        let constructionMethod = 0;
+        if (version === 1 || version === 2) {
+            if (pos + 2 > end) {
+                break;
+            }
+            constructionMethod = buf.readUInt16BE(pos) & 0x0f;
+            pos += 2;
+        }
+
+        if (pos + 2 > end) {
+            break;
+        }
+        const dataRefIndex = buf.readUInt16BE(pos);
+        pos += 2;
+
+        const baseOffset = readUintBE(buf, pos, baseOffsetSize, end);
+        if (baseOffset === null) {
+            break;
+        }
+        pos += baseOffsetSize;
+
+        if (pos + 2 > end) {
+            break;
+        }
+        const extentCount = buf.readUInt16BE(pos);
+        pos += 2;
+
+        if (
+            extentCount > 0 &&
+            (extentEntrySize === 0 ||
+                extentCount > MAX_ILOC_EXTENTS_PER_ITEM ||
+                pos + extentCount * extentEntrySize > end)
+        ) {
+            break;
+        }
+
+        const itemInfo = items.get(itemId) || null;
+        const itemExtents = [];
+        for (let e = 0; e < extentCount; e += 1) {
+            if (indexSize > 0) {
+                if (pos + indexSize > end) {
+                    return xmpFallback;
+                }
+                pos += indexSize;
+            }
+            const extentOffset = readUintBE(buf, pos, offsetSize, end);
+            if (extentOffset === null) {
+                return xmpFallback;
+            }
+            pos += offsetSize;
+
+            const extentLength = readUintBE(buf, pos, lengthSize, end);
+            if (extentLength === null) {
+                return xmpFallback;
+            }
+            pos += lengthSize;
+
+            if (!itemInfo || dataRefIndex !== 0 || extentLength <= 0) {
+                continue;
+            }
+            const base =
+                constructionMethod === 0
+                    ? 0
+                    : constructionMethod === 1 && idatPayloadStart !== null
+                      ? idatPayloadStart
+                      : null;
+            if (base === null) {
+                continue;
+            }
+            const extStart = base + baseOffset + extentOffset;
+            const extEnd = extStart + extentLength;
+            if (extStart < 0 || extEnd > buf.length) {
+                continue;
+            }
+            itemExtents.push([extStart, extEnd]);
+        }
+
+        if (!itemInfo || itemExtents.length === 0) {
+            continue;
+        }
+
+        const isExif = itemInfo.itemType === 'Exif';
+        const isXmp =
+            (itemInfo.itemType === 'mime' &&
+                /xmp|rdf\+xml/i.test(itemInfo.contentType)) ||
+            itemInfo.itemType === 'XMP ' ||
+            itemInfo.itemType === 'xmp ';
+
+        if (!isExif && !isXmp) {
+            continue;
+        }
+
+        if (itemExtents.length === 1) {
+            const [extStart, extEnd] = itemExtents[0];
+            if (isExif) {
+                const coords = extractGpsFromIsoExifPayload(
+                    buf,
+                    extStart,
+                    extEnd,
+                );
+                if (coords) {
+                    return coords;
+                }
+            } else if (!xmpFallback) {
+                xmpFallback = extractGpsFromXmpText(
+                    buf.toString('utf8', extStart, extEnd),
+                );
+            }
+        } else {
+            const totalLen = itemExtents.reduce(
+                (acc, [s, e]) => acc + (e - s),
+                0,
+            );
+            if (totalLen <= MAX_TIFF_XMP_BYTES) {
+                const combined = Buffer.concat(
+                    itemExtents.map(([s, e]) => buf.subarray(s, e)),
+                );
+                if (isExif) {
+                    const coords = extractGpsFromIsoExifPayload(
+                        combined,
+                        0,
+                        combined.length,
+                    );
+                    if (coords) {
+                        return coords;
+                    }
+                } else if (!xmpFallback) {
+                    xmpFallback = extractGpsFromXmpText(
+                        combined.toString('utf8'),
+                    );
+                }
+            }
+        }
+    }
+
+    return xmpFallback;
+}
+
+function extractGpsFromCr3(buf) {
+    let from = 0;
+    for (;;) {
+        const at = buf.indexOf('CMT4', from, 'latin1');
+        if (at < 4) {
+            break;
+        }
+        from = at + 4;
+        const boxStart = at - 4;
+        const boxSize = buf.readUInt32BE(boxStart);
+        const boxEnd = boxStart + boxSize;
+        if (boxSize < 16 || boxEnd > buf.length) {
+            continue;
+        }
+        const tiffStart = at + 4;
+        const reader = tiffReader(buf, tiffStart, boxEnd);
+        if (!reader) {
+            continue;
+        }
+        const ifd0Offset = reader.isBigTiff
+            ? reader.u64(tiffStart + 8)
+            : reader.u32(tiffStart + 4);
+        if (ifd0Offset && ifd0Offset > 0) {
+            const coords = extractGpsFromIfd(
+                buf,
+                tiffStart,
+                boxEnd,
+                reader,
+                ifd0Offset,
+            );
+            if (coords) {
+                return coords;
+            }
+        }
+    }
+    return null;
+}
+
+function extractGpsFromIsoBmff(buf) {
+    if (!isIsoBmff(buf)) {
+        return null;
+    }
+    const cr3Coords = extractGpsFromCr3(buf);
+    if (cr3Coords) {
+        return cr3Coords;
+    }
+
+    let xmpFallback = null;
+
+    const walkMeta = (metaStart, metaEnd) => {
+        if (metaStart + 4 > metaEnd) {
+            return null;
+        }
+        let items = new Map();
+        let idatPayloadStart = null;
+        const ilocBoxes = [];
+
+        let pos = buf.readUInt32BE(metaStart) === 0 ? metaStart + 4 : metaStart;
+        while (pos < metaEnd) {
+            const box = readIsoBox(buf, pos, metaEnd);
+            if (!box) {
+                break;
+            }
+            pos = box.end;
+
+            if (box.type === 'iinf') {
+                items = parseIsoIinf(buf, box.payloadStart, box.end);
+            } else if (box.type === 'idat') {
+                idatPayloadStart = box.payloadStart;
+            } else if (box.type === 'iloc') {
+                ilocBoxes.push(box);
+            } else if (box.type === 'Exif') {
+                const coords = extractGpsFromIsoExifPayload(
+                    buf,
+                    box.payloadStart,
+                    box.end,
+                );
+                if (coords) {
+                    return coords;
+                }
+            } else if (
+                !xmpFallback &&
+                box.type === 'uuid' &&
+                box.end - box.payloadStart > 16 &&
+                buf
+                    .subarray(box.payloadStart, box.payloadStart + 16)
+                    .equals(ADOBE_XMP_UUID)
+            ) {
+                xmpFallback = extractGpsFromXmpText(
+                    buf.toString('utf8', box.payloadStart + 16, box.end),
+                );
+            }
+        }
+
+        for (const iloc of ilocBoxes) {
+            const coords = extractGpsFromIsoIloc(
+                buf,
+                iloc.payloadStart,
+                iloc.end,
+                items,
+                idatPayloadStart,
+            );
+            if (coords) {
+                return coords;
+            }
+        }
+        return null;
+    };
+
+    let pos = 0;
+    while (pos < buf.length) {
+        const box = readIsoBox(buf, pos, buf.length);
+        if (!box) {
+            break;
+        }
+        pos = box.end;
+        if (box.type === 'meta') {
+            const coords = walkMeta(box.payloadStart, box.end);
+            if (coords) {
+                return coords;
+            }
+        } else if (box.type === 'Exif') {
+            const coords = extractGpsFromIsoExifPayload(
+                buf,
+                box.payloadStart,
+                box.end,
+            );
+            if (coords) {
+                return coords;
+            }
+        } else if (
+            !xmpFallback &&
+            box.type === 'uuid' &&
+            box.end - box.payloadStart > 16 &&
+            buf
+                .subarray(box.payloadStart, box.payloadStart + 16)
+                .equals(ADOBE_XMP_UUID)
+        ) {
+            xmpFallback = extractGpsFromXmpText(
+                buf.toString('utf8', box.payloadStart + 16, box.end),
+            );
+        } else if (!xmpFallback && box.type === 'mdat') {
+            const open = buf.indexOf('<x:xmpmeta', box.payloadStart, 'latin1');
+            if (open >= 0 && open < box.end) {
+                const close = buf.indexOf('</x:xmpmeta>', open, 'latin1');
+                if (close >= 0 && close < box.end) {
+                    xmpFallback = extractGpsFromXmpText(
+                        buf.toString('utf8', open, close + 12),
+                    );
+                }
+            }
+        }
+    }
+
+    return xmpFallback;
+}
+
+function extractGpsFromJpeg(buf) {
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+        return null;
+    }
+    let pos = 2;
+    let xmpFallback = null;
+    while (pos + 2 <= buf.length) {
+        if (buf[pos] !== 0xff) {
+            break;
+        }
+        const marker = buf[pos + 1];
+        if (marker === 0xff) {
+            pos += 1;
+            continue;
+        }
+        if (marker === 0xda || marker === 0xd9) {
+            break;
+        }
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+            pos += 2;
+            continue;
+        }
+        if (pos + 4 > buf.length) {
+            break;
+        }
+        const length = buf.readUInt16BE(pos + 2);
+        const end = pos + 2 + length;
+        if (length < 2 || end > buf.length) {
+            break;
+        }
+        const dataStart = pos + 4;
+        if (marker === 0xe1) {
+            if (
+                end - dataStart >= EXIF_HEADER.length + 8 &&
+                buf
+                    .subarray(dataStart, dataStart + EXIF_HEADER.length)
+                    .equals(EXIF_HEADER)
+            ) {
+                const coords = extractGpsFromTiff(
+                    buf,
+                    dataStart + EXIF_HEADER.length,
+                    end,
+                );
+                if (coords) {
+                    return coords;
+                }
+            } else if (
+                !xmpFallback &&
+                end - dataStart > XMP_HEADER.length &&
+                buf
+                    .subarray(dataStart, dataStart + XMP_HEADER.length)
+                    .equals(XMP_HEADER)
+            ) {
+                xmpFallback = extractGpsFromXmpText(
+                    buf.toString('utf8', dataStart + XMP_HEADER.length, end),
+                );
+            }
+        }
+        pos = end;
+    }
+    return xmpFallback;
+}
+
+function extractGpsFromWebp(buf) {
+    if (
+        buf.length < 12 ||
+        buf.toString('latin1', 0, 4) !== 'RIFF' ||
+        buf.toString('latin1', 8, 12) !== 'WEBP'
+    ) {
+        return null;
+    }
+    let pos = 12;
+    let xmpFallback = null;
+    while (pos + 8 <= buf.length) {
+        const type = buf.toString('latin1', pos, pos + 4);
+        const chunkSize = buf.readUInt32LE(pos + 4);
+        const dataStart = pos + 8;
+        const dataEnd = dataStart + chunkSize;
+        if (dataEnd > buf.length) {
+            break;
+        }
+        if (type === 'EXIF') {
+            const rawCoords = extractGpsFromTiff(buf, dataStart, dataEnd);
+            if (rawCoords) {
+                return rawCoords;
+            }
+            if (
+                chunkSize >= EXIF_HEADER.length + 8 &&
+                buf
+                    .subarray(dataStart, dataStart + EXIF_HEADER.length)
+                    .equals(EXIF_HEADER)
+            ) {
+                const prefixed = extractGpsFromTiff(
+                    buf,
+                    dataStart + EXIF_HEADER.length,
+                    dataEnd,
+                );
+                if (prefixed) {
+                    return prefixed;
+                }
+            }
+        } else if (!xmpFallback && type === 'XMP ') {
+            xmpFallback = extractGpsFromXmpText(
+                buf.toString('utf8', dataStart, dataEnd),
+            );
+        }
+        pos = dataEnd + (chunkSize & 1);
+    }
+    return xmpFallback;
+}
+
+function extractGpsFromPng(buf) {
+    if (buf.length < 20 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+        return null;
+    }
+    let pos = 8;
+    let xmpFallback = null;
+    while (pos + 12 <= buf.length) {
+        const length = buf.readUInt32BE(pos);
+        const type = buf.toString('latin1', pos + 4, pos + 8);
+        const dataStart = pos + 8;
+        const dataEnd = dataStart + length;
+        const chunkEnd = dataEnd + 4;
+        if (chunkEnd > buf.length) {
+            break;
+        }
+        if (type === 'eXIf') {
+            const tiffStart =
+                dataStart + EXIF_HEADER.length <= dataEnd &&
+                buf
+                    .subarray(dataStart, dataStart + EXIF_HEADER.length)
+                    .equals(EXIF_HEADER)
+                    ? dataStart + EXIF_HEADER.length
+                    : dataStart;
+            const coords = extractGpsFromTiff(buf, tiffStart, dataEnd);
+            if (coords) {
+                return coords;
+            }
+        } else if (!xmpFallback && type === 'iTXt') {
+            const nul1 = buf.indexOf(0, dataStart);
+            if (nul1 > dataStart && nul1 + 3 <= dataEnd) {
+                const keyword = buf.toString('latin1', dataStart, nul1);
+                if (keyword === 'XML:com.adobe.xmp') {
+                    const compressionFlag = buf[nul1 + 1];
+                    const compressionMethod = buf[nul1 + 2];
+                    const nul2 = buf.indexOf(0, nul1 + 3);
+                    const nul3 =
+                        nul2 >= 0 && nul2 < dataEnd
+                            ? buf.indexOf(0, nul2 + 1)
+                            : -1;
+                    const textStart = nul3 >= 0 ? nul3 + 1 : -1;
+                    if (textStart > 0 && textStart < dataEnd) {
+                        if (compressionFlag === 0) {
+                            xmpFallback = extractGpsFromXmpText(
+                                buf.toString('utf8', textStart, dataEnd),
+                            );
+                        } else if (
+                            compressionFlag === 1 &&
+                            compressionMethod === 0
+                        ) {
+                            const inflated = inflatePngPayloadSafe(
+                                buf.subarray(textStart, dataEnd),
+                            );
+                            if (inflated) {
+                                xmpFallback = extractGpsFromXmpText(
+                                    inflated.toString('utf8'),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!xmpFallback && type === 'tEXt') {
+            const nul = buf.indexOf(0, dataStart);
+            if (nul > dataStart && nul + 1 < dataEnd) {
+                const keyword = buf.toString('latin1', dataStart, nul);
+                if (keyword === 'XML:com.adobe.xmp') {
+                    xmpFallback = extractGpsFromXmpText(
+                        buf.toString('utf8', nul + 1, dataEnd),
+                    );
+                }
+            }
+        } else if (!xmpFallback && type === 'zTXt') {
+            const nul = buf.indexOf(0, dataStart);
+            if (nul > dataStart && nul + 2 <= dataEnd) {
+                const keyword = buf.toString('latin1', dataStart, nul);
+                const method = buf[nul + 1];
+                if (keyword === 'XML:com.adobe.xmp' && method === 0) {
+                    const inflated = inflatePngPayloadSafe(
+                        buf.subarray(nul + 2, dataEnd),
+                    );
+                    if (inflated) {
+                        xmpFallback = extractGpsFromXmpText(
+                            inflated.toString('utf8'),
+                        );
+                    }
+                }
+            }
+        }
+        if (type === 'IEND') {
+            break;
+        }
+        pos = chunkEnd;
+    }
+    return xmpFallback;
+}
+
+/**
+ * Безопасный zero-deps парсер GPS-координат (EXIF GPS IFD 0x8825 и XMP)
+ * из JPEG, TIFF/BigTIFF/RAW (вкл. CR3 CMT4, RAF, MRW), WebP, PNG, HEIC/HEIF/AVIF.
+ * Никогда не бросает исключений; отбрасывает невалидные координаты и Null Island (0, 0).
+ * @param {Buffer|Uint8Array} input
+ * @returns {{ latitude: number, longitude: number } | null}
+ */
+export function extractLocation(input) {
+    try {
+        if (
+            !input ||
+            !(Buffer.isBuffer(input) || input instanceof Uint8Array)
+        ) {
+            return null;
+        }
+        const buf = Buffer.isBuffer(input)
+            ? input
+            : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+        if (buf.length < 16) {
+            return null;
+        }
+
+        // 1. PNG (eXIf + XMP iTXt/tEXt/zTXt)
+        if (buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+            return extractGpsFromPng(buf);
+        }
+
+        // 2. Прямой TIFF / BigTIFF / RAW (DNG, ARW, NEF, CR2, ORF, RW2, PEF, sharp metadata.exif)
+        const directTiff = extractGpsFromTiff(buf, 0, buf.length);
+        if (directTiff) {
+            return directTiff;
+        }
+
+        // 3. JPEG (APP1 Exif + APP1 XMP)
+        if (buf[0] === 0xff && buf[1] === 0xd8) {
+            const jpegCoords = extractGpsFromJpeg(buf);
+            if (jpegCoords) {
+                return jpegCoords;
+            }
+        }
+
+        // 4. WebP (RIFF EXIF + XMP)
+        const webpCoords = extractGpsFromWebp(buf);
+        if (webpCoords) {
+            return webpCoords;
+        }
+
+        // 5. ISO BMFF (HEIC/HEIF/AVIF meta/iinf/iloc/Exif/XMP + Canon CR3 CMT4)
+        const isoCoords = extractGpsFromIsoBmff(buf);
+        if (isoCoords) {
+            return isoCoords;
+        }
+
+        // 6. Fujifilm RAF CFA TIFF
+        if (
+            buf.length >= 112 &&
+            buf.subarray(0, RAF_SIGNATURE.length).equals(RAF_SIGNATURE)
+        ) {
+            const cfaOffset = buf.readUInt32BE(100);
+            const cfaLength = buf.readUInt32BE(104);
+            const end =
+                cfaLength > 0
+                    ? Math.min(buf.length, cfaOffset + cfaLength)
+                    : buf.length;
+            if (cfaOffset > 0 && cfaOffset + 8 <= end) {
+                const rafCoords = extractGpsFromTiff(buf, cfaOffset, end);
+                if (rafCoords) {
+                    return rafCoords;
+                }
+            }
+        }
+
+        // 7. Minolta MRW (\x00TTW)
+        if (
+            buf.length >= 16 &&
+            buf.subarray(0, MRW_SIGNATURE.length).equals(MRW_SIGNATURE)
+        ) {
+            const dataOffset = Math.min(buf.length, buf.readUInt32BE(4) + 8);
+            let pos = 8;
+            while (pos + 8 <= dataOffset) {
+                const tag = buf.toString('latin1', pos, pos + 4);
+                const len = buf.readUInt32BE(pos + 4);
+                const payloadStart = pos + 8;
+                const payloadEnd = payloadStart + len;
+                if (payloadEnd > dataOffset) {
+                    break;
+                }
+                if (tag === '\x00TTW') {
+                    const mrwCoords = extractGpsFromTiff(
+                        buf,
+                        payloadStart,
+                        payloadEnd,
+                    );
+                    if (mrwCoords) {
+                        return mrwCoords;
+                    }
+                }
+                pos = payloadEnd;
+            }
+        }
+
+        // 8. Fallback: встроенный блок "Exif\0\0" + TIFF (вкл. превью в RAW/MPF)
+        let from = 0;
+        for (let tries = 0; tries < 8; tries += 1) {
+            const at = buf.indexOf(EXIF_HEADER, from);
+            if (at < 0) {
+                break;
+            }
+            const tiffStart = at + EXIF_HEADER.length;
+            const coords = extractGpsFromTiff(buf, tiffStart, buf.length);
+            if (coords) {
+                return coords;
+            }
+            from = tiffStart;
+        }
+
+        return null;
+    } catch {
+        return null;
+    }
 }

@@ -1,35 +1,48 @@
 import React, {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { DragDropProvider } from '@dnd-kit/react';
 import { useSortable } from '@dnd-kit/react/sortable';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   CalendarArrowUp,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Clock3,
-  CornerLeftUp,
-  CornerRightDown,
   ExternalLink,
+  FolderPlus,
   GripVertical,
   Image as ImageIcon,
   Link2,
+  MapPin,
+  Pencil,
   Play,
+  RefreshCw,
+  SlidersHorizontal,
   Star,
   Trash2,
   Undo2,
   X,
 } from 'lucide-react';
 import { sileo } from 'sileo';
+import AccountMenu from '@/components/AccountMenu/AccountMenu';
+import BrandLogo from '@/components/BrandLogo/BrandLogo';
 import UploadPanel from '@/components/UploadPanel/UploadPanel';
+import { useDialogA11y } from '@/components/useDialogA11y';
 import { useUpload } from '@/context/UploadContext';
+import InfoHint from '../../components/InfoHint/InfoHint';
 import { useCsrfFetch } from '@/hooks/useCsrfFetch';
 import {
   invalidateSessionCache,
@@ -63,11 +76,23 @@ import {
 import { slugifyAlbumCategory } from '@/utils/transliterate';
 import styles from './GalleryEdit.module.css';
 
+// LocationPicker wraps interactive <PhotoMap pickMode /> with Saved Places presets
+const LocationPicker = lazy(
+  () => import('../../components/PhotoMap/LocationPicker'),
+);
+
 const CARDS_API = '/api/gallery/cards-admin';
+const CARDS_REORDER_API = '/api/gallery/cards-admin/reorder';
 const PREVIEWS_API = '/api/gallery/previews';
 const UPLOAD_CONFIG_API = '/api/gallery/upload-config';
+const UPLOAD_CONFIG_TIMEOUT_MS = 8000;
+const PLACES_API = '/api/gallery/places';
+const BATCH_MEDIA_LOCATION_API = '/api/gallery/media-location/batch';
 const REORDER_API = '/api/gallery/reorder';
 const REORDER_STATUS_API = '/api/gallery/reorder-status';
+const RECONCILE_API = '/api/gallery/reconcile';
+const RECONCILE_STATUS_API = '/api/gallery/reconcile-status';
+const RECONCILE_ACTIVE_API = '/api/gallery/reconcile-active';
 const SORT_BY_DATE_API = '/api/gallery/sort-by-date';
 const SET_COVER_API = '/api/gallery/set-cover';
 const MEDIA_SOFT_DELETE_API = '/api/gallery/media-soft-delete';
@@ -79,8 +104,11 @@ const CARD_PATH_RE = /^\d{1,4}\/[A-Za-z]+$/;
 const MIN_ALBUM_YEAR = 1900;
 const MAX_ALBUM_YEAR = 2100;
 const MAX_BATCH_SOFT_DELETE_KEYS = 50;
+const MAX_BATCH_GEO_KEYS = 200;
 const REORDER_POLL_DELAY_MS = 2000;
 const REORDER_POLL_ATTEMPTS = 180;
+const RECONCILE_POLL_DELAY_MS = 2000;
+const RECONCILE_POLL_ATTEMPTS = 300;
 const SOFT_DELETE_SYNC_DELAYS_MS = [2500, 6000];
 const UNDO_RESTORE_RETRY_DELAYS_MS = [400, 800, 1400, 2200];
 
@@ -96,6 +124,8 @@ const REORDER_STAGE_KEYS = {
   failed: 'galleryEdit.reorderStage.failed',
   error: 'galleryEdit.reorderStage.error',
 };
+
+const MAX_QUEUE_FILES = 150;
 
 const MAX_UPLOAD_IMAGES = Number(
   import.meta.env.VITE_MAX_UPLOAD_IMAGES ??
@@ -114,7 +144,9 @@ const DEFAULT_UPLOAD_CONFIG = {
     Number.isFinite(MAX_UPLOAD_IMAGES) && MAX_UPLOAD_IMAGES > 0
       ? MAX_UPLOAD_IMAGES
       : 15,
+  maxQueueFiles: MAX_QUEUE_FILES,
   maxVideoDurationSec: 3600,
+  stripGpsByDefault: false,
   imageExtensions: IMAGE_UPLOAD_EXTENSIONS,
   videoExtensions: VIDEO_UPLOAD_EXTENSIONS,
   accept: MEDIA_UPLOAD_ACCEPT,
@@ -202,7 +234,6 @@ function toEditForm(card) {
     year: String(card.year ?? ''),
     category: String(card.category ?? ''),
     title: String(card.title ?? ''),
-    sortOrder: String(card.sortOrder ?? 0),
   };
 }
 
@@ -257,6 +288,7 @@ function sortByMediaKeyOrder(list) {
   });
 }
 
+/* testable-helpers:start */
 function moveArrayItem(items, fromIndex, toIndex) {
   if (
     !Array.isArray(items) ||
@@ -273,6 +305,436 @@ function moveArrayItem(items, fromIndex, toIndex) {
   copy.splice(toIndex, 0, moved);
   return copy;
 }
+
+function resolveAlbumDragIndices(orderedCards, source, target) {
+  if (!Array.isArray(orderedCards) || orderedCards.length < 2) {
+    return null;
+  }
+  const sourceId = String(source?.id ?? '');
+  const targetId = String(target?.id ?? '');
+  if (!sourceId) {
+    return null;
+  }
+  const fromIndex = orderedCards.findIndex(
+    (card) => String(card?.id ?? '') === sourceId,
+  );
+  if (fromIndex < 0) {
+    return null;
+  }
+  // В @dnd-kit/react@0.3.2 OptimisticSortingPlugin / SortableKeyboardPlugin
+  // обновляют source.index во время перетаскивания и выставляют target.id === source.id,
+  // поэтому приоритет у валидного source.index !== fromIndex.
+  const sourceIndex = Number.isInteger(source?.index) ? source.index : -1;
+  const targetById =
+    targetId && targetId !== sourceId
+      ? orderedCards.findIndex((card) => String(card?.id ?? '') === targetId)
+      : -1;
+  const toIndex =
+    sourceIndex >= 0 &&
+    sourceIndex < orderedCards.length &&
+    sourceIndex !== fromIndex
+      ? sourceIndex
+      : targetById;
+  if (toIndex < 0 || toIndex >= orderedCards.length || fromIndex === toIndex) {
+    return null;
+  }
+  return { fromIndex, toIndex };
+}
+
+function applyOptimisticAlbumOrder(orderedCards, fromIndex, toIndex) {
+  const moved = moveArrayItem(orderedCards, fromIndex, toIndex);
+  const total = moved.length;
+  const nextCards = moved.map((card, idx) => ({
+    ...card,
+    sortOrder: total - idx,
+  }));
+  return {
+    nextCards,
+    order: nextCards.map((card) => card.id),
+  };
+}
+
+function buildAlbumReorderPayload(orderedCards) {
+  return {
+    order: (Array.isArray(orderedCards) ? orderedCards : []).map(
+      (card) => card.id,
+    ),
+  };
+}
+
+function mergeServerReorderedCards(prevCards, serverCards) {
+  if (!Array.isArray(serverCards) || serverCards.length === 0) {
+    return Array.isArray(prevCards) ? prevCards : [];
+  }
+  const prevById = new Map(
+    (Array.isArray(prevCards) ? prevCards : []).map((card) => [
+      String(card.id),
+      card,
+    ]),
+  );
+  return serverCards.map((card) => {
+    const prev = prevById.get(String(card.id));
+    if (!prev) return card;
+    return {
+      ...prev,
+      ...card,
+      thumbnailUrl: card.thumbnailUrl || prev.thumbnailUrl || null,
+    };
+  });
+}
+
+function parseReconcileStatusPayload(data) {
+  const candidate =
+    data?.job && typeof data.job === 'object'
+      ? data.job
+      : data?.progress && typeof data.progress === 'object'
+        ? data.progress
+        : data && typeof data === 'object'
+          ? data
+          : {};
+  const rawStatus = String(
+    candidate.jobStatus ?? candidate.state ?? candidate.status ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  const status =
+    rawStatus === 'queued' ||
+    rawStatus === 'running' ||
+    rawStatus === 'processing' ||
+    rawStatus === 'done' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'error' ||
+    rawStatus === 'failed'
+      ? rawStatus
+      : 'running';
+  const toNonNegInt = (value) => Math.max(0, Math.floor(Number(value) || 0));
+  const total = toNonNegInt(candidate.total);
+  const processed = toNonNegInt(candidate.processed);
+  const created = toNonNegInt(candidate.created ?? candidate.succeeded);
+  const errorCount = toNonNegInt(candidate.errorCount ?? candidate.failed);
+  const error =
+    typeof candidate.error === 'string' && candidate.error.trim()
+      ? candidate.error.trim()
+      : '';
+  const base = { status, total, processed, created, errorCount, error };
+  const hasRichMetrics =
+    candidate.phase !== undefined ||
+    candidate.succeeded !== undefined ||
+    candidate.failed !== undefined ||
+    candidate.skipped !== undefined ||
+    candidate.scannedOriginals !== undefined ||
+    candidate.videosScanned !== undefined ||
+    candidate.metadataScanned !== undefined ||
+    candidate.metadataUpdated !== undefined ||
+    candidate.gpsBackfilled !== undefined ||
+    candidate.dimensionsBackfilled !== undefined ||
+    candidate.forceMetadataScan !== undefined ||
+    candidate.message !== undefined;
+  if (!hasRichMetrics) {
+    return base;
+  }
+  const phase =
+    typeof candidate.phase === 'string' ? candidate.phase.trim() : '';
+  const message =
+    typeof candidate.message === 'string' ? candidate.message.trim() : '';
+  return {
+    ...base,
+    phase,
+    succeeded: toNonNegInt(candidate.succeeded ?? candidate.created),
+    failed: toNonNegInt(candidate.failed ?? candidate.errorCount),
+    skipped: toNonNegInt(candidate.skipped),
+    scannedOriginals: toNonNegInt(candidate.scannedOriginals),
+    videosScanned: toNonNegInt(candidate.videosScanned),
+    metadataScanned: toNonNegInt(candidate.metadataScanned),
+    metadataUpdated: toNonNegInt(candidate.metadataUpdated),
+    gpsBackfilled: toNonNegInt(candidate.gpsBackfilled),
+    dimensionsBackfilled: toNonNegInt(candidate.dimensionsBackfilled),
+    forceMetadataScan: Boolean(candidate.forceMetadataScan),
+    message,
+  };
+}
+
+function hasRichReconcileMetrics(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  return (
+    parsed.scannedOriginals !== undefined ||
+    parsed.videosScanned !== undefined ||
+    parsed.metadataScanned !== undefined ||
+    parsed.metadataUpdated !== undefined ||
+    parsed.gpsBackfilled !== undefined ||
+    parsed.dimensionsBackfilled !== undefined ||
+    parsed.succeeded !== undefined ||
+    Boolean(parsed.phase)
+  );
+}
+
+function formatReconcileMetricsText(parsed, t, { done = false } = {}) {
+  const safe = parsed && typeof parsed === 'object' ? parsed : {};
+  if (hasRichReconcileMetrics(safe)) {
+    const scannedOriginals = Math.max(
+      0,
+      Math.floor(Number(safe.scannedOriginals) || 0),
+    );
+    const videosScanned = Math.max(
+      0,
+      Math.floor(Number(safe.videosScanned) || 0),
+    );
+    const metadataScanned = Math.max(
+      0,
+      Math.floor(Number(safe.metadataScanned) || 0),
+    );
+    const processed = Math.max(0, Math.floor(Number(safe.processed) || 0));
+    const scanned = Math.max(
+      scannedOriginals + videosScanned,
+      metadataScanned,
+      processed,
+    );
+    const metadataUpdated = Math.max(
+      0,
+      Math.floor(Number(safe.metadataUpdated) || 0),
+    );
+    const dimensionsBackfilled = Math.max(
+      0,
+      Math.floor(Number(safe.dimensionsBackfilled) || 0),
+    );
+    const meta = Math.max(metadataUpdated, dimensionsBackfilled);
+    const gps = Math.max(0, Math.floor(Number(safe.gpsBackfilled) || 0));
+    const created = Math.max(0, Math.floor(Number(safe.created) || 0));
+    return t(done ? 'edit.reconcileDoneRich' : 'edit.reconcileProgressRich', {
+      scanned,
+      meta,
+      gps,
+      created,
+    });
+  }
+  const total = Math.max(0, Math.floor(Number(safe.total) || 0));
+  const processed = Math.max(0, Math.floor(Number(safe.processed) || 0));
+  if (done) {
+    return total > 0
+      ? `${t('edit.reconcileDone')} (${processed} / ${total})`
+      : t('edit.reconcileDone');
+  }
+  return total > 0
+    ? `${t('edit.reconcileRunning')} (${processed} / ${total})`
+    : t('edit.reconcileRunning');
+}
+
+function isValidAlbumMapCoords(lat, lon) {
+  if (
+    lat === null ||
+    lat === undefined ||
+    lat === '' ||
+    lon === null ||
+    lon === undefined ||
+    lon === ''
+  ) {
+    return false;
+  }
+  const la = Number(lat);
+  const lo = Number(lon);
+  if (!Number.isFinite(la) || !Number.isFinite(lo)) return false;
+  if (la < -90 || la > 90 || lo < -180 || lo > 180) return false;
+  if (Math.abs(la) < 1e-6 && Math.abs(lo) < 1e-6) return false;
+  return true;
+}
+
+function hasTileGpsCoords(item) {
+  return (
+    Boolean(item) &&
+    Number.isFinite(item.latitude) &&
+    Number.isFinite(item.longitude) &&
+    !(Math.abs(item.latitude) < 1e-6 && Math.abs(item.longitude) < 1e-6)
+  );
+}
+
+function sortSavedPlacesList(places) {
+  if (!Array.isArray(places)) return [];
+  return places.slice().sort((a, b) => {
+    const orderDiff = (Number(b?.sortOrder) || 0) - (Number(a?.sortOrder) || 0);
+    if (orderDiff !== 0) return orderDiff;
+    const nameDiff = String(a?.name || '').localeCompare(String(b?.name || ''));
+    if (nameDiff !== 0) return nameDiff;
+    return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+  });
+}
+
+function buildBatchGeoPayload({
+  folderPath,
+  keys,
+  latitude = null,
+  longitude = null,
+  placeId = null,
+} = {}) {
+  const cleanFolder = String(folderPath || '')
+    .trim()
+    .replace(/^\/+|\/+$/g, '');
+  if (!/^\d{1,4}\/[A-Za-z]+$/.test(cleanFolder)) {
+    throw new Error('Invalid folderPath');
+  }
+  const rawKeys = Array.isArray(keys) ? keys : [];
+  const softDeleteRe = /^delete_.+__(?:deleteAt|deleteCreated)_\d{8}$/;
+  const seen = new Set();
+  const cleanKeys = [];
+  for (const rawKey of rawKeys) {
+    const key = String(rawKey || '').trim();
+    if (!key || seen.has(key)) continue;
+    const base = (key.split('/').pop() || '').replace(/\.[^.]+$/, '');
+    if (softDeleteRe.test(base)) continue;
+    seen.add(key);
+    cleanKeys.push(key);
+  }
+  if (cleanKeys.length === 0) {
+    throw new Error('At least one active media key is required');
+  }
+  if (cleanKeys.length > 200) {
+    throw new Error('Too many keys: maximum 200 per batch request');
+  }
+
+  const hasPlaceId =
+    placeId !== null &&
+    placeId !== undefined &&
+    placeId !== '' &&
+    Number.isInteger(Number(placeId)) &&
+    Number(placeId) > 0;
+  if (hasPlaceId) {
+    return {
+      folderPath: cleanFolder,
+      keys: cleanKeys,
+      placeId: Number(placeId),
+    };
+  }
+
+  if (latitude === null && longitude === null) {
+    return {
+      folderPath: cleanFolder,
+      keys: cleanKeys,
+      latitude: null,
+      longitude: null,
+    };
+  }
+
+  if (!isValidAlbumMapCoords(latitude, longitude)) {
+    throw new Error('Invalid coordinates');
+  }
+
+  return {
+    folderPath: cleanFolder,
+    keys: cleanKeys,
+    latitude: Number(Number(latitude).toFixed(6)),
+    longitude: Number(Number(longitude).toFixed(6)),
+  };
+}
+
+function applyBatchGeoToItems(items, keys, latitude, longitude) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const keySet = keys instanceof Set ? keys : new Set(keys || []);
+  if (keySet.size === 0) return items;
+  const clear = latitude === null && longitude === null;
+  const nextLat = clear
+    ? null
+    : isValidAlbumMapCoords(latitude, longitude)
+      ? Number(Number(latitude).toFixed(6))
+      : null;
+  const nextLon = clear
+    ? null
+    : isValidAlbumMapCoords(latitude, longitude)
+      ? Number(Number(longitude).toFixed(6))
+      : null;
+  return items.map((item) => {
+    if (!item || !keySet.has(item.key)) return item;
+    return {
+      ...item,
+      latitude: nextLat,
+      longitude: nextLon,
+    };
+  });
+}
+
+function toAlbumMapForm(card) {
+  const hasCoords = isValidAlbumMapCoords(card?.mapLat, card?.mapLon);
+  return {
+    mapEnabled: card?.mapEnabled !== false,
+    mapLat: hasCoords ? Number(card.mapLat) : null,
+    mapLon: hasCoords ? Number(card.mapLon) : null,
+    mapLabel: typeof card?.mapLabel === 'string' ? card.mapLabel : '',
+  };
+}
+
+function buildAlbumMapPatchPayload(form) {
+  const mapEnabled = form?.mapEnabled !== false;
+  const hasCoords = isValidAlbumMapCoords(form?.mapLat, form?.mapLon);
+  const mapLat = hasCoords ? Number(Number(form.mapLat).toFixed(6)) : null;
+  const mapLon = hasCoords ? Number(Number(form.mapLon).toFixed(6)) : null;
+  const cleanLabel =
+    typeof form?.mapLabel === 'string' ? form.mapLabel.trim().slice(0, 80) : '';
+  return {
+    mapEnabled,
+    mapLat,
+    mapLon,
+    mapLabel: cleanLabel || null,
+  };
+}
+
+function normalizeUploadConfigPatch(data, defaults) {
+  const fallback = defaults || {};
+  const maxPhotoMb =
+    Number(data?.maxPhotoMb) > 0
+      ? Number(data.maxPhotoMb)
+      : fallback.maxPhotoMb;
+  const maxVideoMb =
+    Number(data?.maxVideoMb) > 0
+      ? Number(data.maxVideoMb)
+      : fallback.maxVideoMb;
+  const chunkUploadThresholdMb =
+    Number(data?.chunkUploadThresholdMb) > 0
+      ? Number(data.chunkUploadThresholdMb)
+      : fallback.chunkUploadThresholdMb;
+  const chunkSizeMb =
+    Number(data?.chunkSizeMb) > 0
+      ? Number(data.chunkSizeMb)
+      : fallback.chunkSizeMb;
+  const largeChunkSizeMb =
+    Number(data?.largeChunkSizeMb) > 0
+      ? Number(data.largeChunkSizeMb)
+      : fallback.largeChunkSizeMb;
+  const multipartEnabled = data?.multipartEnabled !== false;
+  const maxFiles =
+    Number(data?.maxFiles) > 0 ? Number(data.maxFiles) : fallback.maxFiles;
+  const fallbackQueueMax =
+    Number(fallback.maxQueueFiles) > 0 ? Number(fallback.maxQueueFiles) : 150;
+  const maxQueueFiles =
+    Number(data?.maxQueueFiles) > 0
+      ? Math.max(maxFiles || 0, Math.floor(Number(data.maxQueueFiles)))
+      : Math.max(fallbackQueueMax, maxFiles || 0);
+  const maxVideoDurationSec =
+    Number(data?.maxVideoDurationSec) > 0
+      ? Number(data.maxVideoDurationSec)
+      : fallback.maxVideoDurationSec;
+  const stripGpsByDefault = Boolean(data?.stripGpsByDefault);
+  const imageExtensions =
+    Array.isArray(data?.imageExtensions) && data.imageExtensions.length > 0
+      ? data.imageExtensions
+      : fallback.imageExtensions;
+  const videoExtensions =
+    Array.isArray(data?.videoExtensions) && data.videoExtensions.length > 0
+      ? data.videoExtensions
+      : fallback.videoExtensions;
+  return {
+    maxPhotoMb,
+    maxVideoMb,
+    chunkUploadThresholdMb,
+    chunkSizeMb,
+    largeChunkSizeMb,
+    multipartEnabled,
+    maxFiles,
+    maxQueueFiles,
+    maxVideoDurationSec,
+    stripGpsByDefault,
+    imageExtensions,
+    videoExtensions,
+  };
+}
+/* testable-helpers:end */
 
 function arraysEqual(a, b) {
   if (a === b) return true;
@@ -387,6 +849,7 @@ const SelectablePreviewCard = memo(function SelectablePreviewCard({
   const { t } = useI18n();
   const optimisticPending = Boolean(item?.optimisticPending);
   const interactive = !disabled && !optimisticPending;
+  const hasGps = hasTileGpsCoords(item);
 
   const handleCardClick = () => {
     if (interactive) {
@@ -432,6 +895,17 @@ const SelectablePreviewCard = memo(function SelectablePreviewCard({
         alt={item.name || item.key || `photo-${index + 1}`}
         className={styles.reorderImage}
       />
+
+      {hasGps && (
+        <span
+          role="img"
+          className={`${styles.tileGpsBadge} ${item.isVideo ? styles.tileGpsBadgeWithVideo : ''}`}
+          aria-label={t('edit.tileHasGpsAria')}
+          title={t('edit.tileHasGpsAria')}
+        >
+          <MapPin size={12} aria-hidden="true" />
+        </span>
+      )}
 
       {item.isVideo && (
         <div className={styles.reorderVideoBadge} aria-hidden="true">
@@ -509,11 +983,13 @@ const SortablePreviewCard = memo(function SortablePreviewCard({
   coverBusy = false,
   onSetCover,
   onDelete,
+  onOpenSingleGeo,
   actionBusy,
 }) {
   const { t } = useI18n();
   const optimisticPending = Boolean(item?.optimisticPending);
   const itemContext = formatMediaCardItemContext(item, index, t);
+  const hasGps = hasTileGpsCoords(item);
   const { ref, isDragSource } = useSortable({
     id: item.key,
     index,
@@ -583,6 +1059,33 @@ const SortablePreviewCard = memo(function SortablePreviewCard({
         className={styles.reorderImage}
       />
 
+      <button
+        type="button"
+        className={[
+          styles.tileGpsBadge,
+          styles.tileGpsBtn,
+          hasGps ? styles.tileGpsBtnActive : styles.tileGpsBtnEmpty,
+          item.isVideo ? styles.tileGpsBadgeWithVideo : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+        onPointerDown={(event) => {
+          event.stopPropagation();
+        }}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenSingleGeo?.(item);
+        }}
+        disabled={disabled || actionBusy || optimisticPending}
+        aria-label={
+          hasGps ? t('edit.tileGeoEditAria') : t('edit.tileGeoSetAria')
+        }
+        title={hasGps ? t('edit.tileGeoEditAria') : t('edit.tileGeoSetAria')}
+      >
+        <MapPin size={13} aria-hidden="true" />
+      </button>
+
       {item.isVideo && (
         <div className={styles.reorderVideoBadge} aria-hidden="true">
           <Play size={13} />
@@ -592,10 +1095,382 @@ const SortablePreviewCard = memo(function SortablePreviewCard({
   );
 });
 
-function RootPendingDeleteCard({ item, onOpenFolder }) {
-  const { lang, t } = useI18n();
+const SortableAlbumCard = memo(function SortableAlbumCard({
+  card,
+  index,
+  totalCount,
+  form,
+  isSelected,
+  isRenaming,
+  urlExpanded,
+  confirmDelete,
+  disabled,
+  dragDisabled,
+  isAdmin,
+  reconcileBusy,
+  isReconcilingThis,
+  onToggleSelect,
+  onStartRename,
+  onCancelRename,
+  onSetField,
+  onToggleUrlOpen,
+  onNavigate,
+  onSave,
+  onStartReconcile,
+  onRequestDelete,
+  onCancelDelete,
+  onConfirmDelete,
+  onKeyboardMove,
+}) {
+  const { lang, t, tp } = useI18n();
+  const renameTitleInputRef = useRef(null);
+  const { ref, handleRef, isDragSource } = useSortable({
+    id: String(card.id),
+    index,
+    group: 'gallery-edit-albums',
+    disabled: dragDisabled,
+  });
+
+  useEffect(() => {
+    if (!isRenaming) return;
+    renameTitleInputRef.current?.focus();
+  }, [isRenaming]);
+
+  const cleanCardPath = normalizeAlbumPath(card.path);
+  const displayTitle = card.title || cleanCardPath || card.path;
+  const videoCount = Number(card.videoCount) || 0;
+  const totalMedia = Number(card.imageCount) || 0;
+  const photoCount = Math.max(0, totalMedia - videoCount);
+  const dragAria = `${t('edit.dragAlbumAria')}: ${displayTitle}`;
+
+  const mediaParts = [];
+  if (card.year) {
+    mediaParts.push(String(card.year));
+  }
+  if (videoCount > 0 && photoCount > 0) {
+    mediaParts.push(
+      tp('common.photosCount', photoCount, {
+        count: formatNumber(photoCount, lang),
+      }),
+    );
+    mediaParts.push(
+      tp('common.videosCount', videoCount, {
+        count: formatNumber(videoCount, lang),
+      }),
+    );
+  } else if (videoCount > 0) {
+    mediaParts.push(
+      tp('common.videosCount', videoCount, {
+        count: formatNumber(videoCount, lang),
+      }),
+    );
+  } else {
+    mediaParts.push(
+      tp('common.photosCount', photoCount, {
+        count: formatNumber(photoCount, lang),
+      }),
+    );
+  }
+  const metaSummary = mediaParts.join(' · ');
+
+  const handleDragHandleKeyDown = (event) => {
+    if (dragDisabled || isDragSource || event.defaultPrevented) return;
+    if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+      if (index > 0) {
+        event.preventDefault();
+        onKeyboardMove(index, index - 1);
+      }
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+      if (index < totalCount - 1) {
+        event.preventDefault();
+        onKeyboardMove(index, index + 1);
+      }
+    }
+  };
+
   return (
-    <div className={styles.rootPendingCard}>
+    <article
+      ref={ref}
+      className={[
+        styles.albumCard,
+        isSelected ? styles.albumCardSelected : '',
+        isDragSource ? styles.albumCardDragging : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <div className={styles.albumCardHead}>
+        <button
+          type="button"
+          ref={handleRef}
+          className={styles.albumDragHandle}
+          disabled={dragDisabled}
+          aria-label={dragAria}
+          title={t('edit.dragAlbumAria')}
+          onKeyDown={handleDragHandleKeyDown}
+        >
+          <GripVertical size={18} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          className={styles.albumCardSummaryBtn}
+          onClick={() => onToggleSelect(card.id)}
+          aria-expanded={isSelected}
+          aria-label={t('galleryEdit.cardActionsAria', {
+            title: displayTitle,
+          })}
+        >
+          <div className={styles.albumThumbWrap}>
+            {card.thumbnailUrl ? (
+              <img
+                src={card.thumbnailUrl}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                className={styles.albumThumb}
+              />
+            ) : (
+              <div className={styles.albumThumbEmpty}>
+                <ImageIcon size={18} aria-hidden="true" />
+              </div>
+            )}
+          </div>
+
+          <div className={styles.albumHeadMeta}>
+            <div className={styles.albumCardTitle}>{displayTitle}</div>
+            <div className={styles.albumCounts}>
+              <span className={styles.albumCountsText}>{metaSummary}</span>
+              {isReconcilingThis && (
+                <RefreshCw
+                  size={12}
+                  className={`${styles.spinIcon} ${styles.albumInlineSpin}`}
+                  aria-hidden="true"
+                />
+              )}
+            </div>
+          </div>
+
+          <ChevronDown
+            size={16}
+            className={`${styles.albumCardChevron} ${isSelected ? styles.albumCardChevronOpen : ''}`}
+            aria-hidden="true"
+          />
+        </button>
+      </div>
+
+      {isSelected && (
+        <div className={styles.albumCardExpanded}>
+          {isRenaming ? (
+            <form
+              className={styles.albumRenameForm}
+              onSubmit={(event) => {
+                event.preventDefault();
+                onSave(card);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onCancelRename(card);
+                }
+              }}
+            >
+              <div className={styles.albumCardFields}>
+                <label className={styles.field}>
+                  {t('galleryEdit.fieldTitle')}
+                  <input
+                    ref={renameTitleInputRef}
+                    type="text"
+                    value={form.title}
+                    onChange={(e) =>
+                      onSetField(card.id, 'title', e.target.value)
+                    }
+                    placeholder={t('galleryEdit.albumTitlePlaceholder')}
+                  />
+                </label>
+
+                <div className={styles.albumFieldRow}>
+                  <label className={styles.field}>
+                    {t('galleryEdit.fieldYear')}
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={form.year}
+                      onChange={(e) =>
+                        onSetField(
+                          card.id,
+                          'year',
+                          e.target.value.replace(/[^0-9]/g, ''),
+                        )
+                      }
+                      placeholder="2026"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    className={`${styles.urlToggleBtn} ${styles.cardUrlToggle} ${urlExpanded ? styles.urlToggleBtnActive : ''}`}
+                    onClick={() => onToggleUrlOpen(card.id)}
+                    aria-expanded={urlExpanded}
+                    title={t('galleryEdit.editSlugTitle')}
+                  >
+                    <Link2 size={13} aria-hidden="true" />
+                    <span>URL</span>
+                  </button>
+                </div>
+
+                {urlExpanded && (
+                  <label className={styles.field}>
+                    {t('galleryEdit.slugField')}
+                    <input
+                      type="text"
+                      value={form.category}
+                      onChange={(e) =>
+                        onSetField(
+                          card.id,
+                          'category',
+                          normalizeCategory(e.target.value),
+                        )
+                      }
+                      placeholder={t('galleryList.urlPlaceholder')}
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className={styles.albumRenameActions}>
+                <button
+                  type="submit"
+                  className={styles.primaryBtn}
+                  disabled={disabled}
+                >
+                  {t('common.save')}
+                </button>
+                <button
+                  type="button"
+                  className={styles.secondaryBtn}
+                  onClick={() => onCancelRename(card)}
+                  disabled={disabled}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div
+              className={`${styles.albumCardActions} ${isAdmin ? styles.albumCardActionsAdmin : ''}`}
+            >
+              {confirmDelete ? (
+                <div className={styles.inlineConfirm} role="group">
+                  <span className={styles.inlineConfirmText}>
+                    {t('galleryEdit.deleteAlbumConfirm', {
+                      title: displayTitle,
+                      path: card.path,
+                    })}
+                    <span className={styles.inlineConfirmNote}>
+                      {t('galleryEdit.deleteConfirmNote')}
+                    </span>
+                  </span>
+                  <div className={styles.inlineConfirmBtns}>
+                    <button
+                      type="button"
+                      className={styles.secondaryBtn}
+                      onClick={onCancelDelete}
+                      disabled={disabled}
+                    >
+                      {t('common.cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.dangerBtn}
+                      onClick={() => onConfirmDelete(card)}
+                      disabled={disabled}
+                    >
+                      {t('common.delete')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={styles.primaryBtn}
+                    onClick={() => onNavigate(`/edit/${cleanCardPath}`)}
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>{t('galleryEdit.editAlbumBtn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.secondaryBtn}
+                    onClick={() => onNavigate(`/${cleanCardPath}`)}
+                    title={t('galleryEdit.openAlbum')}
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                    <span>{t('galleryEdit.openAlbum')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.secondaryBtn}
+                    onClick={() => onStartRename(card)}
+                    disabled={disabled}
+                  >
+                    <Pencil size={14} aria-hidden="true" />
+                    <span>{t('galleryEdit.renameAlbum')}</span>
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      className={styles.secondaryBtn}
+                      onClick={() => onStartReconcile(cleanCardPath)}
+                      disabled={disabled || reconcileBusy}
+                      title={t('edit.reconcileButton')}
+                    >
+                      <RefreshCw
+                        size={14}
+                        className={
+                          isReconcilingThis ? styles.spinIcon : undefined
+                        }
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {isReconcilingThis
+                          ? t('edit.reconcileRunning')
+                          : t('edit.reconcileButton')}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.dangerBtn}
+                    onClick={() => onRequestDelete(card.id)}
+                    disabled={disabled}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    <span>{t('common.delete')}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </article>
+  );
+});
+
+function RootPendingDeleteCard({
+  item,
+  albumTitle,
+  restoring = false,
+  onRestore,
+  onOpenFolder,
+}) {
+  const { lang, t } = useI18n();
+  const displayAlbum = albumTitle || item.folderPath;
+  return (
+    <article className={styles.rootPendingCard}>
       <div className={styles.rootPendingMediaWrap}>
         <img
           src={item.url}
@@ -604,6 +1479,13 @@ function RootPendingDeleteCard({ item, onOpenFolder }) {
           alt={item.name || item.key || 'delete-pending'}
           className={styles.rootPendingImage}
         />
+        <span
+          className={styles.rootPendingDaysBadge}
+          title={formatDeleteDueDate(item.deleteDueAt, lang, t)}
+        >
+          <Clock3 size={12} aria-hidden="true" />
+          <span>{formatDeleteDaysLeft(item.deleteDaysLeft, t)}</span>
+        </span>
         {item.isVideo && (
           <div className={styles.reorderVideoBadge} aria-hidden="true">
             <Play size={13} />
@@ -611,31 +1493,64 @@ function RootPendingDeleteCard({ item, onOpenFolder }) {
         )}
       </div>
       <div className={styles.rootPendingMeta}>
-        <p>
-          {t('galleryEdit.trashCardAlbum')} <strong>{item.folderPath}</strong>
-        </p>
-        <p>
+        <strong className={styles.rootPendingTitle} title={displayAlbum}>
+          {displayAlbum}
+        </strong>
+        <span className={styles.rootPendingSub}>
           {t('galleryEdit.trashCardDeletesAt')}{' '}
-          <strong>{formatDeleteDueDate(item.deleteDueAt, lang, t)}</strong>
-        </p>
-        <p>
-          {t('galleryEdit.trashCardDaysLeft')}{' '}
-          <strong>{formatDeleteDaysLeft(item.deleteDaysLeft, t)}</strong>
-        </p>
+          {formatDeleteDueDate(item.deleteDueAt, lang, t)}
+        </span>
       </div>
-      <button
-        type="button"
-        onClick={() => onOpenFolder(item.folderPath)}
-        className={styles.secondaryBtn}
-      >
-        {t('galleryEdit.goToAlbum')}
-      </button>
-    </div>
+      <div className={styles.rootPendingActions}>
+        <button
+          type="button"
+          onClick={() => onRestore?.(item)}
+          disabled={restoring}
+          className={`${styles.primaryBtn} ${styles.rootPendingActionBtn}`}
+        >
+          <Undo2 size={14} aria-hidden="true" />
+          <span>{t('adminControl.restoreBtn')}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenFolder(item.folderPath)}
+          disabled={restoring}
+          className={`${styles.secondaryBtn} ${styles.rootPendingActionBtn}`}
+        >
+          <span>{t('galleryEdit.goToAlbum')}</span>
+        </button>
+      </div>
+    </article>
   );
 }
 
+function mediaActionBusyReducer(state, action) {
+  if (action === '' || action?.type === 'clear') {
+    return state.size === 0 ? state : new Set();
+  }
+  if (action?.type === 'add') {
+    const next = new Set(state);
+    for (const k of action.keys) next.add(k);
+    return next;
+  }
+  if (action?.type === 'delete') {
+    let changed = false;
+    for (const k of action.keys) {
+      if (state.has(k)) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return state;
+    const next = new Set(state);
+    for (const k of action.keys) next.delete(k);
+    return next;
+  }
+  return state;
+}
+
 export default function GalleryEdit() {
-  const { lang, t, tp } = useI18n();
+  const { lang, t } = useI18n();
   const location = useLocation();
   const nav = useNavigate();
   const csrfFetch = useCsrfFetch();
@@ -644,9 +1559,10 @@ export default function GalleryEdit() {
     activeFolderPath,
     startUpload,
     subscribeFolderUpdates,
+    consumePendingEditorFiles,
   } = useUpload();
 
-  const { authenticated, loading: sessionLoading } = useCheckSession();
+  const { authenticated, loading: sessionLoading, isAdmin } = useCheckSession();
 
   useEffect(() => {
     if (!sessionLoading && !authenticated) {
@@ -661,15 +1577,19 @@ export default function GalleryEdit() {
 
   const [cards, setCards] = useState([]);
   const [cardsLoading, setCardsLoading] = useState(true);
+  const [creatingCard, setCreatingCard] = useState(false);
   const [busyCardId, setBusyCardId] = useState(null);
-  const [movingCards, setMovingCards] = useState(false);
+  const [reorderingAlbums, setReorderingAlbums] = useState(false);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState(null);
+  const [reconcileState, setReconcileState] = useState(null);
+  const [createFormOpen, setCreateFormOpen] = useState(false);
+  const [selectedCardId, setSelectedCardId] = useState(null);
+  const [renamingCardId, setRenamingCardId] = useState(null);
 
   const [createForm, setCreateForm] = useState({
     year: String(new Date().getFullYear()),
     category: '',
     title: '',
-    sortOrder: '',
   });
   const [createSlugManual, setCreateSlugManual] = useState(false);
   const [createUrlOpen, setCreateUrlOpen] = useState(false);
@@ -678,7 +1598,13 @@ export default function GalleryEdit() {
   const [openUrlCardIds, setOpenUrlCardIds] = useState(() => new Set());
 
   const [uploadConfig, setUploadConfig] = useState(DEFAULT_UPLOAD_CONFIG);
+  const [uploadConfigLoaded, setUploadConfigLoaded] = useState(false);
   const [uploadItems, setUploadItems] = useState([]);
+  const [handoffFilesState, setHandoffFilesState] = useState({
+    folderPath: '',
+    files: null,
+  });
+  const [uploadHighlight, setUploadHighlight] = useState(false);
 
   const [galleryItems, setGalleryItems] = useState([]);
   const [galleryPendingDeleteItems, setGalleryPendingDeleteItems] = useState(
@@ -691,14 +1617,44 @@ export default function GalleryEdit() {
   const [savingReorder, setSavingReorder] = useState(false);
   const [sortingByDate, setSortingByDate] = useState(false);
   const [settingCoverKey, setSettingCoverKey] = useState('');
-  const [mediaActionBusyKey, setMediaActionBusyKey] = useState('');
+  const [mediaActionBusyKeys, setMediaActionBusyKey] = useReducer(
+    mediaActionBusyReducer,
+    undefined,
+    () => new Set(),
+  );
   const [batchBusy, setBatchBusy] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState(() => new Set());
   const [reorderBaseOrder, setReorderBaseOrder] = useState([]);
+  const [mapSectionOpen, setMapSectionOpen] = useState(false);
+  const [albumMapForm, setAlbumMapForm] = useState(() => toAlbumMapForm(null));
+  const [albumMapDirty, setAlbumMapDirty] = useState(false);
+  const [savingAlbumMap, setSavingAlbumMap] = useState(false);
+  const [editMapConfig, setEditMapConfig] = useState(null);
+  const [savedPlaces, setSavedPlaces] = useState([]);
+  const [batchGeoModalOpen, setBatchGeoModalOpen] = useState(false);
+  const [singleGeoTargetKey, setSingleGeoTargetKey] = useState(null);
+  const [batchGeoPoint, setBatchGeoPoint] = useState(null);
+  const [batchGeoSaving, setBatchGeoSaving] = useState(false);
+  const [reconcileForceMeta, setReconcileForceMeta] = useState(false);
+
+  const createTitleInputRef = useRef(null);
+  const uploadSectionRef = useRef(null);
+  const uploadHighlightTimerRef = useRef(null);
+  const uploadScrollRafRef = useRef(null);
+  const batchGeoDialogRef = useRef(null);
+  const batchGeoCloseRef = useRef(null);
 
   const reorderLastToastStageRef = useRef('');
+  const creatingCardRef = useRef(false);
+  const busyCardIdRef = useRef(null);
+  const reorderingAlbumsRef = useRef(false);
+  const reconcileActiveRef = useRef(false);
   const reorderPollAbortRef = useRef(null);
+  const reconcilePollAbortRef = useRef(null);
+  const reconcileToastIdRef = useRef(null);
+  const rootModeRef = useRef(rootMode);
+  rootModeRef.current = rootMode;
   const softDeleteRefreshTimersRef = useRef(new Set());
   const objectUrlsRef = useRef(new Set());
   const uploadItemsRef = useRef(uploadItems);
@@ -707,12 +1663,17 @@ export default function GalleryEdit() {
   cardsRef.current = cards;
   const galleryItemsRef = useRef(galleryItems);
   galleryItemsRef.current = galleryItems;
-  const savingReorderRef = useRef(savingReorder);
-  savingReorderRef.current = savingReorder;
-  const sortingByDateRef = useRef(sortingByDate);
-  sortingByDateRef.current = sortingByDate;
-  const batchBusyRef = useRef(batchBusy);
-  batchBusyRef.current = batchBusy;
+  const savingReorderRef = useRef(false);
+  const sortingByDateRef = useRef(false);
+  const batchBusyRef = useRef(false);
+  const batchGeoSavingRef = useRef(false);
+  const savingAlbumMapRef = useRef(false);
+  const mediaActionBusyKeysRef = useRef(new Set());
+  const reorderOpSeqRef = useRef(0);
+  const sortByDateOpSeqRef = useRef(0);
+  const batchOpSeqRef = useRef(0);
+  const batchGeoOpSeqRef = useRef(0);
+  const saveAlbumMapSeqRef = useRef(0);
   const activeFolderPathRef = useRef(targetPathFromUrl);
   activeFolderPathRef.current = targetPathFromUrl;
   const tRef = useRef(t);
@@ -723,7 +1684,45 @@ export default function GalleryEdit() {
   const rootPendingSeqRef = useRef(0);
   const galleryLoadAbortRef = useRef(null);
   const galleryLoadSeqRef = useRef(0);
+  const syncedMapCardIdRef = useRef(null);
+  const albumMapDirtyRef = useRef(albumMapDirty);
+  albumMapDirtyRef.current = albumMapDirty;
+  const savedPlacesRef = useRef(savedPlaces);
+  savedPlacesRef.current = savedPlaces;
+  const lastAutoPlaceLabelRef = useRef('');
   const isMountedRef = useRef(true);
+
+  const acquireMediaActionBusy = useCallback((keys) => {
+    const list = Array.isArray(keys)
+      ? keys.filter(Boolean)
+      : [keys].filter(Boolean);
+    if (list.length === 0) return false;
+    for (const k of list) {
+      if (mediaActionBusyKeysRef.current.has(k)) {
+        return false;
+      }
+    }
+    for (const k of list) {
+      mediaActionBusyKeysRef.current.add(k);
+    }
+    if (isMountedRef.current) {
+      setMediaActionBusyKey({ type: 'add', keys: list });
+    }
+    return true;
+  }, []);
+
+  const releaseMediaActionBusy = useCallback((keys) => {
+    const list = Array.isArray(keys)
+      ? keys.filter(Boolean)
+      : [keys].filter(Boolean);
+    if (list.length === 0) return;
+    for (const k of list) {
+      mediaActionBusyKeysRef.current.delete(k);
+    }
+    if (isMountedRef.current) {
+      setMediaActionBusyKey({ type: 'delete', keys: list });
+    }
+  }, []);
 
   const navigateWithGuard = useCallback(
     (to) => {
@@ -741,6 +1740,13 @@ export default function GalleryEdit() {
     }
     softDeleteRefreshTimersRef.current.clear();
   }, []);
+
+  const cancelPendingGalleryLoads = useCallback(() => {
+    galleryLoadAbortRef.current?.abort();
+    galleryLoadAbortRef.current = null;
+    galleryLoadSeqRef.current += 1;
+    clearSoftDeleteRefreshTimers();
+  }, [clearSoftDeleteRefreshTimers]);
 
   const createTrackedUrl = useCallback((file) => {
     if (!file) return null;
@@ -778,6 +1784,20 @@ export default function GalleryEdit() {
       galleryLoadAbortRef.current = null;
       reorderPollAbortRef.current?.abort();
       reorderPollAbortRef.current = null;
+      reconcilePollAbortRef.current?.abort();
+      reconcilePollAbortRef.current = null;
+      if (reconcileToastIdRef.current) {
+        sileo.dismiss(reconcileToastIdRef.current);
+        reconcileToastIdRef.current = null;
+      }
+      if (uploadHighlightTimerRef.current !== null) {
+        window.clearTimeout(uploadHighlightTimerRef.current);
+        uploadHighlightTimerRef.current = null;
+      }
+      if (uploadScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(uploadScrollRafRef.current);
+        uploadScrollRafRef.current = null;
+      }
       clearSoftDeleteRefreshTimers();
       revokeAllTrackedUrls();
     };
@@ -787,88 +1807,299 @@ export default function GalleryEdit() {
   useEffect(() => {
     galleryLoadAbortRef.current?.abort();
     galleryLoadAbortRef.current = null;
+    galleryLoadSeqRef.current += 1;
     reorderPollAbortRef.current?.abort();
     reorderPollAbortRef.current = null;
+    reorderOpSeqRef.current += 1;
+    sortByDateOpSeqRef.current += 1;
+    batchOpSeqRef.current += 1;
+    batchGeoOpSeqRef.current += 1;
+    saveAlbumMapSeqRef.current += 1;
+    savingReorderRef.current = false;
+    sortingByDateRef.current = false;
+    batchBusyRef.current = false;
+    batchGeoSavingRef.current = false;
+    savingAlbumMapRef.current = false;
+    if (uploadHighlightTimerRef.current !== null) {
+      window.clearTimeout(uploadHighlightTimerRef.current);
+      uploadHighlightTimerRef.current = null;
+    }
+    if (uploadScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(uploadScrollRafRef.current);
+      uploadScrollRafRef.current = null;
+    }
     clearSoftDeleteRefreshTimers();
     revokeAllTrackedUrls();
     uploadItemsRef.current = [];
     setUploadItems([]);
+    setUploadHighlight(false);
+    galleryItemsRef.current = [];
+    setGalleryItems([]);
+    setGalleryPendingDeleteItems([]);
+    setReorderBaseOrder([]);
+    setSettingCoverKey('');
+    setMediaActionBusyKey('');
+    setSavingReorder(false);
+    setSortingByDate(false);
+    setBatchBusy(false);
     setSelectMode(false);
     setSelectedKeys(new Set());
+    setBatchGeoModalOpen(false);
+    setSingleGeoTargetKey(null);
+    setBatchGeoPoint(null);
+    setBatchGeoSaving(false);
+    setReconcileForceMeta(false);
+    setMapSectionOpen(false);
+    setAlbumMapDirty(false);
+    setSavingAlbumMap(false);
+    setEditMapConfig(null);
+    syncedMapCardIdRef.current = null;
+    lastAutoPlaceLabelRef.current = '';
   }, [targetPathFromUrl, clearSoftDeleteRefreshTimers, revokeAllTrackedUrls]);
 
   const canUpload = !rootMode && CARD_PATH_RE.test(targetPathFromUrl);
+
+  // Потребляем отложенные файлы, сброшенные drag-and-drop на GalleryView
+  useEffect(() => {
+    if (!canUpload || !targetPathFromUrl) {
+      setHandoffFilesState((prev) =>
+        prev.files ? { folderPath: '', files: null } : prev,
+      );
+      return;
+    }
+    const pending = consumePendingEditorFiles?.(targetPathFromUrl);
+    if (Array.isArray(pending) && pending.length > 0) {
+      setHandoffFilesState({
+        folderPath: targetPathFromUrl,
+        files: pending,
+      });
+    } else {
+      setHandoffFilesState((prev) =>
+        prev.folderPath === targetPathFromUrl
+          ? prev
+          : { folderPath: targetPathFromUrl, files: null },
+      );
+    }
+  }, [canUpload, targetPathFromUrl, consumePendingEditorFiles]);
+
+  // При переходе по ?upload=1 (кнопка «+ Добавить» из просмотра альбома)
+  // плавно прокручиваем к секции загрузки, подсвечиваем её и очищаем query-параметр
+  useEffect(() => {
+    if (rootMode || !canUpload) return;
+    const params = new URLSearchParams(location.search);
+    if (params.get('upload') !== '1') return;
+
+    params.delete('upload');
+    const nextSearch = params.toString();
+    const nextUrl = nextSearch
+      ? `${location.pathname}?${nextSearch}`
+      : location.pathname;
+    nav(nextUrl, { replace: true });
+
+    if (uploadScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(uploadScrollRafRef.current);
+    }
+    uploadScrollRafRef.current = window.requestAnimationFrame(() => {
+      uploadScrollRafRef.current = null;
+      const node = uploadSectionRef.current;
+      if (!node || !isMountedRef.current) return;
+      const reduceMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      node.scrollIntoView({
+        behavior: reduceMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
+      node.focus?.({ preventScroll: true });
+    });
+
+    setUploadHighlight(true);
+    if (uploadHighlightTimerRef.current !== null) {
+      window.clearTimeout(uploadHighlightTimerRef.current);
+    }
+    uploadHighlightTimerRef.current = window.setTimeout(() => {
+      uploadHighlightTimerRef.current = null;
+      if (isMountedRef.current) {
+        setUploadHighlight(false);
+      }
+    }, 1500);
+  }, [rootMode, canUpload, location.pathname, location.search, nav]);
+
+  // Сброс раскрытого состояния карточек/формы при выходе из корневого /edit
+  useEffect(() => {
+    if (!rootMode) {
+      setSelectedCardId(null);
+      setRenamingCardId(null);
+      setConfirmDeleteCardId(null);
+      setCreateFormOpen(false);
+    }
+  }, [rootMode]);
+
+  useEffect(() => {
+    if (rootMode && createFormOpen) {
+      createTitleInputRef.current?.focus();
+    }
+  }, [rootMode, createFormOpen]);
 
   useEffect(() => {
     if (!canUpload) return undefined;
     const controller = new AbortController();
 
-    fetch(UPLOAD_CONFIG_API, {
+    fetch(PLACES_API, {
       credentials: 'include',
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!data || !isMountedRef.current) return;
-        const maxPhotoMb =
-          Number(data.maxPhotoMb) > 0
-            ? Number(data.maxPhotoMb)
-            : DEFAULT_UPLOAD_CONFIG.maxPhotoMb;
-        const maxVideoMb =
-          Number(data.maxVideoMb) > 0
-            ? Number(data.maxVideoMb)
-            : DEFAULT_UPLOAD_CONFIG.maxVideoMb;
-        const chunkUploadThresholdMb =
-          Number(data.chunkUploadThresholdMb) > 0
-            ? Number(data.chunkUploadThresholdMb)
-            : DEFAULT_UPLOAD_CONFIG.chunkUploadThresholdMb;
-        const chunkSizeMb =
-          Number(data.chunkSizeMb) > 0
-            ? Number(data.chunkSizeMb)
-            : DEFAULT_UPLOAD_CONFIG.chunkSizeMb;
-        const largeChunkSizeMb =
-          Number(data.largeChunkSizeMb) > 0
-            ? Number(data.largeChunkSizeMb)
-            : DEFAULT_UPLOAD_CONFIG.largeChunkSizeMb;
-        const multipartEnabled = data.multipartEnabled !== false;
-        const maxFiles =
-          Number(data.maxFiles) > 0
-            ? Number(data.maxFiles)
-            : DEFAULT_UPLOAD_CONFIG.maxFiles;
-        const maxVideoDurationSec =
-          Number(data.maxVideoDurationSec) > 0
-            ? Number(data.maxVideoDurationSec)
-            : DEFAULT_UPLOAD_CONFIG.maxVideoDurationSec;
-        const imageExtensions =
-          Array.isArray(data.imageExtensions) && data.imageExtensions.length > 0
-            ? data.imageExtensions
-            : IMAGE_UPLOAD_EXTENSIONS;
-        const videoExtensions =
-          Array.isArray(data.videoExtensions) && data.videoExtensions.length > 0
-            ? data.videoExtensions
-            : VIDEO_UPLOAD_EXTENSIONS;
-
-        setUploadConfig({
-          maxPhotoMb,
-          maxVideoMb,
-          chunkUploadThresholdMb,
-          chunkSizeMb,
-          largeChunkSizeMb,
-          multipartEnabled,
-          maxFiles,
-          maxVideoDurationSec,
-          imageExtensions,
-          videoExtensions,
-          accept: buildAcceptFromConfig(imageExtensions, videoExtensions),
-        });
+        if (!data || !isMountedRef.current || controller.signal.aborted) {
+          return;
+        }
+        setSavedPlaces(
+          sortSavedPlacesList(Array.isArray(data?.places) ? data.places : []),
+        );
       })
       .catch(() => {
-        // используем значения по умолчанию
+        // non-fatal: user can still pick coordinates directly on map
       });
 
     return () => controller.abort();
   }, [canUpload]);
+
+  const handleCreateSavedPlace = useCallback(
+    async ({ name, latitude, longitude, radiusM, icon } = {}) => {
+      try {
+        const res = await csrfFetch(PLACES_API, {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            latitude,
+            longitude,
+            ...(radiusM !== undefined ? { radiusM } : {}),
+            ...(icon !== undefined ? { icon } : {}),
+          }),
+        });
+        const { data } = await parseApiResponse(
+          res,
+          tRef.current('places.errorSave'),
+        );
+        const created = data?.place || null;
+        if (created && isMountedRef.current) {
+          setSavedPlaces((prev) =>
+            sortSavedPlacesList([
+              created,
+              ...prev.filter((p) => String(p.id) !== String(created.id)),
+            ]),
+          );
+          notify({
+            status: 'success',
+            message: tRef.current('places.savedToast', {
+              name: created.name || name || '',
+            }),
+          });
+        }
+        return created;
+      } catch (err) {
+        if (isMountedRef.current) {
+          notifyError(err, tRef.current('places.errorSave'));
+        }
+        throw err;
+      }
+    },
+    [csrfFetch],
+  );
+
+  const handleDeleteSavedPlace = useCallback(
+    async (placeId) => {
+      try {
+        const res = await csrfFetch(
+          `${PLACES_API}/${encodeURIComponent(placeId)}`,
+          {
+            method: 'DELETE',
+          },
+        );
+        await parseApiResponse(res, tRef.current('places.errorDelete'));
+        if (isMountedRef.current) {
+          setSavedPlaces((prev) =>
+            prev.filter((p) => String(p.id) !== String(placeId)),
+          );
+          notify({
+            status: 'success',
+            message: tRef.current('places.deletedToast'),
+          });
+        }
+      } catch (err) {
+        if (isMountedRef.current) {
+          notifyError(err, tRef.current('places.errorDelete'));
+        }
+        throw err;
+      }
+    },
+    [csrfFetch],
+  );
+
+  useEffect(() => {
+    if (!canUpload) return undefined;
+    const controller = new AbortController();
+
+    void (async () => {
+      try {
+        const requestController = new AbortController();
+        const onOuterAbort = () => requestController.abort();
+        controller.signal.addEventListener('abort', onOuterAbort, {
+          once: true,
+        });
+        const timeoutId = window.setTimeout(() => {
+          requestController.abort();
+        }, UPLOAD_CONFIG_TIMEOUT_MS);
+        try {
+          const res = await fetch(UPLOAD_CONFIG_API, {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+            signal: requestController.signal,
+          });
+          const data = res.ok ? await res.json() : null;
+          if (
+            !data ||
+            !isMountedRef.current ||
+            controller.signal.aborted ||
+            requestController.signal.aborted
+          ) {
+            return;
+          }
+          const normalized = normalizeUploadConfigPatch(
+            data,
+            DEFAULT_UPLOAD_CONFIG,
+          );
+          setUploadConfig({
+            ...normalized,
+            accept: buildAcceptFromConfig(
+              normalized.imageExtensions,
+              normalized.videoExtensions,
+            ),
+          });
+        } finally {
+          window.clearTimeout(timeoutId);
+          controller.signal.removeEventListener('abort', onOuterAbort);
+        }
+      } catch {
+        // используем значения по умолчанию
+      } finally {
+        if (isMountedRef.current && !controller.signal.aborted) {
+          setUploadConfigLoaded(true);
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [canUpload]);
+
+  const handleConsumeInitialFiles = useCallback(() => {
+    setHandoffFilesState((prev) =>
+      prev.files ? { folderPath: '', files: null } : prev,
+    );
+  }, []);
 
   const handleAddFiles = useCallback(
     (selectedFiles, { skippedDirectories = 0 } = {}) => {
@@ -942,14 +2173,15 @@ export default function GalleryEdit() {
       }
 
       const currentItems = uploadItemsRef.current;
-      const remaining = Math.max(
-        0,
-        uploadConfig.maxFiles - currentItems.length,
-      );
+      const queueLimit =
+        uploadConfig.maxQueueFiles > 0
+          ? uploadConfig.maxQueueFiles
+          : MAX_QUEUE_FILES;
+      const remaining = Math.max(0, queueLimit - currentItems.length);
       let acceptedCandidates = validCandidates;
       if (validCandidates.length > remaining) {
         acceptedCandidates = validCandidates.slice(0, remaining);
-        warnings.push(t('upload.warnMaxFiles', { max: uploadConfig.maxFiles }));
+        warnings.push(t('upload.warnMaxFiles', { max: queueLimit }));
       }
 
       if (acceptedCandidates.length > 0) {
@@ -1175,8 +2407,8 @@ export default function GalleryEdit() {
         if (res.status === 401) {
           invalidateSessionCache();
           invalidateAllGalleryCaches();
-          void clearAllOfflineCaches();
-          nav('/login', { replace: true });
+          void clearAllOfflineCaches({ preserveShell: true });
+          nav('/login?reason=expired', { replace: true });
           return;
         }
         if (res.status === 403) {
@@ -1217,8 +2449,7 @@ export default function GalleryEdit() {
               const isDirty =
                 existing.title !== prevBase.title ||
                 existing.year !== prevBase.year ||
-                existing.category !== prevBase.category ||
-                existing.sortOrder !== prevBase.sortOrder;
+                existing.category !== prevBase.category;
               if (isDirty) {
                 nextForms[card.id] = existing;
                 continue;
@@ -1297,8 +2528,8 @@ export default function GalleryEdit() {
         if (res.status === 401) {
           invalidateSessionCache();
           invalidateAllGalleryCaches();
-          void clearAllOfflineCaches();
-          nav('/login', { replace: true });
+          void clearAllOfflineCaches({ preserveShell: true });
+          nav('/login?reason=expired', { replace: true });
           return;
         }
         if (res.status === 403) {
@@ -1396,12 +2627,36 @@ export default function GalleryEdit() {
       .sort((a, b) => b.sortOrder - a.sortOrder || b.id - a.id);
   }, [cards]);
 
+  const cardTitleByPath = useMemo(() => {
+    const map = new Map();
+    for (const card of cards) {
+      const clean = normalizeAlbumPath(card?.path);
+      if (clean && card?.title) {
+        map.set(clean, card.title);
+      }
+    }
+    return map;
+  }, [cards]);
+
   const activeCard = useMemo(() => {
     if (!targetPathFromUrl) {
       return null;
     }
     return cards.find((card) => card.path === targetPathFromUrl) || null;
   }, [cards, targetPathFromUrl]);
+
+  useEffect(() => {
+    const nextId = activeCard?.id ?? null;
+    if (nextId !== syncedMapCardIdRef.current) {
+      syncedMapCardIdRef.current = nextId;
+      setAlbumMapForm(toAlbumMapForm(activeCard));
+      setAlbumMapDirty(false);
+      return;
+    }
+    if (activeCard && !albumMapDirtyRef.current) {
+      setAlbumMapForm(toAlbumMapForm(activeCard));
+    }
+  }, [activeCard]);
 
   useTitle(
     rootMode
@@ -1437,7 +2692,7 @@ export default function GalleryEdit() {
     setCreateForm((prev) => ({ ...prev, [field]: value }));
   };
 
-  const setEditField = (cardId, field, value) => {
+  const setEditField = useCallback((cardId, field, value) => {
     setEditForms((prev) => ({
       ...prev,
       [cardId]: {
@@ -1445,9 +2700,9 @@ export default function GalleryEdit() {
         [field]: value,
       },
     }));
-  };
+  }, []);
 
-  const toggleCardUrlOpen = (cardId) => {
+  const toggleCardUrlOpen = useCallback((cardId) => {
     setOpenUrlCardIds((prev) => {
       const next = new Set(prev);
       if (next.has(cardId)) {
@@ -1457,7 +2712,150 @@ export default function GalleryEdit() {
       }
       return next;
     });
-  };
+  }, []);
+
+  const resetCardDraftForm = useCallback((cardId) => {
+    const serverCard = cardsRef.current.find((c) => c.id === cardId);
+    if (serverCard) {
+      setEditForms((prev) => ({
+        ...prev,
+        [cardId]: toEditForm(serverCard),
+      }));
+    }
+    setOpenUrlCardIds((prev) => {
+      if (!prev.has(cardId)) return prev;
+      const next = new Set(prev);
+      next.delete(cardId);
+      return next;
+    });
+  }, []);
+
+  const handleCloseCreateForm = useCallback(() => {
+    if (creatingCardRef.current) return;
+    setCreateFormOpen(false);
+    setCreateForm({
+      year: String(new Date().getFullYear()),
+      category: '',
+      title: '',
+    });
+    setCreateSlugManual(false);
+    setCreateUrlOpen(false);
+  }, []);
+
+  const handleToggleCreateForm = useCallback(() => {
+    if (createFormOpen) {
+      handleCloseCreateForm();
+      return;
+    }
+    if (renamingCardId !== null) {
+      resetCardDraftForm(renamingCardId);
+      setRenamingCardId(null);
+    }
+    setConfirmDeleteCardId(null);
+    setSelectedCardId(null);
+    setCreateFormOpen(true);
+  }, [
+    createFormOpen,
+    handleCloseCreateForm,
+    renamingCardId,
+    resetCardDraftForm,
+  ]);
+
+  const handleToggleSelectCard = useCallback(
+    (cardId) => {
+      if (selectedCardId === cardId) {
+        if (renamingCardId === cardId) {
+          resetCardDraftForm(cardId);
+          setRenamingCardId(null);
+        }
+        if (confirmDeleteCardId === cardId) {
+          setConfirmDeleteCardId(null);
+        }
+        setSelectedCardId(null);
+        return;
+      }
+      if (renamingCardId !== null && renamingCardId !== cardId) {
+        resetCardDraftForm(renamingCardId);
+        setRenamingCardId(null);
+      }
+      setConfirmDeleteCardId(null);
+      setSelectedCardId(cardId);
+    },
+    [selectedCardId, renamingCardId, confirmDeleteCardId, resetCardDraftForm],
+  );
+
+  const handleStartRenameCard = useCallback(
+    (card) => {
+      if (!card) return;
+      if (renamingCardId !== null && renamingCardId !== card.id) {
+        resetCardDraftForm(renamingCardId);
+      }
+      setEditForms((prev) => ({
+        ...prev,
+        [card.id]: toEditForm(card),
+      }));
+      setConfirmDeleteCardId(null);
+      setSelectedCardId(card.id);
+      setRenamingCardId(card.id);
+    },
+    [renamingCardId, resetCardDraftForm],
+  );
+
+  const handleCancelRenameCard = useCallback(
+    (card) => {
+      if (!card) return;
+      resetCardDraftForm(card.id);
+      setRenamingCardId((prev) => (prev === card.id ? null : prev));
+    },
+    [resetCardDraftForm],
+  );
+
+  useEffect(() => {
+    if (
+      !rootMode ||
+      (confirmDeleteCardId === null &&
+        renamingCardId === null &&
+        selectedCardId === null &&
+        !createFormOpen)
+    ) {
+      return undefined;
+    }
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) {
+        return;
+      }
+      if (confirmDeleteCardId !== null) {
+        event.preventDefault();
+        setConfirmDeleteCardId(null);
+        return;
+      }
+      if (renamingCardId !== null) {
+        event.preventDefault();
+        resetCardDraftForm(renamingCardId);
+        setRenamingCardId(null);
+        return;
+      }
+      if (selectedCardId !== null) {
+        event.preventDefault();
+        setSelectedCardId(null);
+        return;
+      }
+      if (createFormOpen && !creatingCardRef.current) {
+        event.preventDefault();
+        handleCloseCreateForm();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [
+    rootMode,
+    confirmDeleteCardId,
+    renamingCardId,
+    selectedCardId,
+    createFormOpen,
+    resetCardDraftForm,
+    handleCloseCreateForm,
+  ]);
 
   const buildPath = (yearRaw, categoryRaw) => {
     const year = String(yearRaw || '')
@@ -1475,6 +2873,9 @@ export default function GalleryEdit() {
 
   const handleCreateCard = async (event) => {
     event.preventDefault();
+    if (creatingCard || creatingCardRef.current) {
+      return;
+    }
 
     try {
       const title = createForm.title.trim();
@@ -1490,20 +2891,14 @@ export default function GalleryEdit() {
       }
       const { year, path } = buildPath(createForm.year, effectiveCategory);
 
-      const sortRaw = createForm.sortOrder.trim();
-      if (sortRaw && !/^-?\d+$/.test(sortRaw)) {
-        throw validationError(t('galleryEdit.validationSortOrder'));
-      }
-
       const payload = {
         path,
         year: Number(year),
         title,
       };
-      if (sortRaw) {
-        payload.sortOrder = Number(sortRaw);
-      }
 
+      creatingCardRef.current = true;
+      setCreatingCard(true);
       const res = await csrfFetch(CARDS_API, {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -1519,19 +2914,28 @@ export default function GalleryEdit() {
         status,
         message: t('galleryEdit.albumCreatedMessage', { title }),
       });
-      setCreateForm((prev) => ({
-        ...prev,
-        category: '',
-        title: '',
-        sortOrder: '',
-      }));
-      setCreateSlugManual(false);
-      setCreateUrlOpen(false);
+      if (isMountedRef.current) {
+        setCreateForm((prev) => ({
+          ...prev,
+          category: '',
+          title: '',
+        }));
+        setCreateSlugManual(false);
+        setCreateUrlOpen(false);
+        setCreateFormOpen(false);
+      }
 
       await loadCards();
-      nav(`/edit/${createdPath}`);
+      if (isMountedRef.current) {
+        nav(`/edit/${createdPath}`);
+      }
     } catch (err) {
       notifyError(err, t('galleryList.createError'));
+    } finally {
+      creatingCardRef.current = false;
+      if (isMountedRef.current) {
+        setCreatingCard(false);
+      }
     }
   };
 
@@ -1547,21 +2951,20 @@ export default function GalleryEdit() {
       throw validationError(t('galleryEdit.validationTitleRequired'));
     }
 
-    const sortRaw = form.sortOrder.trim();
-    if (!/^-?\d+$/.test(sortRaw)) {
-      throw validationError(t('galleryEdit.validationSortOrder'));
-    }
-
     return {
       path,
       year: Number(year),
       title,
-      sortOrder: Number(sortRaw),
     };
   };
 
   const handleSaveCard = async (card) => {
+    if (busyCardId !== null || busyCardIdRef.current !== null) {
+      return;
+    }
+
     try {
+      busyCardIdRef.current = card.id;
       setBusyCardId(card.id);
       const payload = buildPatchFromForm(card.id);
       const oldPath = card.path;
@@ -1580,24 +2983,41 @@ export default function GalleryEdit() {
         status,
         message: t('galleryEdit.albumUpdatedMessage', { title: payload.title }),
       });
+      if (isMountedRef.current) {
+        setRenamingCardId((prev) => (prev === card.id ? null : prev));
+        setOpenUrlCardIds((prev) => {
+          if (!prev.has(card.id)) return prev;
+          const next = new Set(prev);
+          next.delete(card.id);
+          return next;
+        });
+      }
       await loadCards({ resetCardIds: [card.id] });
 
-      if (targetPathFromUrl === oldPath && oldPath !== payload.path) {
+      if (
+        isMountedRef.current &&
+        targetPathFromUrl === oldPath &&
+        oldPath !== payload.path
+      ) {
         nav(`/edit/${normalizeAlbumPath(payload.path)}`);
       }
     } catch (err) {
       notifyError(err, t('galleryEdit.saveAlbumError'));
     } finally {
-      setBusyCardId(null);
+      busyCardIdRef.current = null;
+      if (isMountedRef.current) {
+        setBusyCardId(null);
+      }
     }
   };
 
   const handleDeleteCard = async (card) => {
-    if (busyCardId !== null) {
+    if (busyCardId !== null || busyCardIdRef.current !== null) {
       return;
     }
 
     try {
+      busyCardIdRef.current = card.id;
       setBusyCardId(card.id);
       const res = await csrfFetch(`${CARDS_API}/${card.id}`, {
         method: 'DELETE',
@@ -1607,106 +3027,120 @@ export default function GalleryEdit() {
         t('galleryEdit.deleteAlbumError'),
       );
       setConfirmDeleteCardId(null);
+      setSelectedCardId((prev) => (prev === card.id ? null : prev));
+      setRenamingCardId((prev) => (prev === card.id ? null : prev));
       invalidateAllGalleryCaches();
       notify({
         status,
         message: t('galleryEdit.albumDeletedMessage', { path: card.path }),
       });
 
-      if (targetPathFromUrl === card.path) {
+      if (isMountedRef.current && targetPathFromUrl === card.path) {
         nav('/edit');
       }
       await loadCards();
     } catch (err) {
       notifyError(err, t('galleryEdit.deleteAlbumError'));
     } finally {
-      setBusyCardId(null);
-    }
-  };
-
-  const handleMoveCard = async (cardId, direction) => {
-    if (busyCardId !== null || movingCards) {
-      return;
-    }
-    const ordered = sortedCards;
-    const idx = ordered.findIndex((card) => card.id === cardId);
-    const targetIdx = idx + direction;
-    if (idx < 0 || targetIdx < 0 || targetIdx >= ordered.length) {
-      return;
-    }
-
-    const current = ordered[idx];
-    const swapWith = ordered[targetIdx];
-
-    const updates = [];
-    if (Number(current.sortOrder) !== Number(swapWith.sortOrder)) {
-      updates.push(
-        { id: current.id, sortOrder: Number(swapWith.sortOrder) },
-        { id: swapWith.id, sortOrder: Number(current.sortOrder) },
-      );
-    } else {
-      const reordered = moveArrayItem(ordered, idx, targetIdx);
-      const total = reordered.length;
-      for (let i = 0; i < total; i += 1) {
-        const nextSortOrder = (total - i) * 10;
-        if (Number(reordered[i].sortOrder) !== nextSortOrder) {
-          updates.push({ id: reordered[i].id, sortOrder: nextSortOrder });
-        }
-      }
-    }
-
-    if (updates.length === 0) {
-      return;
-    }
-
-    let anyUpdated = false;
-    try {
-      setMovingCards(true);
-      setBusyCardId(cardId);
-      let firstStatus = 'success';
-      const batches = chunkArray(updates, 4);
-      for (const batch of batches) {
-        const responses = await Promise.all(
-          batch.map((entry) =>
-            csrfFetch(`${CARDS_API}/${entry.id}`, {
-              method: 'PUT',
-              body: JSON.stringify({ sortOrder: entry.sortOrder }),
-            }),
-          ),
-        );
-        const parsed = await Promise.all(
-          responses.map((res) =>
-            parseApiResponse(res, t('galleryEdit.orderUpdateError')),
-          ),
-        );
-        anyUpdated = true;
-        if (firstStatus === 'success' && parsed[0]?.status) {
-          firstStatus = parsed[0].status;
-        }
-      }
-      invalidateAllGalleryCaches();
-      notify({
-        status: firstStatus,
-        message: t('galleryEdit.orderUpdatedMessage', {
-          title: current.title || current.path,
-        }),
-      });
-      await loadCards({ resetCardIds: updates.map((u) => u.id) });
-    } catch (err) {
-      notifyError(err, t('galleryEdit.orderUpdateError'));
-      if (anyUpdated) {
-        invalidateAllGalleryCaches();
-        await loadCards({ resetCardIds: updates.map((u) => u.id) });
-      }
-    } finally {
+      busyCardIdRef.current = null;
       if (isMountedRef.current) {
-        setMovingCards(false);
         setBusyCardId(null);
       }
     }
   };
 
+  const commitAlbumReorder = useCallback(
+    async (fromIndex, toIndex) => {
+      if (
+        busyCardId !== null ||
+        busyCardIdRef.current !== null ||
+        reorderingAlbums ||
+        reorderingAlbumsRef.current
+      ) {
+        return;
+      }
+      const prevCards = sortedCards;
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= prevCards.length ||
+        toIndex >= prevCards.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+
+      const { nextCards } = applyOptimisticAlbumOrder(
+        prevCards,
+        fromIndex,
+        toIndex,
+      );
+      const payload = buildAlbumReorderPayload(nextCards);
+
+      reorderingAlbumsRef.current = true;
+      setCards(nextCards);
+      setReorderingAlbums(true);
+      try {
+        const res = await csrfFetch(CARDS_REORDER_API, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        const { data } = await parseApiResponse(
+          res,
+          tRef.current('edit.reorderAlbumsError'),
+        );
+        if (!isMountedRef.current) return;
+        if (Array.isArray(data?.cards) && data.cards.length > 0) {
+          setCards((cur) => mergeServerReorderedCards(cur, data.cards));
+        }
+        invalidateAllGalleryCaches();
+        notify({
+          status: 'success',
+          message: tRef.current('edit.reorderAlbumsSaved'),
+        });
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        setCards(prevCards);
+        notifyError(err, tRef.current('edit.reorderAlbumsError'));
+      } finally {
+        reorderingAlbumsRef.current = false;
+        if (isMountedRef.current) {
+          setReorderingAlbums(false);
+        }
+      }
+    },
+    [busyCardId, csrfFetch, reorderingAlbums, sortedCards],
+  );
+
+  const handleAlbumDragEnd = useCallback(
+    (event) => {
+      if (
+        reorderingAlbums ||
+        reorderingAlbumsRef.current ||
+        busyCardId !== null ||
+        busyCardIdRef.current !== null ||
+        event?.canceled ||
+        !event?.operation?.target
+      ) {
+        return;
+      }
+      const resolved = resolveAlbumDragIndices(
+        sortedCards,
+        event?.operation?.source,
+        event?.operation?.target,
+      );
+      if (!resolved) {
+        return;
+      }
+      void commitAlbumReorder(resolved.fromIndex, resolved.toIndex);
+    },
+    [busyCardId, commitAlbumReorder, reorderingAlbums, sortedCards],
+  );
+
   const handleCreateCardFromPath = async () => {
+    if (creatingCard || creatingCardRef.current) {
+      return;
+    }
     if (!CARD_PATH_RE.test(targetPathFromUrl)) {
       notify({
         status: 'warning',
@@ -1716,6 +3150,8 @@ export default function GalleryEdit() {
     }
 
     const [, category = ''] = targetPathFromUrl.split('/');
+    creatingCardRef.current = true;
+    setCreatingCard(true);
     try {
       const res = await csrfFetch(CARDS_API, {
         method: 'POST',
@@ -1738,6 +3174,11 @@ export default function GalleryEdit() {
       await loadCards();
     } catch (err) {
       notifyError(err, t('galleryEdit.cardCreateError'));
+    } finally {
+      creatingCardRef.current = false;
+      if (isMountedRef.current) {
+        setCreatingCard(false);
+      }
     }
   };
 
@@ -1755,34 +3196,48 @@ export default function GalleryEdit() {
   const rootFormsDirty = useMemo(() => {
     if (!rootMode) return false;
     if (
-      createForm.title.trim() !== '' ||
-      createForm.category.trim() !== '' ||
-      createForm.sortOrder.trim() !== ''
+      createFormOpen &&
+      (createForm.title.trim() !== '' || createForm.category.trim() !== '')
     ) {
       return true;
     }
-    return cards.some((card) => {
-      const form = editForms[card.id];
-      if (!form) return false;
-      const base = toEditForm(card);
-      return (
-        form.title !== base.title ||
-        form.year !== base.year ||
-        form.category !== base.category ||
-        form.sortOrder !== base.sortOrder
-      );
-    });
-  }, [rootMode, createForm, cards, editForms]);
+    if (renamingCardId !== null) {
+      const card = cards.find((entry) => entry.id === renamingCardId);
+      const form = card ? editForms[card.id] : null;
+      if (card && form) {
+        const base = toEditForm(card);
+        return (
+          form.title !== base.title ||
+          form.year !== base.year ||
+          form.category !== base.category
+        );
+      }
+    }
+    return false;
+  }, [rootMode, createFormOpen, createForm, renamingCardId, cards, editForms]);
 
   // Защищаем несохранённые правки карточек на корневом экране,
-  // а внутри альбома — несохранённый порядок и неотправленные файлы;
+  // а внутри альбома — несохранённый порядок, настройки карты и неотправленные файлы;
   // после нажатия «Загрузить» загрузка живёт глобально в UploadContext.
   useUnsavedGuard(
-    rootMode ? rootFormsDirty : reorderDirty || uploadItems.length > 0,
+    rootMode
+      ? rootFormsDirty
+      : reorderDirty || uploadItems.length > 0 || albumMapDirty,
   );
 
   const loadGalleryItems = useCallback(
     async ({ silent = false } = {}) => {
+      if (
+        silent &&
+        (reorderDirtyRef.current ||
+          mediaActionBusyKeysRef.current.size > 0 ||
+          batchBusyRef.current ||
+          batchGeoSavingRef.current ||
+          savingReorderRef.current ||
+          sortingByDateRef.current)
+      ) {
+        return;
+      }
       galleryLoadAbortRef.current?.abort();
       galleryLoadAbortRef.current = null;
       const seq = ++galleryLoadSeqRef.current;
@@ -1810,6 +3265,7 @@ export default function GalleryEdit() {
             prefix,
             limit: '1000',
             includeDeleted: '1',
+            includeHiddenGeo: '1',
           });
           if (continuationToken) {
             params.set('continuationToken', continuationToken);
@@ -1831,8 +3287,8 @@ export default function GalleryEdit() {
           if (res.status === 401) {
             invalidateSessionCache();
             invalidateAllGalleryCaches();
-            void clearAllOfflineCaches();
-            nav('/login', { replace: true });
+            void clearAllOfflineCaches({ preserveShell: true });
+            nav('/login?reason=expired', { replace: true });
             return;
           }
           if (res.status === 403) {
@@ -1851,6 +3307,9 @@ export default function GalleryEdit() {
             controller.signal.aborted
           ) {
             return;
+          }
+          if (!continuationToken && data?.mapConfig !== undefined) {
+            setEditMapConfig(data.mapConfig ?? null);
           }
           const batch = Array.isArray(data?.items) ? data.items : [];
           fetched.push(...batch);
@@ -1881,9 +3340,17 @@ export default function GalleryEdit() {
         const activeItems = deduped.filter((item) => !item?.isPendingDeletion);
         const pendingItems = deduped.filter((item) => item?.isPendingDeletion);
 
-        // При тихой фоновой синхронизации не затираем несохранённый drag-порядок
-        if (silent && reorderDirtyRef.current) {
-          setGalleryPendingDeleteItems(pendingItems);
+        // При тихой фоновой синхронизации не затираем несохранённый drag-порядок,
+        // корзину или результаты активных медиа-мутаций
+        if (
+          silent &&
+          (reorderDirtyRef.current ||
+            mediaActionBusyKeysRef.current.size > 0 ||
+            batchBusyRef.current ||
+            batchGeoSavingRef.current ||
+            savingReorderRef.current ||
+            sortingByDateRef.current)
+        ) {
           return;
         }
 
@@ -1926,6 +3393,320 @@ export default function GalleryEdit() {
   useEffect(() => {
     loadGalleryItems();
   }, [loadGalleryItems]);
+
+  const pollReconcileStatus = useCallback(
+    async (statusKey, prefix, loadingToastId = null) => {
+      reconcilePollAbortRef.current?.abort();
+      const controller = new AbortController();
+      reconcilePollAbortRef.current = controller;
+      if (loadingToastId) {
+        reconcileToastIdRef.current = loadingToastId;
+      }
+
+      const dismissLoadingToast = () => {
+        if (loadingToastId) {
+          sileo.dismiss(loadingToastId);
+          if (reconcileToastIdRef.current === loadingToastId) {
+            reconcileToastIdRef.current = null;
+          }
+        }
+      };
+
+      try {
+        for (let attempt = 0; attempt < RECONCILE_POLL_ATTEMPTS; attempt += 1) {
+          if (!isMountedRef.current || controller.signal.aborted) {
+            return;
+          }
+
+          const res = await fetch(
+            `${RECONCILE_STATUS_API}?statusKey=${encodeURIComponent(statusKey)}`,
+            {
+              credentials: 'include',
+              headers: { Accept: 'application/json' },
+              signal: controller.signal,
+            },
+          );
+
+          if (!isMountedRef.current || controller.signal.aborted) {
+            return;
+          }
+
+          if (res.status === 401) {
+            invalidateSessionCache();
+            invalidateAllGalleryCaches();
+            void clearAllOfflineCaches({ preserveShell: true });
+            nav('/login?reason=expired', { replace: true });
+            return;
+          }
+          if (res.status === 403) {
+            reconcileActiveRef.current = false;
+            setReconcileState(null);
+            return;
+          }
+          if (res.status === 404 && attempt < 5) {
+            await sleep(RECONCILE_POLL_DELAY_MS, controller.signal);
+            continue;
+          }
+
+          const { data } = await parseApiResponse(
+            res,
+            tRef.current('edit.reconcileError'),
+          );
+          if (!isMountedRef.current || controller.signal.aborted) {
+            return;
+          }
+
+          const parsed = parseReconcileStatusPayload(data);
+          const progressText = formatReconcileMetricsText(parsed, tRef.current);
+
+          if (parsed.status === 'done' || parsed.status === 'completed') {
+            reconcileActiveRef.current = false;
+            setReconcileState(null);
+            dismissLoadingToast();
+            invalidateAllGalleryCaches();
+            const doneSummary = formatReconcileMetricsText(
+              parsed,
+              tRef.current,
+              { done: true },
+            );
+            notify({
+              status: 'success',
+              title: tRef.current('common.done'),
+              message: doneSummary,
+            });
+            void loadCards();
+            if (
+              !rootModeRef.current &&
+              activeFolderPathRef.current === prefix
+            ) {
+              void loadGalleryItems({ silent: true });
+            }
+            return;
+          }
+
+          if (parsed.status === 'error' || parsed.status === 'failed') {
+            reconcileActiveRef.current = false;
+            setReconcileState(null);
+            dismissLoadingToast();
+            notifyError(
+              new Error(parsed.error || tRef.current('edit.reconcileError')),
+              tRef.current('edit.reconcileError'),
+            );
+            return;
+          }
+
+          setReconcileState({
+            active: true,
+            prefix,
+            statusKey,
+            ...parsed,
+          });
+
+          if (loadingToastId) {
+            sileo.show({
+              id: loadingToastId,
+              type: 'loading',
+              title: tRef.current('edit.reconcileButton'),
+              description: progressText,
+              duration: null,
+            });
+          }
+
+          await sleep(RECONCILE_POLL_DELAY_MS, controller.signal);
+        }
+
+        if (isMountedRef.current && !controller.signal.aborted) {
+          reconcileActiveRef.current = false;
+          setReconcileState(null);
+          dismissLoadingToast();
+          notify({
+            status: 'info',
+            message: tRef.current('galleryEdit.reconcileBackgroundNote'),
+          });
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
+          return;
+        }
+        if (isMountedRef.current) {
+          reconcileActiveRef.current = false;
+          setReconcileState(null);
+          notifyError(err, tRef.current('edit.reconcileError'));
+        }
+      } finally {
+        dismissLoadingToast();
+        if (reconcilePollAbortRef.current === controller) {
+          reconcilePollAbortRef.current = null;
+          reconcileActiveRef.current = false;
+        }
+      }
+    },
+    [loadCards, loadGalleryItems, nav],
+  );
+
+  const checkActiveReconcile = useCallback(async () => {
+    if (!isAdmin) {
+      return;
+    }
+    try {
+      const res = await fetch(RECONCILE_ACTIVE_API, {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (!isMountedRef.current || !res.ok) {
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (!isMountedRef.current || !data?.active || !data?.job?.statusKey) {
+        return;
+      }
+      const jobPrefix = normalizeAlbumPath(
+        data.job.prefix || data.job.folderPath || '',
+      );
+      const statusKey = String(data.job.statusKey || '').trim();
+      if (!statusKey) {
+        return;
+      }
+      reconcileActiveRef.current = true;
+      setReconcileState({
+        active: true,
+        prefix: jobPrefix,
+        statusKey,
+        status: 'running',
+        processed: 0,
+        total: 0,
+        created: 0,
+      });
+      void pollReconcileStatus(statusKey, jobPrefix, null);
+    } catch {
+      // не прерываем работу редактора при ошибке проверки активного reconcile
+    }
+  }, [isAdmin, pollReconcileStatus]);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      return;
+    }
+    void checkActiveReconcile();
+  }, [isAdmin, checkActiveReconcile]);
+
+  const handleStartReconcile = useCallback(
+    async (rawPrefix, { forceMetadataScan = false } = {}) => {
+      if (!isAdmin || reconcileState?.active || reconcileActiveRef.current) {
+        return;
+      }
+      const prefix = normalizeAlbumPath(rawPrefix);
+      if (!CARD_PATH_RE.test(prefix)) {
+        return;
+      }
+      reconcileActiveRef.current = true;
+      const loadingToastId = notifyLoading(
+        tRef.current('edit.reconcileStarted'),
+      );
+      reconcileToastIdRef.current = loadingToastId;
+      setReconcileState({
+        active: true,
+        prefix,
+        statusKey: '',
+        status: 'queued',
+        processed: 0,
+        total: 0,
+        created: 0,
+      });
+
+      try {
+        const res = await csrfFetch(RECONCILE_API, {
+          method: 'POST',
+          body: JSON.stringify({
+            prefix,
+            folderPath: prefix,
+            forceMetadataScan: Boolean(forceMetadataScan),
+          }),
+        });
+
+        if (res.status === 409) {
+          sileo.dismiss(loadingToastId);
+          if (reconcileToastIdRef.current === loadingToastId) {
+            reconcileToastIdRef.current = null;
+          }
+          reconcileActiveRef.current = false;
+          if (isMountedRef.current) {
+            setReconcileState(null);
+            notify({
+              status: 'warning',
+              message: tRef.current('edit.reconcileConflict'),
+            });
+            void checkActiveReconcile();
+          }
+          return;
+        }
+
+        const { data } = await parseApiResponse(
+          res,
+          tRef.current('edit.reconcileError'),
+        );
+        if (!isMountedRef.current) {
+          reconcileActiveRef.current = false;
+          sileo.dismiss(loadingToastId);
+          return;
+        }
+
+        const statusKey = String(data?.statusKey || '').trim();
+        if (!statusKey) {
+          reconcileActiveRef.current = false;
+          sileo.dismiss(loadingToastId);
+          setReconcileState(null);
+          notify({
+            status: 'success',
+            message: tRef.current('edit.reconcileDone'),
+          });
+          void loadCards();
+          if (!rootModeRef.current && activeFolderPathRef.current === prefix) {
+            void loadGalleryItems({ silent: true });
+          }
+          return;
+        }
+
+        setReconcileState({
+          active: true,
+          prefix,
+          statusKey,
+          status: 'queued',
+          processed: 0,
+          total: 0,
+          created: 0,
+        });
+        void pollReconcileStatus(statusKey, prefix, loadingToastId);
+      } catch (err) {
+        reconcileActiveRef.current = false;
+        sileo.dismiss(loadingToastId);
+        if (reconcileToastIdRef.current === loadingToastId) {
+          reconcileToastIdRef.current = null;
+        }
+        if (isMountedRef.current) {
+          setReconcileState(null);
+          if (err?.httpStatus === 409) {
+            notify({
+              status: 'warning',
+              message: tRef.current('edit.reconcileConflict'),
+            });
+            void checkActiveReconcile();
+          } else {
+            notifyError(err, tRef.current('edit.reconcileError'));
+          }
+        }
+      }
+    },
+    [
+      checkActiveReconcile,
+      csrfFetch,
+      isAdmin,
+      loadCards,
+      loadGalleryItems,
+      pollReconcileStatus,
+      reconcileState?.active,
+    ],
+  );
 
   // Автоматически обновляем сетку, когда фоновая обработка в UploadContext завершается
   useEffect(() => {
@@ -2031,8 +3812,8 @@ export default function GalleryEdit() {
           if (res.status === 401) {
             invalidateSessionCache();
             invalidateAllGalleryCaches();
-            void clearAllOfflineCaches();
-            nav('/login', { replace: true });
+            void clearAllOfflineCaches({ preserveShell: true });
+            nav('/login?reason=expired', { replace: true });
             const err = new Error(t('errors.sessionExpired'));
             err.status = 'warning';
             throw err;
@@ -2118,13 +3899,17 @@ export default function GalleryEdit() {
 
   const scheduleSilentSoftDeleteSync = useCallback(
     (folderPath) => {
+      clearSoftDeleteRefreshTimers();
       for (const delayMs of SOFT_DELETE_SYNC_DELAYS_MS) {
         const timerId = window.setTimeout(() => {
           softDeleteRefreshTimersRef.current.delete(timerId);
           if (
             !isMountedRef.current ||
             activeFolderPathRef.current !== folderPath ||
-            reorderDirtyRef.current
+            reorderDirtyRef.current ||
+            mediaActionBusyKeysRef.current.size > 0 ||
+            batchBusyRef.current ||
+            batchGeoSavingRef.current
           ) {
             return;
           }
@@ -2133,7 +3918,7 @@ export default function GalleryEdit() {
         softDeleteRefreshTimersRef.current.add(timerId);
       }
     },
-    [loadGalleryItems],
+    [clearSoftDeleteRefreshTimers, loadGalleryItems],
   );
 
   const sendRestoreWithRetry = useCallback(
@@ -2187,7 +3972,13 @@ export default function GalleryEdit() {
       } = {},
     ) => {
       const targetKey = restoreKeyOverride || item?.restoreKey || item?.key;
-      if (!targetKey || savingReorderRef.current || sortingByDateRef.current) {
+      if (
+        !targetKey ||
+        savingReorderRef.current ||
+        sortingByDateRef.current ||
+        batchBusyRef.current ||
+        batchGeoSavingRef.current
+      ) {
         return;
       }
 
@@ -2196,10 +3987,15 @@ export default function GalleryEdit() {
       const preserveCurrentOrder = reorderDirtyRef.current;
       const restoredKey = unwrapSoftDeletedPreviewKey(item?.key || targetKey);
       const targetCanonicalBase = extractCanonicalMediaBase(targetKey);
+      const busyKeys = Array.from(
+        new Set([item?.key, targetKey, restoredKey].filter(Boolean)),
+      );
 
-      if (isMountedRef.current) {
-        setMediaActionBusyKey(item.key);
+      if (!acquireMediaActionBusy(busyKeys)) {
+        return;
       }
+
+      cancelPendingGalleryLoads();
 
       if (
         isMountedRef.current &&
@@ -2265,6 +4061,7 @@ export default function GalleryEdit() {
         );
       }
 
+      let needsSilentResync = false;
       try {
         const restoreRes = await sendRestoreWithRetry(MEDIA_SOFT_DELETE_API, {
           path: folderSnapshot,
@@ -2330,17 +4127,70 @@ export default function GalleryEdit() {
                 : [{ ...item, optimisticPending: false }, ...prev],
             );
           } else {
-            void loadGalleryItems({ silent: true });
+            needsSilentResync = true;
           }
         }
         notifyError(err, tRef.current('galleryEdit.restoreFromTrashError'));
       } finally {
-        if (isMountedRef.current) {
-          setMediaActionBusyKey('');
+        releaseMediaActionBusy(busyKeys);
+        if (
+          needsSilentResync &&
+          isMountedRef.current &&
+          activeFolderPathRef.current === folderSnapshot
+        ) {
+          void loadGalleryItems({ silent: true });
         }
       }
     },
-    [loadGalleryItems, scheduleSilentSoftDeleteSync, sendRestoreWithRetry],
+    [
+      acquireMediaActionBusy,
+      cancelPendingGalleryLoads,
+      loadGalleryItems,
+      releaseMediaActionBusy,
+      scheduleSilentSoftDeleteSync,
+      sendRestoreWithRetry,
+    ],
+  );
+
+  const handleRestoreRootPendingItem = useCallback(
+    async (item) => {
+      const folderPath = normalizeAlbumPath(item?.folderPath);
+      const targetKey = item?.restoreKey || item?.key;
+      if (!folderPath || !targetKey) return;
+      if (!acquireMediaActionBusy([targetKey])) return;
+
+      try {
+        await sendRestoreWithRetry(MEDIA_SOFT_DELETE_API, {
+          path: folderPath,
+          key: targetKey,
+          action: 'restore',
+        });
+        invalidateGalleryFolderCache(folderPath);
+        if (isMountedRef.current) {
+          setRootPendingDeleteItems((prev) =>
+            prev.filter((entry) => entry.key !== item.key),
+          );
+          void loadCards();
+        }
+        notify({
+          status: 'success',
+          title: tRef.current('galleryView.restoredTitle'),
+          message: tRef.current('galleryView.restoredMessage'),
+        });
+      } catch (err) {
+        if (isMountedRef.current) {
+          notifyError(err, tRef.current('galleryEdit.restoreFromTrashError'));
+        }
+      } finally {
+        releaseMediaActionBusy([targetKey]);
+      }
+    },
+    [
+      acquireMediaActionBusy,
+      loadCards,
+      releaseMediaActionBusy,
+      sendRestoreWithRetry,
+    ],
   );
 
   // Мгновенное перемещение в корзину без диалога подтверждения + Sileo-тост «Отменить»
@@ -2350,10 +4200,18 @@ export default function GalleryEdit() {
         !item?.key ||
         savingReorderRef.current ||
         sortingByDateRef.current ||
+        batchBusyRef.current ||
+        batchGeoSavingRef.current ||
         item?.optimisticPending
       ) {
         return;
       }
+
+      if (!acquireMediaActionBusy([item.key])) {
+        return;
+      }
+
+      cancelPendingGalleryLoads();
 
       const folderSnapshot = activeFolderPathRef.current;
       const originalIndex = galleryItemsRef.current.findIndex(
@@ -2371,13 +4229,19 @@ export default function GalleryEdit() {
         optimisticPending: true,
       };
 
-      setMediaActionBusyKey(item.key);
       setGalleryItems((prev) => prev.filter((entry) => entry.key !== item.key));
       setReorderBaseOrder((prev) => prev.filter((k) => k !== item.key));
       setGalleryPendingDeleteItems((prev) => [
         optimisticDeletedItem,
         ...prev.filter((entry) => entry.key !== item.key),
       ]);
+
+      let busyReleased = false;
+      const releaseBusyOnce = () => {
+        if (busyReleased) return;
+        busyReleased = true;
+        releaseMediaActionBusy([item.key]);
+      };
 
       try {
         const res = await csrfFetch(MEDIA_SOFT_DELETE_API, {
@@ -2437,6 +4301,8 @@ export default function GalleryEdit() {
           scheduleSilentSoftDeleteSync(folderSnapshot);
         }
 
+        releaseBusyOnce();
+
         let undoClicked = false;
         const undoToastId = sileo.action({
           title: tRef.current('galleryEdit.trashedShortTitle'),
@@ -2484,12 +4350,17 @@ export default function GalleryEdit() {
         }
         notifyError(err, tRef.current('galleryView.trashError'));
       } finally {
-        if (isMountedRef.current) {
-          setMediaActionBusyKey('');
-        }
+        releaseBusyOnce();
       }
     },
-    [csrfFetch, handleRestoreMediaItem, scheduleSilentSoftDeleteSync],
+    [
+      acquireMediaActionBusy,
+      cancelPendingGalleryLoads,
+      csrfFetch,
+      handleRestoreMediaItem,
+      releaseMediaActionBusy,
+      scheduleSilentSoftDeleteSync,
+    ],
   );
 
   // 1-клик «Сделать обложкой»
@@ -2553,12 +4424,21 @@ export default function GalleryEdit() {
       !canUpload ||
       galleryItems.length === 0 ||
       savingReorder ||
-      sortingByDate
+      savingReorderRef.current ||
+      sortingByDate ||
+      sortingByDateRef.current ||
+      batchBusy ||
+      batchBusyRef.current ||
+      batchGeoSaving ||
+      batchGeoSavingRef.current ||
+      mediaActionBusyKeysRef.current.size > 0
     ) {
       return;
     }
 
     const folderSnapshot = targetPathFromUrl;
+    const sortSeq = ++sortByDateOpSeqRef.current;
+    sortingByDateRef.current = true;
     const loadingToastId = notifyLoading(t('galleryEdit.sortingByDateLoading'));
     setSortingByDate(true);
     reorderLastToastStageRef.current = '';
@@ -2615,8 +4495,11 @@ export default function GalleryEdit() {
         notifyError(err, t('galleryEdit.sortByDateError'));
       }
     } finally {
-      if (isMountedRef.current) {
-        setSortingByDate(false);
+      if (sortByDateOpSeqRef.current === sortSeq) {
+        sortingByDateRef.current = false;
+        if (isMountedRef.current) {
+          setSortingByDate(false);
+        }
       }
       sileo.dismiss(loadingToastId);
     }
@@ -2660,7 +4543,7 @@ export default function GalleryEdit() {
   }, []);
 
   useEffect(() => {
-    if (!selectMode) return undefined;
+    if (!selectMode || batchGeoModalOpen) return undefined;
     const onKeyDown = (event) => {
       if (event.key === 'Escape') {
         handleClearSelection();
@@ -2668,17 +4551,241 @@ export default function GalleryEdit() {
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [selectMode, handleClearSelection]);
+  }, [selectMode, batchGeoModalOpen, handleClearSelection]);
+
+  const handleOpenSingleGeoModal = useCallback((item) => {
+    if (
+      !item?.key ||
+      item?.optimisticPending ||
+      savingReorderRef.current ||
+      sortingByDateRef.current ||
+      batchBusyRef.current ||
+      batchGeoSavingRef.current ||
+      mediaActionBusyKeysRef.current.size > 0
+    ) {
+      return;
+    }
+    const initialPoint = hasTileGpsCoords(item)
+      ? {
+          lat: Number(item.latitude),
+          lon: Number(item.longitude),
+        }
+      : null;
+    setSingleGeoTargetKey(item.key);
+    setBatchGeoPoint(initialPoint);
+    setBatchGeoModalOpen(true);
+  }, []);
+
+  const handleOpenBatchGeoModal = useCallback(() => {
+    if (selectedKeys.size === 0 || batchBusy || batchGeoSaving) {
+      return;
+    }
+    let initialPoint = null;
+    if (selectedKeys.size === 1) {
+      const onlyKey = Array.from(selectedKeys)[0];
+      const match = galleryItemsRef.current.find(
+        (entry) => entry.key === onlyKey,
+      );
+      if (match && hasTileGpsCoords(match)) {
+        initialPoint = {
+          lat: Number(match.latitude),
+          lon: Number(match.longitude),
+        };
+      }
+    }
+    setSingleGeoTargetKey(null);
+    setBatchGeoPoint(initialPoint);
+    setBatchGeoModalOpen(true);
+  }, [selectedKeys, batchBusy, batchGeoSaving]);
+
+  const handleCloseBatchGeoModal = useCallback(() => {
+    if (batchGeoSaving) return;
+    setBatchGeoModalOpen(false);
+    setSingleGeoTargetKey(null);
+    setBatchGeoPoint(null);
+  }, [batchGeoSaving]);
+
+  useDialogA11y({
+    open: batchGeoModalOpen,
+    containerRef: batchGeoDialogRef,
+    initialFocusRef: batchGeoCloseRef,
+    onClose: handleCloseBatchGeoModal,
+    canClose: !batchGeoSaving,
+    closeOnEscape: true,
+  });
+
+  const handleSubmitBatchGeo = useCallback(
+    async ({ clear = false } = {}) => {
+      const keys = singleGeoTargetKey
+        ? [singleGeoTargetKey]
+        : Array.from(selectedKeys);
+      if (
+        !canUpload ||
+        keys.length === 0 ||
+        batchBusy ||
+        batchBusyRef.current ||
+        batchGeoSaving ||
+        batchGeoSavingRef.current ||
+        savingReorderRef.current ||
+        sortingByDateRef.current ||
+        mediaActionBusyKeysRef.current.size > 0
+      ) {
+        return;
+      }
+      if (
+        !clear &&
+        (!batchGeoPoint ||
+          !isValidAlbumMapCoords(batchGeoPoint.lat, batchGeoPoint.lon))
+      ) {
+        return;
+      }
+
+      const folderSnapshot = targetPathFromUrl;
+      const geoSeq = ++batchGeoOpSeqRef.current;
+      const chunks = chunkArray(keys, MAX_BATCH_GEO_KEYS);
+      batchGeoSavingRef.current = true;
+      cancelPendingGalleryLoads();
+      setBatchGeoSaving(true);
+
+      let totalUpdated = 0;
+      const succeededKeys = [];
+      let appliedLat = clear
+        ? null
+        : Number(Number(batchGeoPoint.lat).toFixed(6));
+      let appliedLon = clear
+        ? null
+        : Number(Number(batchGeoPoint.lon).toFixed(6));
+      let latestGeoCount = null;
+      let chunkError = null;
+
+      try {
+        for (const chunk of chunks) {
+          const payload = buildBatchGeoPayload({
+            folderPath: folderSnapshot,
+            keys: chunk,
+            latitude: clear ? null : batchGeoPoint.lat,
+            longitude: clear ? null : batchGeoPoint.lon,
+          });
+          const res = await csrfFetch(BATCH_MEDIA_LOCATION_API, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          const { data } = await parseApiResponse(
+            res,
+            tRef.current('edit.batchGeoError'),
+          );
+          const count = Math.max(
+            0,
+            Math.floor(Number(data?.updatedCount ?? chunk.length) || 0),
+          );
+          totalUpdated += count;
+          succeededKeys.push(...chunk);
+          if (clear) {
+            appliedLat = null;
+            appliedLon = null;
+          } else if (isValidAlbumMapCoords(data?.latitude, data?.longitude)) {
+            appliedLat = Number(data.latitude);
+            appliedLon = Number(data.longitude);
+          }
+          if (Number.isFinite(Number(data?.geoCount))) {
+            latestGeoCount = Math.max(0, Math.floor(Number(data.geoCount)));
+          }
+        }
+      } catch (err) {
+        chunkError = err;
+      }
+
+      try {
+        if (succeededKeys.length > 0) {
+          invalidateGalleryFolderCache(folderSnapshot);
+          if (
+            isMountedRef.current &&
+            activeFolderPathRef.current === folderSnapshot
+          ) {
+            cancelPendingGalleryLoads();
+            const nextItems = applyBatchGeoToItems(
+              galleryItemsRef.current,
+              succeededKeys,
+              appliedLat,
+              appliedLon,
+            );
+            galleryItemsRef.current = nextItems;
+            setGalleryItems(nextItems);
+            const computedGeoCount =
+              latestGeoCount !== null
+                ? latestGeoCount
+                : nextItems.filter((item) => hasTileGpsCoords(item)).length;
+            setCards((prev) =>
+              prev.map((card) =>
+                card.path === folderSnapshot
+                  ? { ...card, geoCount: computedGeoCount }
+                  : card,
+              ),
+            );
+          }
+        }
+
+        if (chunkError) {
+          if (isMountedRef.current) {
+            notifyError(chunkError, tRef.current('edit.batchGeoError'));
+          }
+          return;
+        }
+
+        if (isMountedRef.current) {
+          if (activeFolderPathRef.current === folderSnapshot) {
+            setBatchGeoModalOpen(false);
+            setBatchGeoPoint(null);
+            setSelectedKeys(new Set());
+            setSelectMode(false);
+          }
+          if (activeFolderPathRef.current === folderSnapshot) {
+            setSingleGeoTargetKey(null);
+          }
+          notify({
+            status: 'success',
+            message: tRef.current(
+              clear ? 'edit.batchGeoCleared' : 'edit.batchGeoApplied',
+              { count: totalUpdated || succeededKeys.length },
+            ),
+          });
+        }
+      } finally {
+        if (batchGeoOpSeqRef.current === geoSeq) {
+          batchGeoSavingRef.current = false;
+          if (isMountedRef.current) {
+            setBatchGeoSaving(false);
+          }
+        }
+      }
+    },
+    [
+      batchBusy,
+      batchGeoPoint,
+      batchGeoSaving,
+      cancelPendingGalleryLoads,
+      canUpload,
+      csrfFetch,
+      selectedKeys,
+      singleGeoTargetKey,
+      targetPathFromUrl,
+    ],
+  );
 
   const handleUndoBatchSoftDelete = useCallback(
     async (folderSnapshot, originalItems, deletedKeys) => {
       if (
         savingReorderRef.current ||
         sortingByDateRef.current ||
-        batchBusyRef.current
+        batchBusyRef.current ||
+        batchGeoSavingRef.current ||
+        mediaActionBusyKeysRef.current.size > 0
       ) {
         return;
       }
+      const batchSeq = ++batchOpSeqRef.current;
+      batchBusyRef.current = true;
+      cancelPendingGalleryLoads();
       if (isMountedRef.current) {
         setBatchBusy(true);
       }
@@ -2733,6 +4840,7 @@ export default function GalleryEdit() {
         });
       }
 
+      let needsSilentResync = false;
       try {
         let remainingKeys = Array.from(new Set(deletedKeys.filter(Boolean)));
         let restoredTotal = 0;
@@ -2824,7 +4932,7 @@ export default function GalleryEdit() {
               ),
             );
           } else {
-            void loadGalleryItems({ silent: true });
+            needsSilentResync = true;
           }
           scheduleSilentSoftDeleteSync(folderSnapshot);
         }
@@ -2859,19 +4967,47 @@ export default function GalleryEdit() {
           isMountedRef.current &&
           activeFolderPathRef.current === folderSnapshot
         ) {
-          void loadGalleryItems({ silent: true });
+          needsSilentResync = true;
         }
       } finally {
-        if (isMountedRef.current) {
-          setBatchBusy(false);
+        if (batchOpSeqRef.current === batchSeq) {
+          batchBusyRef.current = false;
+          if (isMountedRef.current) {
+            setBatchBusy(false);
+          }
+        }
+        if (
+          needsSilentResync &&
+          isMountedRef.current &&
+          activeFolderPathRef.current === folderSnapshot
+        ) {
+          void loadGalleryItems({ silent: true });
         }
       }
     },
-    [csrfFetch, loadGalleryItems, scheduleSilentSoftDeleteSync, t],
+    [
+      cancelPendingGalleryLoads,
+      csrfFetch,
+      loadGalleryItems,
+      scheduleSilentSoftDeleteSync,
+      t,
+    ],
   );
 
   const handleBatchSoftDelete = async () => {
-    if (!canUpload || selectedKeys.size === 0 || batchBusy || savingReorder) {
+    if (
+      !canUpload ||
+      selectedKeys.size === 0 ||
+      batchBusy ||
+      batchBusyRef.current ||
+      batchGeoSaving ||
+      batchGeoSavingRef.current ||
+      savingReorder ||
+      savingReorderRef.current ||
+      sortingByDate ||
+      sortingByDateRef.current ||
+      mediaActionBusyKeysRef.current.size > 0
+    ) {
       return;
     }
 
@@ -2881,6 +5017,10 @@ export default function GalleryEdit() {
     if (chosenItems.length === 0) {
       return;
     }
+
+    const batchSeq = ++batchOpSeqRef.current;
+    batchBusyRef.current = true;
+    cancelPendingGalleryLoads();
 
     const optimisticDueAt = new Date(
       Date.now() + 30 * 24 * 60 * 60 * 1000,
@@ -3088,13 +5228,29 @@ export default function GalleryEdit() {
       }
       notifyError(err, t('galleryEdit.batchTrashError'));
     } finally {
-      if (isMountedRef.current) {
-        setBatchBusy(false);
+      if (batchOpSeqRef.current === batchSeq) {
+        batchBusyRef.current = false;
+        if (isMountedRef.current) {
+          setBatchBusy(false);
+        }
       }
     }
   };
 
   const handleSaveReorder = async () => {
+    if (
+      savingReorder ||
+      savingReorderRef.current ||
+      sortingByDate ||
+      sortingByDateRef.current ||
+      batchBusy ||
+      batchBusyRef.current ||
+      batchGeoSaving ||
+      batchGeoSavingRef.current ||
+      mediaActionBusyKeysRef.current.size > 0
+    ) {
+      return;
+    }
     if (!canUpload || galleryItems.length === 0) {
       notify({
         status: 'warning',
@@ -3111,6 +5267,8 @@ export default function GalleryEdit() {
     }
 
     const folderSnapshot = targetPathFromUrl;
+    const reorderSeq = ++reorderOpSeqRef.current;
+    savingReorderRef.current = true;
     const loadingToastId = notifyLoading(t('galleryEdit.savingOrderLoading'));
     setSavingReorder(true);
     reorderLastToastStageRef.current = '';
@@ -3170,8 +5328,11 @@ export default function GalleryEdit() {
         notifyError(err, t('galleryEdit.reorderSaveError'));
       }
     } finally {
-      if (isMountedRef.current) {
-        setSavingReorder(false);
+      if (reorderOpSeqRef.current === reorderSeq) {
+        savingReorderRef.current = false;
+        if (isMountedRef.current) {
+          setSavingReorder(false);
+        }
       }
       sileo.dismiss(loadingToastId);
     }
@@ -3209,6 +5370,7 @@ export default function GalleryEdit() {
         items: itemsToUpload,
         config: uploadConfig,
         notifyFamily: opts?.notifyFamily ?? true,
+        stripGps: opts?.stripGps,
         onItemSuccess: (succeededIds) => {
           if (!isMountedRef.current || !succeededIds || succeededIds.size === 0)
             return;
@@ -3238,102 +5400,400 @@ export default function GalleryEdit() {
     ],
   );
 
+  const handlePickAlbumPoint = useCallback((coords) => {
+    if (!coords || !isValidAlbumMapCoords(coords.lat, coords.lon)) return;
+    const lat = Number(Number(coords.lat).toFixed(6));
+    const lon = Number(Number(coords.lon).toFixed(6));
+    const places = savedPlacesRef.current || [];
+    const matchedPreset = places.find((place) => {
+      const pLat = Number(place?.latitude ?? place?.lat);
+      const pLon = Number(place?.longitude ?? place?.lon);
+      if (!isValidAlbumMapCoords(pLat, pLon)) return false;
+      const dLat = Math.abs(pLat - lat);
+      const rawDLon = Math.abs(pLon - lon);
+      const dLon = Math.min(rawDLon, 360 - rawDLon);
+      return dLat <= 0.0001 && dLon <= 0.0001;
+    });
+    const presetName =
+      typeof matchedPreset?.name === 'string'
+        ? matchedPreset.name.trim().slice(0, 80)
+        : '';
+
+    setAlbumMapForm((prev) => {
+      const currentLabel = prev.mapLabel.trim();
+      const matchesAnyPreset = places.some(
+        (place) =>
+          typeof place?.name === 'string' &&
+          place.name.trim().slice(0, 80) === currentLabel,
+      );
+      const shouldFillLabel =
+        Boolean(presetName) &&
+        (!currentLabel ||
+          currentLabel === lastAutoPlaceLabelRef.current ||
+          matchesAnyPreset);
+      if (shouldFillLabel) {
+        lastAutoPlaceLabelRef.current = presetName;
+      }
+      return {
+        ...prev,
+        mapLat: lat,
+        mapLon: lon,
+        ...(shouldFillLabel ? { mapLabel: presetName } : {}),
+      };
+    });
+    setAlbumMapDirty(true);
+  }, []);
+
+  const handleClearAlbumPin = useCallback(() => {
+    setAlbumMapForm((prev) => ({
+      ...prev,
+      mapLat: null,
+      mapLon: null,
+    }));
+    setAlbumMapDirty(true);
+  }, []);
+
+  const handleAlbumLocationChange = useCallback(
+    (coords) => {
+      if (!coords) {
+        handleClearAlbumPin();
+        return;
+      }
+      handlePickAlbumPoint(coords);
+    },
+    [handleClearAlbumPin, handlePickAlbumPoint],
+  );
+
+  const handleSaveAlbumMap = useCallback(async () => {
+    if (!activeCard?.id || savingAlbumMap || savingAlbumMapRef.current) return;
+    const folderSnapshot = activeFolderPathRef.current;
+    const cardIdSnapshot = activeCard.id;
+    const activeCardSnapshot = activeCard;
+    const saveSeq = ++saveAlbumMapSeqRef.current;
+    const payload = buildAlbumMapPatchPayload(albumMapForm);
+    savingAlbumMapRef.current = true;
+    setSavingAlbumMap(true);
+    try {
+      const res = await csrfFetch(`${CARDS_API}/${cardIdSnapshot}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const { data } = await parseApiResponse(
+        res,
+        t('galleryEdit.saveAlbumError'),
+      );
+      if (!isMountedRef.current) return;
+      const savedPatch =
+        data?.card && typeof data.card === 'object'
+          ? {
+              mapEnabled: data.card.mapEnabled ?? payload.mapEnabled,
+              mapLat:
+                data.card.mapLat !== undefined
+                  ? data.card.mapLat
+                  : payload.mapLat,
+              mapLon:
+                data.card.mapLon !== undefined
+                  ? data.card.mapLon
+                  : payload.mapLon,
+              mapLabel:
+                data.card.mapLabel !== undefined
+                  ? data.card.mapLabel
+                  : payload.mapLabel,
+            }
+          : payload;
+      setCards((prev) =>
+        prev.map((card) =>
+          card.id === cardIdSnapshot ? { ...card, ...savedPatch } : card,
+        ),
+      );
+      if (
+        activeFolderPathRef.current === folderSnapshot &&
+        syncedMapCardIdRef.current === cardIdSnapshot
+      ) {
+        setAlbumMapForm(
+          toAlbumMapForm({ ...activeCardSnapshot, ...savedPatch }),
+        );
+        setAlbumMapDirty(false);
+        lastAutoPlaceLabelRef.current = '';
+      }
+      invalidateAllGalleryCaches();
+      notify({
+        status: 'success',
+        message: t('map.editSaved'),
+      });
+    } catch (err) {
+      if (isMountedRef.current) {
+        notifyError(err, t('galleryEdit.saveAlbumError'));
+      }
+    } finally {
+      if (saveAlbumMapSeqRef.current === saveSeq) {
+        savingAlbumMapRef.current = false;
+        if (isMountedRef.current) {
+          setSavingAlbumMap(false);
+        }
+      }
+    }
+  }, [activeCard, albumMapForm, csrfFetch, savingAlbumMap, t]);
+
+  const pickedAlbumPoint = useMemo(() => {
+    if (!isValidAlbumMapCoords(albumMapForm.mapLat, albumMapForm.mapLon)) {
+      return null;
+    }
+    return {
+      lat: Number(albumMapForm.mapLat),
+      lon: Number(albumMapForm.mapLon),
+    };
+  }, [albumMapForm.mapLat, albumMapForm.mapLon]);
+
+  const editMapGeoPoints = useMemo(() => {
+    const pts = [];
+    for (const item of galleryItems) {
+      if (!item || !isValidAlbumMapCoords(item.latitude, item.longitude)) {
+        continue;
+      }
+      pts.push({
+        key: item.key,
+        etag: item.etag || undefined,
+        url: item.url || undefined,
+        folderPath: targetPathFromUrl,
+        albumTitle: activeCard?.title || targetPathFromUrl,
+        isVideo: Boolean(item.isVideo),
+        takenAt: item.takenAt || null,
+        latitude: Number(item.latitude),
+        longitude: Number(item.longitude),
+      });
+    }
+    return pts;
+  }, [galleryItems, targetPathFromUrl, activeCard?.title]);
+
+  const albumMapStatusPill = useMemo(() => {
+    if (!albumMapForm.mapEnabled) {
+      return { text: t('account.offlineCacheOff'), muted: true };
+    }
+    const cleanLabel = albumMapForm.mapLabel.trim();
+    if (cleanLabel) {
+      return { text: cleanLabel, muted: false };
+    }
+    if (pickedAlbumPoint) {
+      return {
+        text: `${pickedAlbumPoint.lat.toFixed(4)}, ${pickedAlbumPoint.lon.toFixed(4)}`,
+        muted: false,
+      };
+    }
+    const geoCount = Math.max(
+      editMapGeoPoints.length,
+      Math.max(0, Math.floor(Number(activeCard?.geoCount) || 0)),
+    );
+    if (geoCount > 0) {
+      return {
+        text: t('map.albumPhotosOnMap', {
+          count: formatNumber(geoCount, lang),
+        }),
+        muted: false,
+      };
+    }
+    return null;
+  }, [
+    albumMapForm.mapEnabled,
+    albumMapForm.mapLabel,
+    pickedAlbumPoint,
+    editMapGeoPoints.length,
+    activeCard?.geoCount,
+    lang,
+    t,
+  ]);
+
   const toolbarBusy =
     galleryLoading ||
     savingReorder ||
     sortingByDate ||
     batchBusy ||
-    Boolean(mediaActionBusyKey);
+    batchGeoSaving ||
+    mediaActionBusyKeys.size > 0;
   const uploadingAnotherFolder =
     globalUploading &&
     Boolean(activeFolderPath) &&
     activeFolderPath !== targetPathFromUrl;
 
+  const handoffFiles =
+    handoffFilesState.folderPath === targetPathFromUrl
+      ? handoffFilesState.files
+      : null;
+
+  const singleGeoTargetItem = useMemo(() => {
+    if (!singleGeoTargetKey) return null;
+    return (
+      galleryItems.find((entry) => entry.key === singleGeoTargetKey) || null
+    );
+  }, [galleryItems, singleGeoTargetKey]);
+
+  const singleGeoTargetIndex = useMemo(() => {
+    if (!singleGeoTargetKey) return -1;
+    return galleryItems.findIndex((entry) => entry.key === singleGeoTargetKey);
+  }, [galleryItems, singleGeoTargetKey]);
+
+  const isSingleGeoMode = Boolean(singleGeoTargetKey);
+  const geoTargetCount = isSingleGeoMode ? 1 : selectedKeys.size;
+  const showGeoClearButton = isSingleGeoMode
+    ? hasTileGpsCoords(singleGeoTargetItem)
+    : geoTargetCount > 0;
+
   const previewSlug =
     createForm.category || slugifyAlbumCategory(createForm.title);
 
   return (
-    <div
+    <main
       className={`${styles.main} ${rootMode ? styles.mainRoot : styles.mainFolder}`}
     >
       {rootMode ? (
         <section className={styles.managerSection}>
           <div className={styles.sectionHead}>
-            <h1>{t('galleryEdit.title')}</h1>
-            <button
-              type="button"
-              className={styles.secondaryBtn}
-              onClick={handleRefreshRoot}
-            >
-              {t('common.refresh')}
-            </button>
-          </div>
-
-          <form className={styles.createForm} onSubmit={handleCreateCard}>
-            <div className={styles.createFormHead}>
-              <h2>{t('galleryEdit.newAlbum')}</h2>
+            <div className={styles.sectionHeadLeft}>
+              <Link
+                to="/"
+                className={styles.brandHomeLink}
+                aria-label={t('nav.homeAria')}
+                title={t('nav.homeAria')}
+                onClick={(e) => {
+                  if (!confirmLeave()) {
+                    e.preventDefault();
+                  }
+                }}
+              >
+                <BrandLogo size={24} decorative />
+              </Link>
+              <h1>{t('galleryEdit.title')}</h1>
+            </div>
+            <div className={styles.sectionHeadRight}>
               <button
                 type="button"
-                className={`${styles.urlToggleBtn} ${createUrlOpen ? styles.urlToggleBtnActive : ''}`}
-                onClick={() => setCreateUrlOpen((prev) => !prev)}
-                aria-expanded={createUrlOpen}
+                className={`${createFormOpen ? styles.secondaryBtn : styles.primaryBtn} ${styles.newAlbumHeaderBtn}`}
+                onClick={handleToggleCreateForm}
+                aria-expanded={createFormOpen}
+                aria-controls="gallery-edit-create-album-form"
               >
-                <Link2 size={13} aria-hidden="true" />
-                <span>URL</span>
+                {createFormOpen ? (
+                  <>
+                    <X size={14} aria-hidden="true" />
+                    <span>{t('common.close')}</span>
+                  </>
+                ) : (
+                  <>
+                    <FolderPlus size={14} aria-hidden="true" />
+                    <span>{t('galleryEdit.newAlbumBtn')}</span>
+                  </>
+                )}
               </button>
+              <button
+                type="button"
+                className={`${styles.secondaryBtn} ${styles.iconCollapseBtn} ${styles.sectionHeadRefreshBtn}`}
+                onClick={handleRefreshRoot}
+                aria-label={t('common.refresh')}
+                title={t('common.refresh')}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                <span className={styles.compactBtnLabel}>
+                  {t('common.refresh')}
+                </span>
+              </button>
+              <div className={styles.sectionHeadAccount}>
+                <AccountMenu />
+              </div>
             </div>
+          </div>
 
-            <div className={styles.createGrid}>
-              <label className={styles.field}>
-                {t('galleryEdit.fieldTitle')}
-                <input
-                  type="text"
-                  value={createForm.title}
-                  onChange={(e) => handleCreateTitleChange(e.target.value)}
-                  placeholder={t('galleryEdit.fieldTitlePlaceholder')}
-                />
-              </label>
+          {createFormOpen && (
+            <form
+              id="gallery-edit-create-album-form"
+              className={styles.createForm}
+              onSubmit={handleCreateCard}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && !creatingCard) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  handleCloseCreateForm();
+                }
+              }}
+            >
+              <div className={styles.createFormHead}>
+                <h2>{t('galleryEdit.newAlbum')}</h2>
+                <div className={styles.createFormHeadActions}>
+                  <button
+                    type="button"
+                    className={`${styles.urlToggleBtn} ${createUrlOpen ? styles.urlToggleBtnActive : ''}`}
+                    onClick={() => setCreateUrlOpen((prev) => !prev)}
+                    aria-expanded={createUrlOpen}
+                  >
+                    <Link2 size={13} aria-hidden="true" />
+                    <span>URL</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.iconBtn}
+                    onClick={handleCloseCreateForm}
+                    disabled={creatingCard}
+                    aria-label={t('common.cancel')}
+                    title={t('common.cancel')}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
 
-              <label className={styles.field}>
-                {t('galleryEdit.fieldYear')}
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={createForm.year}
-                  onChange={(e) =>
-                    setCreateField(
-                      'year',
-                      e.target.value.replace(/[^0-9]/g, ''),
-                    )
-                  }
-                  placeholder="2026"
-                />
-              </label>
-            </div>
-
-            <div className={styles.slugPreview}>
-              {previewSlug ? (
-                <>
-                  {t('galleryEdit.addressLabel')}{' '}
-                  <code>
-                    /{createForm.year || t('galleryEdit.yearPlaceholderWord')}/
-                    {previewSlug}
-                  </code>
-                </>
-              ) : createForm.title.trim() ? (
-                <span>{t('galleryEdit.manualSlugHint')}</span>
-              ) : (
-                <>
-                  {t('galleryEdit.addressLabel')}{' '}
-                  <code>
-                    /{createForm.year || t('galleryEdit.yearPlaceholderWord')}/…
-                  </code>
-                </>
-              )}
-            </div>
-
-            {createUrlOpen && (
               <div className={styles.createGrid}>
+                <label className={styles.field}>
+                  {t('galleryEdit.fieldTitle')}
+                  <input
+                    ref={createTitleInputRef}
+                    type="text"
+                    value={createForm.title}
+                    onChange={(e) => handleCreateTitleChange(e.target.value)}
+                    placeholder={t('galleryEdit.fieldTitlePlaceholder')}
+                  />
+                </label>
+
+                <label className={styles.field}>
+                  {t('galleryEdit.fieldYear')}
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={createForm.year}
+                    onChange={(e) =>
+                      setCreateField(
+                        'year',
+                        e.target.value.replace(/[^0-9]/g, ''),
+                      )
+                    }
+                    placeholder="2026"
+                  />
+                </label>
+              </div>
+
+              <div className={styles.slugPreview}>
+                {previewSlug ? (
+                  <>
+                    {t('galleryEdit.addressLabel')}{' '}
+                    <code>
+                      /{createForm.year || t('galleryEdit.yearPlaceholderWord')}
+                      /{previewSlug}
+                    </code>
+                  </>
+                ) : createForm.title.trim() ? (
+                  <span className={styles.slugFallbackHint}>
+                    {t('galleryEdit.slugAutoFallbackHint')}
+                  </span>
+                ) : (
+                  <>
+                    {t('galleryEdit.addressLabel')}{' '}
+                    <code>
+                      /{createForm.year || t('galleryEdit.yearPlaceholderWord')}
+                      /…
+                    </code>
+                  </>
+                )}
+              </div>
+
+              {(createUrlOpen || (!previewSlug && createForm.title.trim())) && (
                 <label className={styles.field}>
                   {t('galleryEdit.slugField')}
                   <input
@@ -3343,26 +5803,43 @@ export default function GalleryEdit() {
                     placeholder={t('galleryList.urlPlaceholder')}
                   />
                 </label>
-                <label className={styles.field}>
-                  {t('galleryEdit.sortOrderAutoField')}
-                  <input
-                    type="number"
-                    value={createForm.sortOrder}
-                    onChange={(e) =>
-                      setCreateField('sortOrder', e.target.value)
-                    }
-                    placeholder={t('galleryEdit.sortOrderAutoPlaceholder')}
-                  />
-                </label>
-              </div>
-            )}
+              )}
 
-            <div className={styles.createActions}>
-              <button type="submit" className={styles.primaryBtn}>
-                {t('galleryEdit.createAlbumBtn')}
-              </button>
+              <div className={styles.createActions}>
+                <button
+                  type="submit"
+                  className={styles.primaryBtn}
+                  disabled={creatingCard}
+                >
+                  {creatingCard
+                    ? t('common.creating')
+                    : t('galleryEdit.createAlbumBtn')}
+                </button>
+                <button
+                  type="button"
+                  className={styles.secondaryBtn}
+                  onClick={handleCloseCreateForm}
+                  disabled={creatingCard}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {isAdmin && reconcileState?.active && (
+            <div className={styles.reconcileBanner} role="status">
+              <RefreshCw
+                size={14}
+                className={styles.spinIcon}
+                aria-hidden="true"
+              />
+              <span className={styles.reconcileBannerText}>
+                {reconcileState.prefix ? `${reconcileState.prefix} · ` : ''}
+                {formatReconcileMetricsText(reconcileState, t)}
+              </span>
             </div>
-          </form>
+          )}
 
           {cardsLoading ? (
             <div className={styles.reorderEmpty}>
@@ -3373,229 +5850,47 @@ export default function GalleryEdit() {
               {t('galleryEdit.noAlbums')}
             </div>
           ) : (
-            <div className={styles.albumCardsGrid}>
-              {sortedCards.map((card, cardIdx) => {
-                const form = editForms[card.id] || toEditForm(card);
-                const disabled = movingCards || busyCardId === card.id;
-                const cleanCardPath = normalizeAlbumPath(card.path);
-                const urlExpanded = openUrlCardIds.has(card.id);
-                const videoCount = Number(card.videoCount) || 0;
-                const totalCount = Number(card.imageCount) || 0;
-                const photoCount = Math.max(0, totalCount - videoCount);
-
-                return (
-                  <article key={card.id} className={styles.albumCard}>
-                    <div className={styles.albumCardHead}>
-                      <div className={styles.albumThumbWrap}>
-                        {card.thumbnailUrl ? (
-                          <img
-                            src={card.thumbnailUrl}
-                            alt=""
-                            loading="lazy"
-                            decoding="async"
-                            className={styles.albumThumb}
-                          />
-                        ) : (
-                          <div className={styles.albumThumbEmpty}>
-                            <ImageIcon size={18} aria-hidden="true" />
-                          </div>
-                        )}
-                      </div>
-
-                      <div className={styles.albumHeadMeta}>
-                        <div className={styles.albumCardPath}>{card.path}</div>
-                        <div className={styles.albumCounts}>
-                          <span>
-                            {videoCount > 0
-                              ? `${tp('common.photosCount', photoCount, {
-                                  count: formatNumber(photoCount, lang),
-                                })} · ${tp('common.videosCount', videoCount, {
-                                  count: formatNumber(videoCount, lang),
-                                })}`
-                              : tp('common.filesCount', totalCount, {
-                                  count: formatNumber(totalCount, lang),
-                                })}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className={styles.albumOrderBtns}>
-                        <button
-                          type="button"
-                          className={styles.iconBtn}
-                          onClick={() => handleMoveCard(card.id, -1)}
-                          disabled={
-                            movingCards || busyCardId !== null || cardIdx === 0
-                          }
-                          aria-label={t('galleryEdit.moveUpAria')}
-                          title={t('galleryEdit.moveUpTitle')}
-                        >
-                          <CornerLeftUp size={15} />
-                        </button>
-                        <button
-                          type="button"
-                          className={styles.iconBtn}
-                          onClick={() => handleMoveCard(card.id, 1)}
-                          disabled={
-                            movingCards ||
-                            busyCardId !== null ||
-                            cardIdx === sortedCards.length - 1
-                          }
-                          aria-label={t('galleryEdit.moveDownAria')}
-                          title={t('galleryEdit.moveDownTitle')}
-                        >
-                          <CornerRightDown size={15} />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className={styles.albumCardFields}>
-                      <label className={styles.field}>
-                        {t('galleryEdit.fieldTitle')}
-                        <input
-                          type="text"
-                          value={form.title}
-                          onChange={(e) =>
-                            setEditField(card.id, 'title', e.target.value)
-                          }
-                          placeholder={t('galleryEdit.albumTitlePlaceholder')}
-                        />
-                      </label>
-
-                      <div className={styles.albumFieldRow}>
-                        <label className={styles.field}>
-                          {t('galleryEdit.fieldYear')}
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            value={form.year}
-                            onChange={(e) =>
-                              setEditField(
-                                card.id,
-                                'year',
-                                e.target.value.replace(/[^0-9]/g, ''),
-                              )
-                            }
-                            placeholder="2026"
-                          />
-                        </label>
-
-                        <label className={styles.field}>
-                          {t('galleryEdit.sortOrderField')}
-                          <input
-                            type="number"
-                            value={form.sortOrder}
-                            onChange={(e) =>
-                              setEditField(card.id, 'sortOrder', e.target.value)
-                            }
-                            placeholder="0"
-                          />
-                        </label>
-
-                        <button
-                          type="button"
-                          className={`${styles.urlToggleBtn} ${styles.cardUrlToggle} ${urlExpanded ? styles.urlToggleBtnActive : ''}`}
-                          onClick={() => toggleCardUrlOpen(card.id)}
-                          aria-expanded={urlExpanded}
-                          title={t('galleryEdit.editSlugTitle')}
-                        >
-                          <Link2 size={13} aria-hidden="true" />
-                          <span>URL</span>
-                        </button>
-                      </div>
-
-                      {urlExpanded && (
-                        <label className={styles.field}>
-                          {t('galleryEdit.slugField')}
-                          <input
-                            type="text"
-                            value={form.category}
-                            onChange={(e) =>
-                              setEditField(
-                                card.id,
-                                'category',
-                                normalizeCategory(e.target.value),
-                              )
-                            }
-                            placeholder={t('galleryList.urlPlaceholder')}
-                          />
-                        </label>
-                      )}
-                    </div>
-
-                    <div className={styles.albumCardActions}>
-                      {confirmDeleteCardId === card.id ? (
-                        <div className={styles.inlineConfirm} role="group">
-                          <span className={styles.inlineConfirmText}>
-                            {t('galleryEdit.deleteAlbumConfirm', {
-                              title: card.title || card.path,
-                              path: card.path,
-                            })}
-                          </span>
-                          <div className={styles.inlineConfirmBtns}>
-                            <button
-                              type="button"
-                              className={styles.secondaryBtn}
-                              onClick={() => setConfirmDeleteCardId(null)}
-                              disabled={disabled}
-                            >
-                              {t('common.cancel')}
-                            </button>
-                            <button
-                              type="button"
-                              className={styles.dangerBtn}
-                              onClick={() => handleDeleteCard(card)}
-                              disabled={disabled}
-                            >
-                              {t('common.delete')}
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className={styles.primaryBtn}
-                            onClick={() =>
-                              navigateWithGuard(`/edit/${cleanCardPath}`)
-                            }
-                          >
-                            {t('common.open')}
-                          </button>
-                          <button
-                            type="button"
-                            className={styles.secondaryBtn}
-                            onClick={() =>
-                              navigateWithGuard(`/${cleanCardPath}`)
-                            }
-                            title={t('galleryEdit.openInGalleryTitle')}
-                          >
-                            <ExternalLink size={14} aria-hidden="true" />
-                            <span>{t('common.gallery')}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className={styles.secondaryBtn}
-                            onClick={() => handleSaveCard(card)}
-                            disabled={disabled}
-                          >
-                            {t('common.save')}
-                          </button>
-                          <button
-                            type="button"
-                            className={styles.dangerBtn}
-                            onClick={() => setConfirmDeleteCardId(card.id)}
-                            disabled={disabled}
-                          >
-                            {t('common.delete')}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+            <DragDropProvider onDragEnd={handleAlbumDragEnd}>
+              <div className={styles.albumCardsGrid}>
+                {sortedCards.map((card, cardIdx) => {
+                  const form = editForms[card.id] || toEditForm(card);
+                  const cleanCardPath = normalizeAlbumPath(card.path);
+                  return (
+                    <SortableAlbumCard
+                      key={card.id}
+                      card={card}
+                      index={cardIdx}
+                      totalCount={sortedCards.length}
+                      form={form}
+                      isSelected={selectedCardId === card.id}
+                      isRenaming={renamingCardId === card.id}
+                      urlExpanded={openUrlCardIds.has(card.id)}
+                      confirmDelete={confirmDeleteCardId === card.id}
+                      disabled={reorderingAlbums || busyCardId !== null}
+                      dragDisabled={reorderingAlbums || busyCardId !== null}
+                      isAdmin={isAdmin}
+                      reconcileBusy={Boolean(reconcileState?.active)}
+                      isReconcilingThis={
+                        Boolean(reconcileState?.active) &&
+                        reconcileState?.prefix === cleanCardPath
+                      }
+                      onToggleSelect={handleToggleSelectCard}
+                      onStartRename={handleStartRenameCard}
+                      onCancelRename={handleCancelRenameCard}
+                      onSetField={setEditField}
+                      onToggleUrlOpen={toggleCardUrlOpen}
+                      onNavigate={navigateWithGuard}
+                      onSave={handleSaveCard}
+                      onStartReconcile={handleStartReconcile}
+                      onRequestDelete={setConfirmDeleteCardId}
+                      onCancelDelete={() => setConfirmDeleteCardId(null)}
+                      onConfirmDelete={handleDeleteCard}
+                      onKeyboardMove={commitAlbumReorder}
+                    />
+                  );
+                })}
+              </div>
+            </DragDropProvider>
           )}
 
           <div className={styles.rootPendingSection}>
@@ -3623,17 +5918,27 @@ export default function GalleryEdit() {
               </div>
             ) : (
               <div className={styles.rootPendingGrid}>
-                {rootPendingDeleteItems.map((item) => (
-                  <RootPendingDeleteCard
-                    key={item.key}
-                    item={item}
-                    onOpenFolder={(folderPath) =>
-                      navigateWithGuard(
-                        `/edit/${normalizeAlbumPath(folderPath)}`,
-                      )
-                    }
-                  />
-                ))}
+                {rootPendingDeleteItems.map((item) => {
+                  const cleanFolder = normalizeAlbumPath(item.folderPath);
+                  return (
+                    <RootPendingDeleteCard
+                      key={item.key}
+                      item={item}
+                      albumTitle={
+                        cardTitleByPath.get(cleanFolder) ||
+                        item.albumTitle ||
+                        cleanFolder
+                      }
+                      restoring={mediaActionBusyKeys.has(item.key)}
+                      onRestore={handleRestoreRootPendingItem}
+                      onOpenFolder={(folderPath) =>
+                        navigateWithGuard(
+                          `/edit/${normalizeAlbumPath(folderPath)}`,
+                        )
+                      }
+                    />
+                  );
+                })}
               </div>
             )}
           </div>
@@ -3641,25 +5946,51 @@ export default function GalleryEdit() {
       ) : (
         <section className={styles.uploadSection}>
           <div className={styles.folderTopBar}>
-            <button
-              type="button"
-              className={styles.backBtn}
-              onClick={() => navigateWithGuard('/edit')}
-            >
-              <ArrowLeft size={15} aria-hidden="true" />
-              <span>{t('galleryEdit.allAlbums')}</span>
-            </button>
-
-            {canUpload && (
+            <div className={styles.folderTopLeft}>
+              <Link
+                to="/"
+                className={styles.brandHomeLink}
+                aria-label={t('nav.homeAria')}
+                title={t('nav.homeAria')}
+                onClick={(e) => {
+                  if (!confirmLeave()) {
+                    e.preventDefault();
+                  }
+                }}
+              >
+                <BrandLogo size={24} decorative />
+              </Link>
               <button
                 type="button"
-                className={styles.secondaryBtn}
-                onClick={() => navigateWithGuard(`/${targetPathFromUrl}`)}
+                className={styles.backBtn}
+                onClick={() => navigateWithGuard('/edit')}
+                aria-label={t('galleryEdit.allAlbums')}
+                title={t('galleryEdit.allAlbums')}
               >
-                <ExternalLink size={14} aria-hidden="true" />
-                <span>{t('galleryEdit.openInGalleryTitle')}</span>
+                <ArrowLeft size={15} aria-hidden="true" />
+                <span className={styles.backBtnLabel}>
+                  {t('galleryEdit.allAlbums')}
+                </span>
               </button>
-            )}
+            </div>
+
+            <div className={styles.folderTopRight}>
+              {canUpload && (
+                <button
+                  type="button"
+                  className={`${styles.secondaryBtn} ${styles.iconCollapseBtn}`}
+                  onClick={() => navigateWithGuard(`/${targetPathFromUrl}`)}
+                  aria-label={t('galleryEdit.openInGalleryTitle')}
+                  title={t('galleryEdit.openInGalleryTitle')}
+                >
+                  <ExternalLink size={14} aria-hidden="true" />
+                  <span className={styles.compactBtnLabel}>
+                    {t('galleryEdit.openInGalleryTitle')}
+                  </span>
+                </button>
+              )}
+              <AccountMenu />
+            </div>
           </div>
 
           <div className={styles.folderHeader}>
@@ -3675,11 +6006,141 @@ export default function GalleryEdit() {
                 type="button"
                 className={styles.primaryBtn}
                 onClick={handleCreateCardFromPath}
+                disabled={creatingCard}
               >
-                {t('galleryEdit.createCardFromUrl')}
+                {creatingCard
+                  ? t('common.creating')
+                  : t('galleryEdit.createCardFromUrl')}
               </button>
             )}
           </div>
+
+          {canUpload && activeCard && (
+            <div className={styles.albumMapCard}>
+              <div className={styles.albumMapHeader}>
+                <button
+                  type="button"
+                  className={styles.albumMapToggle}
+                  onClick={() => setMapSectionOpen((prev) => !prev)}
+                  aria-expanded={mapSectionOpen}
+                >
+                  <span className={styles.albumMapToggleLeft}>
+                    <MapPin
+                      className={styles.albumMapIcon}
+                      aria-hidden="true"
+                    />
+                    <span className={styles.albumMapTitle}>
+                      {t('map.editSectionTitle')}
+                    </span>
+                    {albumMapStatusPill && (
+                      <span
+                        className={`${styles.albumMapStatusPill} ${albumMapStatusPill.muted ? styles.albumMapStatusPillMuted : ''}`}
+                      >
+                        {albumMapStatusPill.text}
+                      </span>
+                    )}
+                  </span>
+                  {mapSectionOpen ? (
+                    <ChevronUp
+                      className={styles.albumMapChevron}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <ChevronDown
+                      className={styles.albumMapChevron}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+                <div className={styles.albumMapInfoWrap}>
+                  <InfoHint
+                    text={t('map.editAlbumPinHint')}
+                    label={t('common.moreInfo')}
+                    align="auto"
+                  />
+                </div>
+              </div>
+
+              {mapSectionOpen && (
+                <div className={styles.albumMapBody}>
+                  <label className={styles.albumMapCheckboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={albumMapForm.mapEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setAlbumMapForm((prev) => ({
+                          ...prev,
+                          mapEnabled: checked,
+                        }));
+                        setAlbumMapDirty(true);
+                      }}
+                      disabled={savingAlbumMap}
+                    />
+                    <span>{t('map.editMapEnabled')}</span>
+                  </label>
+
+                  <label className={styles.field}>
+                    {t('map.editMapLabel')}
+                    <input
+                      type="text"
+                      value={albumMapForm.mapLabel}
+                      maxLength={80}
+                      onChange={(e) => {
+                        lastAutoPlaceLabelRef.current = '';
+                        setAlbumMapForm((prev) => ({
+                          ...prev,
+                          mapLabel: e.target.value,
+                        }));
+                        setAlbumMapDirty(true);
+                      }}
+                      placeholder={t('map.editMapLabelPlaceholder')}
+                      disabled={savingAlbumMap}
+                    />
+                  </label>
+
+                  <div className={styles.albumMapLocationPicker}>
+                    <Suspense
+                      fallback={
+                        <div
+                          className={styles.albumMapPickerSkeleton}
+                          aria-hidden="true"
+                        />
+                      }
+                    >
+                      <LocationPicker
+                        value={pickedAlbumPoint}
+                        onChange={handleAlbumLocationChange}
+                        places={savedPlaces}
+                        onCreatePlace={handleCreateSavedPlace}
+                        onDeletePlace={handleDeleteSavedPlace}
+                        points={editMapGeoPoints}
+                        mapConfig={editMapConfig}
+                        canManagePlaces
+                        allowClear
+                        compact
+                      />
+                    </Suspense>
+                  </div>
+
+                  <div className={styles.albumMapFooter}>
+                    <div className={styles.albumMapFooterActions}>
+                      <button
+                        type="button"
+                        className={styles.primaryBtn}
+                        onClick={handleSaveAlbumMap}
+                        disabled={savingAlbumMap || !albumMapDirty}
+                      >
+                        {savingAlbumMap
+                          ? t('common.saving')
+                          : t('map.editSaveMap')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {uploadingAnotherFolder && (
             <div className={styles.activeUploadNotice} role="status">
@@ -3689,23 +6150,33 @@ export default function GalleryEdit() {
             </div>
           )}
 
-          <UploadPanel
-            folderPath={targetPathFromUrl}
-            items={uploadItems}
-            config={uploadConfig}
-            uploading={
-              globalUploading && activeFolderPath === targetPathFromUrl
-            }
-            disabled={globalUploading}
-            onAddFiles={handleAddFiles}
-            onRemoveItem={handleRemoveUploadItem}
-            onRemoveItems={handleRemoveUploadItems}
-            onSetVideoCover={handleSetVideoCover}
-            onClearVideoCover={handleClearVideoCover}
-            onVideoMeta={handleVideoMeta}
-            onUpload={handleUpload}
-            onClearAll={handleClearUploadItems}
-          />
+          <div
+            ref={uploadSectionRef}
+            tabIndex={-1}
+            className={`${styles.uploadPanelAnchor} ${uploadHighlight ? styles.uploadPanelAnchorHighlight : ''}`}
+          >
+            <UploadPanel
+              key={targetPathFromUrl}
+              folderPath={targetPathFromUrl}
+              initialFiles={handoffFiles}
+              onConsumeInitialFiles={handleConsumeInitialFiles}
+              configLoaded={uploadConfigLoaded}
+              items={uploadItems}
+              config={uploadConfig}
+              uploading={
+                globalUploading && activeFolderPath === targetPathFromUrl
+              }
+              disabled={globalUploading}
+              onAddFiles={handleAddFiles}
+              onRemoveItem={handleRemoveUploadItem}
+              onRemoveItems={handleRemoveUploadItems}
+              onSetVideoCover={handleSetVideoCover}
+              onClearVideoCover={handleClearVideoCover}
+              onVideoMeta={handleVideoMeta}
+              onUpload={handleUpload}
+              onClearAll={handleClearUploadItems}
+            />
+          </div>
 
           <div className={styles.reorderSection}>
             <div className={styles.reorderHead}>
@@ -3713,20 +6184,20 @@ export default function GalleryEdit() {
               <div className={styles.reorderActions}>
                 <button
                   type="button"
-                  className={`${styles.secondaryBtn} ${selectMode ? styles.secondaryBtnActive : ''}`}
+                  className={`${styles.secondaryBtn} ${styles.reorderToolBtn} ${styles.selectPhotosBtn} ${selectMode ? styles.secondaryBtnActive : ''}`}
                   onClick={handleToggleSelectMode}
                   disabled={toolbarBusy || galleryItems.length === 0}
                   aria-pressed={selectMode}
                 >
                   <CheckSquare size={14} aria-hidden="true" />
                   <span>
-                    {selectMode ? t('common.done') : t('galleryEdit.select')}
+                    {selectMode ? t('common.done') : t('edit.selectPhotosBtn')}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  className={styles.secondaryBtn}
+                  className={`${styles.secondaryBtn} ${styles.reorderToolBtn}`}
                   onClick={handleSortByDate}
                   disabled={toolbarBusy || galleryItems.length < 2}
                   title={t('galleryEdit.sortByDateTitle')}
@@ -3741,27 +6212,96 @@ export default function GalleryEdit() {
 
                 <button
                   type="button"
-                  className={styles.secondaryBtn}
+                  className={`${styles.secondaryBtn} ${styles.iconCollapseBtn} ${styles.reorderRefreshBtn}`}
                   onClick={() => void loadGalleryItems()}
                   disabled={toolbarBusy}
+                  aria-label={t('common.refresh')}
+                  title={t('common.refresh')}
                 >
-                  {t('common.refresh')}
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span className={styles.compactBtnLabel}>
+                    {t('common.refresh')}
+                  </span>
                 </button>
 
-                <button
-                  type="button"
-                  className={styles.primaryBtn}
-                  onClick={handleSaveReorder}
-                  disabled={
-                    toolbarBusy || galleryItems.length === 0 || !reorderDirty
-                  }
-                >
-                  {savingReorder
-                    ? t('common.saving')
-                    : t('galleryEdit.saveOrder')}
-                </button>
+                {(reorderDirty || savingReorder) && (
+                  <button
+                    type="button"
+                    className={`${styles.primaryBtn} ${styles.reorderSaveBtn} ${reorderDirty ? styles.reorderSaveBtnDirty : ''}`}
+                    onClick={handleSaveReorder}
+                    disabled={
+                      toolbarBusy || galleryItems.length === 0 || !reorderDirty
+                    }
+                  >
+                    {savingReorder
+                      ? t('common.saving')
+                      : t('galleryEdit.saveOrder')}
+                  </button>
+                )}
               </div>
             </div>
+
+            {isAdmin && canUpload && (
+              <div className={styles.reconcileStrip}>
+                <button
+                  type="button"
+                  className={`${styles.secondaryBtn} ${styles.reorderReconcileBtn}`}
+                  onClick={() =>
+                    void handleStartReconcile(targetPathFromUrl, {
+                      forceMetadataScan: reconcileForceMeta,
+                    })
+                  }
+                  disabled={toolbarBusy || Boolean(reconcileState?.active)}
+                  title={t('edit.reconcileButton')}
+                >
+                  <RefreshCw
+                    size={14}
+                    className={
+                      reconcileState?.active &&
+                      reconcileState.prefix === targetPathFromUrl
+                        ? styles.spinIcon
+                        : undefined
+                    }
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {reconcileState?.active &&
+                    reconcileState.prefix === targetPathFromUrl
+                      ? t('edit.reconcileRunning')
+                      : t('edit.reconcileButton')}
+                  </span>
+                </button>
+
+                {isAdmin && canUpload && (
+                  <label className={styles.reconcileForceToggle}>
+                    <input
+                      type="checkbox"
+                      checked={reconcileForceMeta}
+                      onChange={(e) => setReconcileForceMeta(e.target.checked)}
+                      disabled={Boolean(reconcileState?.active)}
+                    />
+                    <span>{t('edit.reconcileForceMeta')}</span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            {isAdmin && reconcileState?.active && (
+              <div className={styles.reconcileBanner} role="status">
+                <RefreshCw
+                  size={14}
+                  className={styles.spinIcon}
+                  aria-hidden="true"
+                />
+                <span className={styles.reconcileBannerText}>
+                  {reconcileState.prefix &&
+                  reconcileState.prefix !== targetPathFromUrl
+                    ? `${reconcileState.prefix} · `
+                    : ''}
+                  {formatReconcileMetricsText(reconcileState, t)}
+                </span>
+              </div>
+            )}
 
             {selectMode && (
               <div
@@ -3780,7 +6320,7 @@ export default function GalleryEdit() {
                       type="button"
                       className={styles.batchGhostBtn}
                       onClick={handleSelectAll}
-                      disabled={batchBusy}
+                      disabled={batchBusy || batchGeoSaving}
                     >
                       {t('galleryEdit.selectAll', {
                         count: galleryItems.length,
@@ -3792,21 +6332,39 @@ export default function GalleryEdit() {
                 <div className={styles.batchBarRight}>
                   <button
                     type="button"
-                    className={styles.dangerBtn}
-                    onClick={handleBatchSoftDelete}
-                    disabled={selectedKeys.size === 0 || batchBusy}
+                    className={`${styles.secondaryBtn} ${styles.batchGeoBtn}`}
+                    onClick={handleOpenBatchGeoModal}
+                    disabled={
+                      selectedKeys.size === 0 || batchBusy || batchGeoSaving
+                    }
                   >
-                    <Trash2 size={14} aria-hidden="true" />
-                    <span>{t('galleryEdit.moveToTrash')}</span>
+                    <MapPin size={14} aria-hidden="true" />
+                    <span>{t('edit.batchGeoBtn')}</span>
                   </button>
                   <button
                     type="button"
-                    className={styles.secondaryBtn}
+                    className={`${styles.dangerBtn} ${styles.batchDeleteBtn}`}
+                    onClick={handleBatchSoftDelete}
+                    disabled={
+                      selectedKeys.size === 0 || batchBusy || batchGeoSaving
+                    }
+                    title={t('galleryEdit.moveToTrash')}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    <span>{t('common.delete')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.secondaryBtn} ${styles.iconCollapseBtn} ${styles.batchClearBtn}`}
                     onClick={handleClearSelection}
-                    disabled={batchBusy}
+                    disabled={batchBusy || batchGeoSaving}
+                    aria-label={t('common.cancel')}
+                    title={t('galleryEdit.clearSelection')}
                   >
                     <X size={14} aria-hidden="true" />
-                    <span>{t('galleryEdit.clearSelection')}</span>
+                    <span className={styles.compactBtnLabel}>
+                      {t('common.cancel')}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -3843,7 +6401,8 @@ export default function GalleryEdit() {
                             savingReorder ||
                             sortingByDate ||
                             batchBusy ||
-                            Boolean(mediaActionBusyKey)
+                            batchGeoSaving ||
+                            mediaActionBusyKeys.size > 0
                           }
                           onToggleSelect={handleToggleSelectKey}
                         />
@@ -3858,10 +6417,16 @@ export default function GalleryEdit() {
                             normalizePreviewKeyFull(item.key) === activeCoverKey
                           }
                           coverBusy={settingCoverKey === item.key}
-                          disabled={savingReorder || sortingByDate || batchBusy}
-                          actionBusy={mediaActionBusyKey === item.key}
+                          disabled={
+                            savingReorder ||
+                            sortingByDate ||
+                            batchBusy ||
+                            batchGeoSaving
+                          }
+                          actionBusy={mediaActionBusyKeys.has(item.key)}
                           onSetCover={handleSetCover}
                           onDelete={handleDeleteMediaItem}
+                          onOpenSingleGeo={handleOpenSingleGeoModal}
                         />
                       ),
                     )}
@@ -3870,17 +6435,29 @@ export default function GalleryEdit() {
 
                 {galleryPendingDeleteItems.length > 0 && (
                   <div className={styles.pendingDeleteSection}>
-                    <p className={styles.pendingDeleteTitle}>
-                      {t('galleryEdit.inTrashFolderTitle')}
-                    </p>
+                    <div className={styles.pendingDeleteHeader}>
+                      <p className={styles.pendingDeleteTitle}>
+                        {t('galleryEdit.inTrashShortTitle')}
+                      </p>
+                      <InfoHint
+                        text={t('galleryEdit.inTrashFolderTitle')}
+                        label={t('galleryEdit.inTrashInfoLabel')}
+                        align="auto"
+                      />
+                    </div>
                     <div className={styles.reorderGrid}>
                       {galleryPendingDeleteItems.map((item, index) => (
                         <PendingDeletePreviewCard
                           key={item.key}
                           item={item}
                           index={index}
-                          disabled={savingReorder || sortingByDate || batchBusy}
-                          actionBusy={mediaActionBusyKey === item.key}
+                          disabled={
+                            savingReorder ||
+                            sortingByDate ||
+                            batchBusy ||
+                            batchGeoSaving
+                          }
+                          actionBusy={mediaActionBusyKeys.has(item.key)}
                           onRestore={handleRestoreMediaItem}
                         />
                       ))}
@@ -3892,6 +6469,138 @@ export default function GalleryEdit() {
           </div>
         </section>
       )}
-    </div>
+
+      {batchGeoModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className={styles.geoModalBackdrop}
+            role="presentation"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                handleCloseBatchGeoModal();
+              }
+            }}
+          >
+            <div
+              ref={batchGeoDialogRef}
+              className={styles.geoModalDialog}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="batch-geo-modal-title"
+              tabIndex={-1}
+            >
+              <div className={styles.geoModalHeader}>
+                <div className={styles.geoModalTitleRow}>
+                  {isSingleGeoMode && singleGeoTargetItem?.url && (
+                    <img
+                      src={singleGeoTargetItem.url}
+                      alt=""
+                      className={styles.geoModalThumb}
+                    />
+                  )}
+                  <div className={styles.geoModalTitleGroup}>
+                    <h2
+                      id="batch-geo-modal-title"
+                      className={styles.geoModalTitle}
+                    >
+                      {isSingleGeoMode
+                        ? t('edit.batchGeoSingleTitle')
+                        : t('edit.batchGeoTitle', { count: geoTargetCount })}
+                    </h2>
+                    {isSingleGeoMode && singleGeoTargetIndex >= 0 && (
+                      <span className={styles.geoModalIndexBadge}>
+                        #{singleGeoTargetIndex + 1}
+                      </span>
+                    )}
+                  </div>
+                  <InfoHint
+                    text={t('edit.batchGeoHint')}
+                    label={t('common.moreInfo')}
+                    align="auto"
+                  />
+                </div>
+                <button
+                  ref={batchGeoCloseRef}
+                  type="button"
+                  className={styles.geoModalCloseBtn}
+                  onClick={handleCloseBatchGeoModal}
+                  disabled={batchGeoSaving}
+                  aria-label={t('common.close')}
+                >
+                  <X size={18} aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className={styles.geoModalBody}>
+                <Suspense
+                  fallback={
+                    <div
+                      className={styles.albumMapPickerSkeleton}
+                      aria-hidden="true"
+                    />
+                  }
+                >
+                  <LocationPicker
+                    value={batchGeoPoint}
+                    onChange={setBatchGeoPoint}
+                    places={savedPlaces}
+                    onCreatePlace={handleCreateSavedPlace}
+                    onDeletePlace={handleDeleteSavedPlace}
+                    points={editMapGeoPoints}
+                    mapConfig={editMapConfig}
+                    canManagePlaces
+                    allowClear={false}
+                  />
+                </Suspense>
+              </div>
+
+              <div className={styles.geoModalFooter}>
+                {showGeoClearButton && (
+                  <button
+                    type="button"
+                    className={`${styles.dangerBtn} ${styles.geoModalClearBtn}`}
+                    onClick={() => void handleSubmitBatchGeo({ clear: true })}
+                    disabled={batchGeoSaving || geoTargetCount === 0}
+                  >
+                    {t('edit.batchGeoClear')}
+                  </button>
+                )}
+                <div className={styles.geoModalFooterActions}>
+                  <button
+                    type="button"
+                    className={styles.secondaryBtn}
+                    onClick={handleCloseBatchGeoModal}
+                    disabled={batchGeoSaving}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.primaryBtn} ${styles.geoModalApplyBtn}`}
+                    onClick={() => void handleSubmitBatchGeo({ clear: false })}
+                    disabled={
+                      batchGeoSaving ||
+                      geoTargetCount === 0 ||
+                      !batchGeoPoint ||
+                      !isValidAlbumMapCoords(
+                        batchGeoPoint.lat,
+                        batchGeoPoint.lon,
+                      )
+                    }
+                  >
+                    {batchGeoSaving
+                      ? t('common.saving')
+                      : isSingleGeoMode
+                        ? t('edit.batchGeoApplySingle')
+                        : t('edit.batchGeoApply', { count: geoTargetCount })}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </main>
   );
 }

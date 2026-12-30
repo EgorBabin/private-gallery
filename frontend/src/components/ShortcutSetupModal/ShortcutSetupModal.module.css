@@ -72,8 +72,8 @@
 }
 
 .closeBtn {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   border-radius: 8px;
   background: transparent;
   color: var(--color-text-secondary);
@@ -82,6 +82,9 @@
   justify-content: center;
   cursor: pointer;
   flex: 0 0 auto;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
 }
 
 .closeBtn:hover {
@@ -138,8 +141,13 @@
 }
 
 .input:focus {
-  outline: none;
   border-color: var(--accent-1);
+  box-shadow: 0 0 0 3px rgba(95, 142, 255, 0.28);
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
 }
 
 .createBtn {
@@ -202,7 +210,7 @@
 .monoInput {
   flex: 1 1 auto;
   min-width: 0;
-  height: 34px;
+  height: 36px;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--color-border-strong);
@@ -213,8 +221,13 @@
 }
 
 .monoInput:focus {
-  outline: none;
   border-color: var(--accent-2);
+  box-shadow: 0 0 0 3px rgba(94, 178, 174, 0.26);
+}
+
+.monoInput:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
 }
 
 .copyBtn {
@@ -222,7 +235,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 34px;
+  min-height: 36px;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--color-border-strong);
@@ -233,6 +246,7 @@
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
+  transition: border-color 120ms ease;
 }
 
 .copyBtn:hover:not(:disabled) {
@@ -249,13 +263,16 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 8px;
   border: 1px solid var(--color-border-strong);
   background: var(--color-background-surface);
   color: var(--color-text-secondary);
   cursor: pointer;
+  transition:
+    color 120ms ease,
+    border-color 120ms ease;
 }
 
 .revealBtn:hover {
@@ -308,7 +325,8 @@
 .tokenMeta {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 6px;
+  column-gap: 12px;
+  row-gap: 2px;
   font-size: 12px;
   color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
@@ -319,8 +337,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 30px;
-  padding: 0 9px;
+  min-height: 36px;
+  padding: 0 10px;
   border-radius: 8px;
   border: 1px solid rgba(163, 74, 74, 0.45);
   background: rgba(163, 74, 74, 0.14);
@@ -329,6 +347,7 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 120ms ease;
 }
 
 .revokeBtn:hover:not(:disabled) {
@@ -355,6 +374,102 @@
 .endpointLabel {
   font-size: 12px;
   font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+.platformTabBar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-input);
+}
+
+.platformTabBtn {
+  appearance: none;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color 130ms ease,
+    background-color 130ms ease;
+}
+
+.platformTabBtn:hover {
+  color: var(--color-text-primary);
+}
+
+.platformTabBtnActive {
+  color: var(--color-text-primary);
+  background: rgba(95, 142, 255, 0.24);
+}
+
+.tabPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.guideDetails {
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  overflow: hidden;
+}
+
+.guideSummary {
+  list-style: none;
+  min-height: 38px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+
+.guideSummary::-webkit-details-marker {
+  display: none;
+}
+
+.guideSummary:hover {
+  background: var(--color-background-surface-soft);
+}
+
+.guideSummaryChevron {
+  width: 15px;
+  height: 15px;
+  color: var(--color-text-secondary);
+  flex: 0 0 auto;
+  transition: transform 160ms ease;
+}
+
+.guideDetails[open] .guideSummaryChevron {
+  transform: rotate(180deg);
+}
+
+.guideDetails .steps {
+  padding: 4px 12px 12px;
+}
+
+.androidDetailsText {
+  margin: 0;
+  padding: 2px 12px 12px;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--color-text-secondary);
 }
 
@@ -390,9 +505,9 @@
 }
 
 .diagramIconShare {
-  color: var(--accent-1);
+  color: #93c5fd;
   background: rgba(95, 142, 255, 0.16);
-  border: 1px solid rgba(95, 142, 255, 0.34);
+  border: 1px solid rgba(147, 197, 253, 0.36);
 }
 
 .diagramIconGet {
@@ -408,9 +523,9 @@
 }
 
 .diagramIconPost {
-  color: var(--accent-1);
+  color: #93c5fd;
   background: rgba(95, 142, 255, 0.22);
-  border: 1px solid rgba(95, 142, 255, 0.42);
+  border: 1px solid rgba(147, 197, 253, 0.42);
 }
 
 .diagramBody {
@@ -430,7 +545,7 @@
 }
 
 .diagramMeta {
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.3;
   color: var(--color-text-secondary);
   overflow-wrap: anywhere;
@@ -438,13 +553,13 @@
 
 .diagramBadge {
   flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   border-radius: 999px;
   border: 1px solid var(--color-border);
   background: var(--color-background-elevated);
   color: var(--color-text-muted);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   display: inline-flex;
@@ -481,14 +596,14 @@
 }
 
 .stepNum {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   margin-top: 1px;
   border-radius: 999px;
-  border: 1px solid rgba(95, 142, 255, 0.42);
-  background: rgba(95, 142, 255, 0.14);
-  color: var(--accent-1);
-  font-size: 11px;
+  border: 1px solid rgba(147, 197, 253, 0.42);
+  background: rgba(95, 142, 255, 0.16);
+  color: #93c5fd;
+  font-size: 12px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -517,6 +632,23 @@
   color: var(--color-text-primary);
 }
 
+.androidNoteBox {
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(94, 178, 174, 0.34);
+  background: rgba(94, 178, 174, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.androidNoteText {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}
+
 .iconXs {
   width: 14px;
   height: 14px;
@@ -541,5 +673,25 @@
   .copyBtn {
     width: 100%;
     justify-content: center;
+  }
+}
+
+@media (pointer: coarse) {
+  .closeBtn {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .closeBtn,
+  .createBtn,
+  .copyBtn,
+  .revealBtn,
+  .revokeBtn,
+  .platformTabBtn,
+  .guideSummary,
+  .guideSummaryChevron {
+    transition: none;
   }
 }

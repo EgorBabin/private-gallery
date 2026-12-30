@@ -3,7 +3,8 @@ import { isPersistentCachingAllowed } from './galleryCache.js';
 const SHARE_TARGET_DB_NAME = 'pg-share-target-db';
 const SHARE_TARGET_DB_VERSION = 1;
 const SHARE_TARGET_STORE = 'shared_files';
-const SHARE_TARGET_MAX_FILES = 15;
+export const MAX_QUEUE_FILES = 150;
+const SHARE_TARGET_MAX_FILES = MAX_QUEUE_FILES;
 
 export const LAST_UPLOAD_FOLDER_KEY = 'gallery_last_upload_folder';
 const CARD_PATH_RE = /^\d{1,4}\/[A-Za-z]+$/;

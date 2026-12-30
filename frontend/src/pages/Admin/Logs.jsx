@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import styles from './Admin.module.css';
+import logStyles from './Logs.module.css';
 import AdminNav from './AdminNav';
 import AccountMenu from '@/components/AccountMenu/AccountMenu';
+import { invalidateSessionCache } from '@/hooks/useCheckSession';
 import { useTitle } from '@/hooks/useTitle';
 import { useI18n } from '@/i18n';
 import { parseApiResponse } from '@/utils/apiResponse';
+import { invalidateAllGalleryCaches } from '@/utils/galleryCache';
 import { sanitizeDisplayText } from '@/utils/imageFormats';
 import { notifyError } from '@/utils/notifications';
+import { clearAllOfflineCaches } from '@/utils/offlinePreviewCache';
 import { formatDateTime, formatRelative } from '@/utils/formatTime';
 
 const PAGE_SIZE = 100;
@@ -39,7 +44,27 @@ export default function LogsPage() {
   tRef.current = t;
 
   useTitle(t('admin.logsTitle'));
+  const nav = useNavigate();
   const [query, setQuery] = useState('');
+
+  const handleAuthStatus = useCallback(
+    (status) => {
+      if (status === 401) {
+        invalidateSessionCache();
+        invalidateAllGalleryCaches();
+        void clearAllOfflineCaches({ preserveShell: true });
+        nav('/login?reason=expired', { replace: true });
+        return true;
+      }
+      if (status === 403) {
+        invalidateSessionCache();
+        nav('/', { replace: true });
+        return true;
+      }
+      return false;
+    },
+    [nav],
+  );
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
   const [onlyFailures, setOnlyFailures] = useState(false);
@@ -155,6 +180,16 @@ export default function LogsPage() {
           credentials: 'include',
           signal: controller.signal,
         });
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          requestId !== requestRef.current
+        ) {
+          return;
+        }
+        if (handleAuthStatus(res.status)) {
+          return;
+        }
         const { data } = await parseApiResponse(
           res,
           tRef.current('admin.loadLogsError'),
@@ -228,7 +263,7 @@ export default function LogsPage() {
         }
       }
     },
-    [search, category, onlyFailures, order],
+    [search, category, onlyFailures, order, handleAuthStatus],
   );
 
   useEffect(() => {
@@ -256,7 +291,7 @@ export default function LogsPage() {
   const hasLoadedCurrent = isCurrentFeed && feed.hasLoaded;
 
   return (
-    <div className={styles.page}>
+    <main className={styles.page}>
       <AdminNav />
       <div className={styles.cardHead}>
         <h1 className={styles.title}>{t('admin.logsTitle')}</h1>
@@ -301,16 +336,13 @@ export default function LogsPage() {
           <option value="asc">{t('admin.orderOldest')}</option>
         </select>
       </div>
-      <label
-        className={styles.field}
-        style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
-      >
+      <label className={logStyles.checkboxLabel}>
         <input
           type="checkbox"
           checked={onlyFailures}
           onChange={(e) => setOnlyFailures(e.target.checked)}
         />
-        {t('admin.onlyFailures')}
+        <span>{t('admin.onlyFailures')}</span>
       </label>
 
       {!loading && hasLoadError && visibleItems.length > 0 && (
@@ -408,9 +440,15 @@ export default function LogsPage() {
         !hasLoadError &&
         hasLoadedCurrent &&
         visibleItems.length === 0 && (
-          <p className={styles.empty}>{t('admin.logsEmpty')}</p>
+          <p className={styles.empty} role="status" aria-live="polite">
+            {t('admin.logsEmpty')}
+          </p>
         )}
-      {loading && <p className={styles.empty}>{t('common.loading')}</p>}
+      {loading && (
+        <p className={styles.empty} role="status" aria-live="polite">
+          {t('common.loading')}
+        </p>
+      )}
       {!loading && hasLoadMoreError && activeNextCursor && (
         <div
           role="alert"
@@ -448,6 +486,6 @@ export default function LogsPage() {
         </span>
         <AccountMenu placement="up" showName />
       </footer>
-    </div>
+    </main>
   );
 }

@@ -55,6 +55,7 @@ services:
         VITE_NAME: ${APP_NAME:-${VITE_NAME:-}}
         VITE_APP_NAME: ${APP_NAME:-${VITE_NAME:-}}
         VITE_APP_SHORT_NAME: ${APP_SHORT_NAME:-}
+        VITE_DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-ru}
         VITE_DOMAIN: ${VITE_DOMAIN:-}
         VITE_PROTOCOL: ${VITE_PROTOCOL:-https://}
         VITE_MAX_UPLOAD_IMAGES: ${VITE_MAX_UPLOAD_IMAGES:-15}
@@ -65,9 +66,11 @@ services:
       - LE_EMAIL=${LE_EMAIL:?LE_EMAIL is required}
       - S3_PUBLIC_ORIGIN=${S3_PUBLIC_ORIGIN:-https:}
       - HSTS_HEADER=${HSTS_HEADER:-max-age=31536000}
+      - DEFAULT_LANGUAGE=${DEFAULT_LANGUAGE:-ru}
       - GOMEMLIMIT=${CADDY_GOMEMLIMIT:-72MiB}
       - CADDY_MAX_UPLOAD_BODY_SIZE=${CADDY_MAX_UPLOAD_BODY_SIZE:-650MB}
       - CADDY_MAX_CHUNK_BODY_SIZE=${CADDY_MAX_CHUNK_BODY_SIZE:-115MB}
+      - CADDY_MAX_DROP_UPLOAD_BODY_SIZE=${CADDY_MAX_DROP_UPLOAD_BODY_SIZE:-150MB}
       - TZ=${TZ:-UTC}
     restart: unless-stopped
     logging: *default-logging
@@ -218,6 +221,20 @@ services:
       - TZ=${TZ:-UTC}
       - PG_USER=${PG_APP_USER:-${PG_USER}}
       - PG_PASSWORD=${PG_APP_PASSWORD:-${PG_PASSWORD}}
+      - MIN_TMP_FREE_MB=${MIN_TMP_FREE_MB:-1024}
+      # Automated S3 DB backup metadata only (least privilege: DB_BACKUP_ENCRYPTION_KEY is explicitly cleared here)
+      - DB_BACKUP_S3_ENABLED=${DB_BACKUP_S3_ENABLED:-true}
+      - DB_BACKUP_S3_PREFIX=${DB_BACKUP_S3_PREFIX:-_backups/db}
+      - DB_BACKUP_INTERVAL_HOURS=${DB_BACKUP_INTERVAL_HOURS:-24}
+      - DB_BACKUP_RETENTION_COUNT=${DB_BACKUP_RETENTION_COUNT:-14}
+      - DB_BACKUP_ENCRYPTION_KEY=
+      - DB_BACKUP_ENCRYPTION_CONFIGURED=${DB_BACKUP_ENCRYPTION_KEY:+true}
+      - DB_BACKUP_ALLOW_UNENCRYPTED=${DB_BACKUP_ALLOW_UNENCRYPTED:-false}
+      # Privacy-shielded photo map street tile proxy settings (MAP_STREETS_ENABLED,
+      # MAP_TILE_URL, MAP_TILE_INVERT, MAP_TILE_ATTRIBUTION, MAP_TILE_USER_AGENT,
+      # MAP_EXTERNAL_LINK_TEMPLATE) are loaded directly from .env via env_file
+      # (defaults live in backend/utils/mapTileProxy.js) so Compose interpolation
+      # never truncates URL braces and empty-string opt-outs remain intact.
     # Disk-backed /tmp volume for <64 MB videos, mobile uploads, and photo/RAW batches
     # (avoids cgroup RAM exhaustion and false low_disk / 507 errors; >=64 MB chunked videos stream directly to S3)
     volumes:
@@ -282,6 +299,7 @@ services:
       - S3_SIGNED_URL_WINDOW_SEC=${S3_SIGNED_URL_WINDOW_SEC:-3600}
       - S3_RESPONSE_CACHE_CONTROL=${S3_RESPONSE_CACHE_CONTROL:-}
       - STRIP_GPS_ON_UPLOAD=${STRIP_GPS_ON_UPLOAD:-false}
+      - STRIP_GPS_DERIVED=${STRIP_GPS_DERIVED:-true}
       - MAX_VIDEO_DURATION_SEC=${MAX_VIDEO_DURATION_SEC:-3600}
       - MAX_VIDEO_DIMENSION=${MAX_VIDEO_DIMENSION:-4096}
       - VIDEO_FASTPATH_ENABLED=${VIDEO_FASTPATH_ENABLED:-true}
@@ -314,3 +332,9 @@ services:
       - VAPID_SUBJECT=${VAPID_SUBJECT:-}
       - PUSH_ALLOWED_HOSTS=${PUSH_ALLOWED_HOSTS:-}
       - PUSH_BATCH_INTERVAL_MS=${PUSH_BATCH_INTERVAL_MS:-}
+      - DB_BACKUP_S3_ENABLED=${DB_BACKUP_S3_ENABLED:-true}
+      - DB_BACKUP_S3_PREFIX=${DB_BACKUP_S3_PREFIX:-_backups/db}
+      - DB_BACKUP_INTERVAL_HOURS=${DB_BACKUP_INTERVAL_HOURS:-24}
+      - DB_BACKUP_RETENTION_COUNT=${DB_BACKUP_RETENTION_COUNT:-14}
+      - DB_BACKUP_ENCRYPTION_KEY=${DB_BACKUP_ENCRYPTION_KEY:-}
+      - DB_BACKUP_ALLOW_UNENCRYPTED=${DB_BACKUP_ALLOW_UNENCRYPTED:-false}

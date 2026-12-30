@@ -98,12 +98,12 @@ if [ -n "$app_db_user" ] && [ "$app_db_user" != "$POSTGRES_USER" ]; then
     exit 1
   fi
 
-  psql -v ON_ERROR_STOP=1 \
+  PG_APP_PASSWORD="$app_db_password" psql -v ON_ERROR_STOP=1 \
     -U "$POSTGRES_USER" \
     -d "$POSTGRES_DB" \
     -v pg_db="$POSTGRES_DB" \
-    -v app_user="$app_db_user" \
-    -v app_password="$app_db_password" <<'SQL'
+    -v app_user="$app_db_user" <<'SQL'
+\getenv app_password PG_APP_PASSWORD
 SELECT format(
   'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L',
   :'app_user',

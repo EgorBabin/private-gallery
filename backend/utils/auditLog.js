@@ -134,32 +134,108 @@ export function writeAuditLog(entry) {
 }
 
 /** Удаляет записи старше AUDIT_LOG_RETENTION_DAYS, раз в сутки (в worker). */
-export function startAuditLogPruner() {
-    const prune = () =>
-        ensureSchema()
-            .then(() =>
-                pool.query(
+export function startAuditLogPruner(options = {}) {
+    const initialDelayMs =
+        Number.isFinite(Number(options?.initialDelayMs)) &&
+        Number(options?.initialDelayMs) > 0
+            ? Math.floor(Number(options.initialDelayMs))
+            : 0;
+    const intervalMs =
+        Number.isFinite(Number(options?.intervalMs)) &&
+        Number(options?.intervalMs) > 0
+            ? Math.floor(Number(options.intervalMs))
+            : PRUNE_INTERVAL_MS;
+    const ensureDbSchema = options?.ensureSchema || ensureSchema;
+    const queryFn =
+        options?.query || ((sql, params) => pool.query(sql, params));
+    const retentionDays =
+        Number.isInteger(Number(options?.retentionDays)) &&
+        Number(options?.retentionDays) > 0
+            ? Number(options.retentionDays)
+            : RETENTION_DAYS;
+
+    let startTimer = null;
+    let timer = null;
+    let activeRun = null;
+    let stopped = false;
+
+    const runOnce = async () => {
+        if (stopped || activeRun) {
+            return activeRun;
+        }
+
+        activeRun = (async () => {
+            try {
+                await ensureDbSchema();
+                if (stopped) {
+                    return;
+                }
+                const result = await queryFn(
                     `DELETE FROM public.audit_log
                      WHERE created_at < CURRENT_TIMESTAMP - make_interval(days => $1)`,
-                    [RETENTION_DAYS],
-                ),
-            )
-            .then((result) => {
-                if (result.rowCount > 0) {
+                    [retentionDays],
+                );
+                if (result?.rowCount > 0) {
                     console.log(
                         `[audit-log] Pruned ${result.rowCount} old entries`,
                     );
                 }
-            })
-            .catch((err) => {
-                console.error(
-                    '[audit-log] Prune failed:',
-                    formatSafeError(err),
-                );
-            });
+            } catch (err) {
+                if (!stopped) {
+                    console.error(
+                        '[audit-log] Prune failed:',
+                        formatSafeError(err),
+                    );
+                }
+            } finally {
+                activeRun = null;
+            }
+        })();
 
-    void prune();
-    const timer = setInterval(prune, PRUNE_INTERVAL_MS);
-    timer.unref();
-    return async () => clearInterval(timer);
+        return activeRun;
+    };
+
+    const schedulePeriodic = () => {
+        if (stopped) {
+            return;
+        }
+        timer = setInterval(() => {
+            void runOnce();
+        }, intervalMs);
+        if (typeof timer.unref === 'function') {
+            timer.unref();
+        }
+    };
+
+    if (initialDelayMs > 0) {
+        startTimer = setTimeout(() => {
+            startTimer = null;
+            if (stopped) {
+                return;
+            }
+            void runOnce();
+            schedulePeriodic();
+        }, initialDelayMs);
+        if (typeof startTimer.unref === 'function') {
+            startTimer.unref();
+        }
+    } else {
+        void runOnce();
+        schedulePeriodic();
+    }
+
+    return async function stopAuditLogPruner() {
+        stopped = true;
+        if (startTimer) {
+            clearTimeout(startTimer);
+            startTimer = null;
+        }
+        if (timer) {
+            clearInterval(timer);
+            timer = null;
+        }
+        if (activeRun) {
+            await activeRun;
+        }
+    };
 }

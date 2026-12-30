@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Bell } from 'lucide-react';
 import styles from './Admin.module.css';
 import AdminNav from './AdminNav';
 import AccountMenu from '@/components/AccountMenu/AccountMenu';
+import { invalidateSessionCache } from '@/hooks/useCheckSession';
 import { useTitle } from '@/hooks/useTitle';
 import { useCsrfFetch } from '@/hooks/useCsrfFetch';
 import { formatNumber, useI18n } from '@/i18n';
 import { parseApiResponse } from '@/utils/apiResponse';
+import { invalidateAllGalleryCaches } from '@/utils/galleryCache';
 import { sanitizeDisplayText } from '@/utils/imageFormats';
 import { notify, notifyError } from '@/utils/notifications';
+import { clearAllOfflineCaches } from '@/utils/offlinePreviewCache';
 import { formatDateTime, formatRelative } from '@/utils/formatTime';
 
 const METHOD_KEYS = {
@@ -16,6 +20,23 @@ const METHOD_KEYS = {
   telegram: 'common.providerTelegram',
   yandex: 'common.providerYandex',
 };
+
+const DEVICE_PLATFORM_KEYS = {
+  desktop: 'admin.deviceDesktop',
+  ios: 'admin.deviceIos',
+  android: 'admin.deviceAndroid',
+};
+
+function formatPushPlatforms(platforms, t) {
+  if (!Array.isArray(platforms)) return '';
+  return platforms
+    .filter(Boolean)
+    .map((raw) => {
+      const key = DEVICE_PLATFORM_KEYS[String(raw).trim().toLowerCase()];
+      return key ? t(key) : raw;
+    })
+    .join(', ');
+}
 
 function Tile({ value, label }) {
   return (
@@ -32,6 +53,7 @@ export default function StatsPage() {
   tRef.current = t;
 
   useTitle(t('admin.statsTitle'));
+  const nav = useNavigate();
   const csrfFetch = useCsrfFetch();
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -41,6 +63,25 @@ export default function StatsPage() {
   const abortRef = useRef(null);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
+
+  const handleAuthStatus = useCallback(
+    (status) => {
+      if (status === 401) {
+        invalidateSessionCache();
+        invalidateAllGalleryCaches();
+        void clearAllOfflineCaches({ preserveShell: true });
+        nav('/login?reason=expired', { replace: true });
+        return true;
+      }
+      if (status === 403) {
+        invalidateSessionCache();
+        nav('/', { replace: true });
+        return true;
+      }
+      return false;
+    },
+    [nav],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -63,6 +104,16 @@ export default function StatsPage() {
         credentials: 'include',
         signal: controller.signal,
       });
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== requestIdRef.current
+      ) {
+        return;
+      }
+      if (handleAuthStatus(res.status)) {
+        return;
+      }
       const { data } = await parseApiResponse(
         res,
         tRef.current('admin.loadStatsError'),
@@ -91,7 +142,7 @@ export default function StatsPage() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [handleAuthStatus]);
 
   useEffect(() => {
     void load();
@@ -134,10 +185,7 @@ export default function StatsPage() {
 
   const renderUser = (user) => {
     const pushDevices = Number(user.pushDevices) || 0;
-    const pushPlatforms = Array.isArray(user.pushPlatforms)
-      ? user.pushPlatforms.filter(Boolean)
-      : [];
-    const pushPlatformsText = pushPlatforms.join(', ');
+    const pushPlatformsText = formatPushPlatforms(user.pushPlatforms, t);
     const pushUpdatedRel =
       pushDevices > 0 && user.lastPushAt
         ? formatRelative(user.lastPushAt, lang)
@@ -313,7 +361,7 @@ export default function StatsPage() {
   };
 
   return (
-    <div className={styles.page}>
+    <main className={styles.page}>
       <AdminNav />
       <div className={styles.cardHead}>
         <h1 className={styles.title}>{t('admin.statsTitle')}</h1>
@@ -365,11 +413,13 @@ export default function StatsPage() {
       )}
 
       {!stats && loading && (
-        <p className={styles.empty}>{t('common.loading')}</p>
+        <p className={styles.empty} role="status" aria-live="polite">
+          {t('common.loading')}
+        </p>
       )}
 
       {!stats && !loading && loadError && (
-        <div className={styles.empty}>
+        <div className={styles.empty} role="alert" aria-live="polite">
           <p>{t('admin.loadStatsError')}</p>
           <button
             type="button"
@@ -380,6 +430,12 @@ export default function StatsPage() {
             {t('common.retry')}
           </button>
         </div>
+      )}
+
+      {stats && !loading && active.length === 0 && inactive.length === 0 && (
+        <p className={styles.empty} role="status" aria-live="polite">
+          {t('common.empty')}
+        </p>
       )}
 
       {active.length > 0 && (
@@ -402,6 +458,6 @@ export default function StatsPage() {
         </span>
         <AccountMenu placement="up" showName />
       </footer>
-    </div>
+    </main>
   );
 }

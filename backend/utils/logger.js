@@ -33,6 +33,7 @@ const SENSITIVE_QUERY_KEYS = new Set([
     'id_token',
     'token',
     'upload_token',
+    'grant',
     'bearer',
     'authorization',
     'api_key',
@@ -357,7 +358,7 @@ export function sanitizeOriginalUrl(rawUrl) {
 
     const pathname = redactSecrets(
         (pathnameRaw || '/').replace(
-            /^\/+(api\/share\/|share\/)[^/]+/i,
+            /^\/+(api\/(?:share|drop)\/|(?:share|drop)\/)[^/]+/i,
             '/$1[REDACTED]',
         ),
     );

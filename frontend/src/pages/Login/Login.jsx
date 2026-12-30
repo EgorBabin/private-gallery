@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { Send } from 'lucide-react';
 
+import BrandLogo from '@/components/BrandLogo/BrandLogo';
 import { useCheckSession } from '@/hooks/useCheckSession';
 import { useTitle } from '@/hooks/useTitle';
 import { t as translateCurrent, useI18n } from '@/i18n';
@@ -115,13 +116,14 @@ export default function Login() {
   const { authenticated, loading } = useCheckSession();
   const [remember, setRemember] = useState(true);
   const [pending, setPending] = useState(null);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const lastShownErrorRef = useRef('');
+  const expiredHandledRef = useRef(false);
   const tgResultRef = useRef(undefined);
   const tgCapturedRef = useRef(false);
   const tgHandledRef = useRef(false);
   const isMountedRef = useRef(true);
-  const navigate = useNavigate();
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -149,30 +151,51 @@ export default function Login() {
     }
   }, []);
 
-  // ?error=... от бэкенда: ждём загрузки /api/app-config (configReady),
-  // показываем тост на актуальном языке и убираем параметр из адреса
+  // ?error=... и ?reason=expired: ждём загрузки /api/app-config (configReady),
+  // показываем уведомление на актуальном языке и убираем параметры из адреса
   useEffect(() => {
     if (!configReady) return;
     const code = searchParams.get('error');
-    if (!code) {
-      lastShownErrorRef.current = '';
-      return;
-    }
-    if (lastShownErrorRef.current === code) return;
-    lastShownErrorRef.current = code;
-    notifyLoginError(code);
+    const reason = searchParams.get('reason');
+    let mutated = false;
     const next = new URLSearchParams(searchParams);
-    next.delete('error');
-    setSearchParams(next, { replace: true });
+
+    if (code) {
+      if (lastShownErrorRef.current !== code) {
+        lastShownErrorRef.current = code;
+        notifyLoginError(code);
+      }
+      next.delete('error');
+      mutated = true;
+    } else {
+      lastShownErrorRef.current = '';
+    }
+
+    if (reason === 'expired') {
+      setSessionExpiredNotice(true);
+      if (!expiredHandledRef.current) {
+        expiredHandledRef.current = true;
+        notify({
+          status: 'info',
+          message: translateCurrent('errors.sessionExpired'),
+        });
+      }
+      next.delete('reason');
+      mutated = true;
+    }
+
+    if (mutated) {
+      setSearchParams(next, { replace: true });
+    }
   }, [configReady, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (!loading && authenticated) {
       sessionStorageGet(TG_STATE_KEY);
       sessionStorageGet(TG_REMEMBER_KEY);
-      navigate('/', { replace: true });
+      window.location.replace('/');
     }
-  }, [loading, authenticated, navigate]);
+  }, [loading, authenticated]);
 
   // «назад» из Яндекса/Telegram возвращает страницу из bfcache с нажатой кнопкой
   useEffect(() => {
@@ -251,7 +274,7 @@ export default function Login() {
       );
       const data = res.ok ? await res.json() : null;
       if (data && data.state === null) {
-        navigate('/', { replace: true });
+        window.location.replace('/');
         return;
       }
       if (!data?.state || !data?.botId) throw new Error('no state');
@@ -287,10 +310,19 @@ export default function Login() {
   return (
     <main className={styles.page}>
       <section className={styles.card} aria-labelledby="login-title">
+        <div className={styles.brandEmblem}>
+          <BrandLogo size={46} loading={busy} />
+        </div>
         <h1 id="login-title" className={styles.title}>
           {t('login.title')}
         </h1>
         <p className={styles.subtitle}>{t('login.subtitle')}</p>
+
+        {sessionExpiredNotice && (
+          <p className={styles.sessionNotice} role="status" aria-live="polite">
+            {t('errors.sessionExpired')}
+          </p>
+        )}
 
         <div className={styles.buttons}>
           <a

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Download, Share, Share2, X } from 'lucide-react';
+import { Download, MoreVertical, Share, Share2, X } from 'lucide-react';
 import { useCheckSession } from '@/hooks/useCheckSession';
 import { useInstallPrompt } from '@/hooks/useInstallPrompt';
+import { useOnlineStatus } from '@/hooks/useOnlineStatus';
 import { useI18n } from '@/i18n';
 import styles from './InstallBanner.module.css';
 
@@ -17,39 +18,44 @@ function classifyBannerRoute(pathname) {
     normalized === '/login' ||
     normalized === '/auth' ||
     normalized === '/404' ||
+    normalized === '/map' ||
     normalized === '/share' ||
-    normalized.startsWith('/share/')
+    normalized.startsWith('/share/') ||
+    normalized === '/drop' ||
+    normalized.startsWith('/drop/')
   ) {
     return {
       isGalleryRoute: false,
       isRoot: false,
       isAlbumView: false,
       isAdmin: false,
-      hasEditorDock: false,
     };
   }
   const isRoot = normalized === '/';
   const isAlbumView = ALBUM_VIEW_RE.test(normalized);
+  const isStats = normalized === '/stats';
   const isEdit = normalized === '/edit' || EDIT_ALBUM_RE.test(normalized);
   const isShareTarget = normalized === '/share-target';
   const isAdmin =
     normalized === '/admin' ||
     normalized === '/admin/stats' ||
     normalized === '/admin/logs' ||
+    normalized === '/admin/control' ||
     normalized === '/edit/admin';
   // Не перекрываем нижний AccountMenu в админ-разделе
-  const isGalleryRoute = isRoot || isAlbumView || isEdit || isShareTarget;
+  const isGalleryRoute =
+    isRoot || isAlbumView || isStats || isEdit || isShareTarget;
   return {
     isGalleryRoute,
     isRoot,
     isAlbumView,
     isAdmin,
-    hasEditorDock: isRoot || isAlbumView || isEdit,
   };
 }
 
 export default function InstallBanner() {
   const { t } = useI18n();
+  const { isOnline } = useOnlineStatus();
   const location = useLocation();
   const route = classifyBannerRoute(location.pathname);
   const { authenticated, loading, canEdit } = useCheckSession({
@@ -58,6 +64,8 @@ export default function InstallBanner() {
   const {
     isStandalone,
     isIos,
+    isFirefoxAndroid,
+    isSafariMac,
     canPromptNative,
     shouldShowBanner,
     promptInstall,
@@ -65,14 +73,6 @@ export default function InstallBanner() {
   } = useInstallPrompt();
 
   const [installing, setInstalling] = useState(false);
-  const [deepScrolled, setDeepScrolled] = useState(() =>
-    typeof window !== 'undefined'
-      ? window.scrollY > window.innerHeight * 1.5
-      : false,
-  );
-  const [albumPillVisible, setAlbumPillVisible] = useState(() =>
-    typeof window !== 'undefined' ? window.scrollY > 160 : false,
-  );
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -82,27 +82,8 @@ export default function InstallBanner() {
     };
   }, []);
 
-  useEffect(() => {
-    if ((!route.isRoot && !route.isAlbumView) || canEdit) {
-      setDeepScrolled(false);
-      setAlbumPillVisible(false);
-      return undefined;
-    }
-    const updateScroll = () => {
-      const y = window.scrollY;
-      setDeepScrolled(y > window.innerHeight * 1.5);
-      setAlbumPillVisible(y > 160);
-    };
-    window.addEventListener('scroll', updateScroll, { passive: true });
-    window.addEventListener('resize', updateScroll, { passive: true });
-    updateScroll();
-    return () => {
-      window.removeEventListener('scroll', updateScroll);
-      window.removeEventListener('resize', updateScroll);
-    };
-  }, [route.isRoot, route.isAlbumView, canEdit]);
-
   if (
+    !isOnline ||
     !route.isGalleryRoute ||
     loading ||
     !authenticated ||
@@ -114,8 +95,20 @@ export default function InstallBanner() {
 
   const showNative = Boolean(canPromptNative);
   const showIosHint = !showNative && Boolean(isIos);
+  const showFirefoxAndroidHint =
+    !showNative && !showIosHint && Boolean(isFirefoxAndroid);
+  const showSafariMacHint =
+    !showNative &&
+    !showIosHint &&
+    !showFirefoxAndroidHint &&
+    Boolean(isSafariMac);
 
-  if (!showNative && !showIosHint) {
+  if (
+    !showNative &&
+    !showIosHint &&
+    !showFirefoxAndroidHint &&
+    !showSafariMacHint
+  ) {
     return null;
   }
 
@@ -131,34 +124,41 @@ export default function InstallBanner() {
     }
   };
 
-  const leadText = showNative
-    ? canEdit
-      ? t('install.androidEditorLead')
-      : t('install.androidGuestLead')
-    : canEdit
-      ? t('install.iosEditorLead')
-      : t('install.iosGuestLead');
+  let leadText;
+  let subText;
+  let LeadingIcon;
 
-  const subText = showNative
-    ? canEdit
+  if (showNative) {
+    leadText = canEdit
+      ? t('install.androidEditorLead')
+      : t('install.androidGuestLead');
+    subText = canEdit
       ? t('install.androidEditorSub')
-      : t('install.androidGuestSub')
-    : canEdit
-      ? t('install.iosEditorSub')
-      : t('install.iosGuestSub');
+      : t('install.androidGuestSub');
+    LeadingIcon = canEdit ? Share2 : Download;
+  } else if (showIosHint) {
+    leadText = canEdit ? t('install.iosEditorLead') : t('install.iosGuestLead');
+    subText = canEdit ? t('install.iosEditorSub') : t('install.iosGuestSub');
+    LeadingIcon = Share;
+  } else if (showFirefoxAndroidHint) {
+    leadText = canEdit
+      ? t('install.firefoxAndroidShareNote')
+      : t('install.firefoxAndroidHint');
+    subText = canEdit
+      ? t('install.firefoxAndroidShareStep')
+      : t('install.firefoxAndroidStep2');
+    LeadingIcon = canEdit ? Share2 : MoreVertical;
+  } else {
+    leadText = t('install.androidGuestLead');
+    subText = t('install.safariMacHint');
+    LeadingIcon = Download;
+  }
 
   const dismissLabel = t('install.dismissAria');
-  const LeadingIcon = showNative ? (canEdit ? Share2 : Download) : Share;
-
-  const liftAboveBottomChrome =
-    (canEdit && route.hasEditorDock) ||
-    (!canEdit &&
-      ((route.isAlbumView && albumPillVisible) ||
-        (route.isRoot && deepScrolled)));
 
   return (
     <aside
-      className={`${styles.wrap} ${liftAboveBottomChrome ? styles.wrapAboveDock : ''}`}
+      className={styles.wrap}
       role="region"
       aria-label={t('install.regionAria')}
     >

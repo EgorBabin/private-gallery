@@ -37,6 +37,7 @@ import styles from './ShareTargetPage.module.css';
 
 const CARDS_API = '/api/gallery/cards';
 const UPLOAD_CONFIG_API = '/api/gallery/upload-config';
+const MAX_QUEUE_FILES = 150;
 
 const MAX_UPLOAD_IMAGES = Number(
   import.meta.env.VITE_MAX_UPLOAD_IMAGES ??
@@ -55,7 +56,9 @@ const DEFAULT_UPLOAD_CONFIG = {
     Number.isFinite(MAX_UPLOAD_IMAGES) && MAX_UPLOAD_IMAGES > 0
       ? MAX_UPLOAD_IMAGES
       : 15,
+  maxQueueFiles: MAX_QUEUE_FILES,
   maxVideoDurationSec: 3600,
+  stripGpsByDefault: false,
   imageExtensions: IMAGE_UPLOAD_EXTENSIONS,
   videoExtensions: VIDEO_UPLOAD_EXTENSIONS,
   accept: MEDIA_UPLOAD_ACCEPT,
@@ -85,6 +88,16 @@ function sortCardsDesc(list) {
         Number(b?.sortOrder || 0) - Number(a?.sortOrder || 0) ||
         Number(b?.id || 0) - Number(a?.id || 0),
     );
+}
+
+function parseShareTargetQuery(search) {
+  const params = new URLSearchParams(search || '');
+  const parsedDropped = Number.parseInt(params.get('dropped') || '0', 10);
+  return {
+    dropped:
+      Number.isFinite(parsedDropped) && parsedDropped > 0 ? parsedDropped : 0,
+    isQuotaError: params.get('error') === 'quota',
+  };
 }
 
 // Защита от двойного монтирования React StrictMode при том же переходе (location.key),
@@ -138,6 +151,7 @@ export default function ShareTargetPage() {
   const [uploadConfig, setUploadConfig] = useState(DEFAULT_UPLOAD_CONFIG);
   const [uploadItems, setUploadItems] = useState([]);
   const [hadInitialFiles, setHadInitialFiles] = useState(false);
+  const [quotaErrorNotice, setQuotaErrorNotice] = useState(false);
   const [isOffline, setIsOffline] = useState(
     () => typeof navigator !== 'undefined' && navigator.onLine === false,
   );
@@ -154,6 +168,7 @@ export default function ShareTargetPage() {
   const albumsLoadErrorKindRef = useRef(albumsLoadErrorKind);
   albumsLoadErrorKindRef.current = albumsLoadErrorKind;
   const droppedToastShownRef = useRef(false);
+  const quotaToastShownRef = useRef('');
   const retryAbortRef = useRef(null);
   const objectUrlsRef = useRef(new Set());
   const isMountedRef = useRef(true);
@@ -266,11 +281,13 @@ export default function ShareTargetPage() {
       }
 
       const currentItems = uploadItemsRef.current;
-      const remaining = Math.max(0, activeCfg.maxFiles - currentItems.length);
+      const queueLimit =
+        activeCfg.maxQueueFiles > 0 ? activeCfg.maxQueueFiles : MAX_QUEUE_FILES;
+      const remaining = Math.max(0, queueLimit - currentItems.length);
       let accepted = validCandidates;
       if (validCandidates.length > remaining) {
         accepted = validCandidates.slice(0, remaining);
-        warnings.push(tr('upload.warnMaxFiles', { max: activeCfg.maxFiles }));
+        warnings.push(tr('upload.warnMaxFiles', { max: queueLimit }));
       }
 
       if (accepted.length > 0) {
@@ -325,8 +342,8 @@ export default function ShareTargetPage() {
         clearConsumedShareTargetCache();
         invalidateSessionCache();
         invalidateAllGalleryCaches();
-        void clearAllOfflineCaches();
-        nav('/login', { replace: true });
+        void clearAllOfflineCaches({ preserveShell: true });
+        nav('/login?reason=expired', { replace: true });
         return { unauthorized: true, resolvedConfig: uploadConfigRef.current };
       }
 
@@ -351,6 +368,17 @@ export default function ShareTargetPage() {
             cfgData.videoExtensions.length > 0
               ? cfgData.videoExtensions
               : VIDEO_UPLOAD_EXTENSIONS;
+          const resolvedMaxFiles =
+            Number(cfgData.maxFiles) > 0
+              ? Number(cfgData.maxFiles)
+              : DEFAULT_UPLOAD_CONFIG.maxFiles;
+          const resolvedMaxQueueFiles =
+            Number(cfgData.maxQueueFiles) > 0
+              ? Math.max(
+                  resolvedMaxFiles,
+                  Math.floor(Number(cfgData.maxQueueFiles)),
+                )
+              : Math.max(MAX_QUEUE_FILES, resolvedMaxFiles);
           resolvedConfig = {
             maxPhotoMb:
               Number(cfgData.maxPhotoMb) > 0
@@ -373,14 +401,13 @@ export default function ShareTargetPage() {
                 ? Number(cfgData.largeChunkSizeMb)
                 : DEFAULT_UPLOAD_CONFIG.largeChunkSizeMb,
             multipartEnabled: cfgData.multipartEnabled !== false,
-            maxFiles:
-              Number(cfgData.maxFiles) > 0
-                ? Number(cfgData.maxFiles)
-                : DEFAULT_UPLOAD_CONFIG.maxFiles,
+            maxFiles: resolvedMaxFiles,
+            maxQueueFiles: resolvedMaxQueueFiles,
             maxVideoDurationSec:
               Number(cfgData.maxVideoDurationSec) > 0
                 ? Number(cfgData.maxVideoDurationSec)
                 : DEFAULT_UPLOAD_CONFIG.maxVideoDurationSec,
+            stripGpsByDefault: Boolean(cfgData.stripGpsByDefault),
             imageExtensions,
             videoExtensions,
             accept: buildAccept(imageExtensions, videoExtensions),
@@ -438,10 +465,8 @@ export default function ShareTargetPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    const initialDropped = Number.parseInt(
-      new URLSearchParams(location.search).get('dropped') || '0',
-      10,
-    );
+    const { dropped: initialDropped, isQuotaError: hasQuotaError } =
+      parseShareTargetQuery(location.search);
 
     const visitKey = `${location.key}:${location.pathname}:${location.search}`;
 
@@ -467,19 +492,35 @@ export default function ShareTargetPage() {
           appendFilesWithConfig(sharedFiles, metaResult.resolvedConfig);
         }
 
-        if (
-          Number.isFinite(initialDropped) &&
-          initialDropped > 0 &&
-          !droppedToastShownRef.current
-        ) {
+        let shouldStripQuery = false;
+
+        if (hasQuotaError) {
+          setQuotaErrorNotice(true);
+          if (quotaToastShownRef.current !== visitKey) {
+            quotaToastShownRef.current = visitKey;
+            notify({
+              status: 'warning',
+              message: tRef.current('shareTarget.quotaError'),
+            });
+          }
+          shouldStripQuery = true;
+        } else {
+          setQuotaErrorNotice(false);
+        }
+
+        if (initialDropped > 0 && !droppedToastShownRef.current) {
           droppedToastShownRef.current = true;
           notify({
             status: 'warning',
             message: tRef.current('shareTarget.droppedFilesWarning', {
               count: initialDropped,
-              limit: metaResult.resolvedConfig.maxFiles,
+              limit: metaResult.resolvedConfig.maxQueueFiles || MAX_QUEUE_FILES,
             }),
           });
+          shouldStripQuery = true;
+        }
+
+        if (shouldStripQuery) {
           try {
             window.history.replaceState(null, '', location.pathname);
           } catch {
@@ -740,6 +781,7 @@ export default function ShareTargetPage() {
         items: targetItems,
         config: uploadConfigRef.current,
         notifyFamily: opts?.notifyFamily ?? true,
+        stripGps: opts?.stripGps,
         onItemSuccess: removeSucceededFromQueue,
       });
 
@@ -837,7 +879,14 @@ export default function ShareTargetPage() {
               <Share2 className={styles.emptyIcon} />
             </div>
             <h2 className={styles.emptyTitle}>{t('shareTarget.emptyTitle')}</h2>
-            <p className={styles.emptyText}>{t('shareTarget.emptyText')}</p>
+            <p
+              className={styles.emptyText}
+              role={quotaErrorNotice ? 'alert' : undefined}
+            >
+              {quotaErrorNotice
+                ? t('shareTarget.quotaError')
+                : t('shareTarget.emptyText')}
+            </p>
             <Link to="/" className={styles.primaryLink}>
               {t('common.backToGallery')}
             </Link>

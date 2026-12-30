@@ -28,10 +28,37 @@ export const PUSH_BATCH_MAX_RETRY_AGE_MS = 15 * 60 * 1000;
 export const PUSH_SEND_TIMEOUT_MS = 10_000;
 export const PUSH_TTL_SEC = 86_400;
 export const PUSH_MAX_RESPONSE_BYTES = 16 * 1024;
+export const CAPTION_PUSH_COOLDOWN_MS = 60_000;
+export const MAX_CAPTION_COOLDOWN_ENTRIES = 2000;
+
+export const DEFAULT_PUSH_PREFERENCES = Object.freeze({
+    newMedia: true,
+    guestDrops: true,
+    ownUploadsDone: true,
+    captions: false,
+});
+
+export const PUSH_PREFERENCE_KEYS = Object.freeze([
+    'newMedia',
+    'guestDrops',
+    'ownUploadsDone',
+    'captions',
+]);
+
+const PUSH_PREFERENCE_KEY_SET = new Set(PUSH_PREFERENCE_KEYS);
+const captionCooldownMap = new Map();
+
+export function resetCaptionCooldownForTests() {
+    captionCooldownMap.clear();
+}
+
+export function getCaptionCooldownSizeForTests() {
+    return captionCooldownMap.size;
+}
 
 const VAPID_PUBLIC_SETTING_KEY = 'vapid_public_key';
 const VAPID_PRIVATE_SETTING_KEY = 'vapid_private_key';
-const VAPID_SETTINGS_LOCK_ID = 732910455;
+const VAPID_SETTINGS_LOCK_ID = 732910471;
 const PUSH_SUB_LOCK_NAMESPACE = 732911;
 const VAPID_ENC_PREFIX = 'enc:v1:';
 const VAPID_ENC_DOMAIN = 'private-gallery:vapid-private-key:v1';
@@ -1009,6 +1036,7 @@ async function loadOrCreateAutoVapidKeys(deps = {}) {
 
     const client = await pool.connect();
     let loadedUnderLock = null;
+    let releaseWithDestroy = false;
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock($1)', [
@@ -1043,10 +1071,18 @@ async function loadOrCreateAutoVapidKeys(deps = {}) {
             await client.query('COMMIT');
         }
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            releaseWithDestroy = true;
+        }
         throw err;
     } finally {
-        client.release();
+        if (releaseWithDestroy) {
+            client.release(true);
+        } else {
+            client.release();
+        }
     }
 
     if (loadedUnderLock?.rawPrivateKey) {
@@ -1203,6 +1239,7 @@ export async function upsertPushSubscription(
     }
 
     const client = await pool.connect();
+    let releaseWithDestroy = false;
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock($1, $2)', [
@@ -1215,10 +1252,18 @@ export async function upsertPushSubscription(
         await client.query('COMMIT');
         return result;
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            releaseWithDestroy = true;
+        }
         throw err;
     } finally {
-        client.release();
+        if (releaseWithDestroy) {
+            client.release(true);
+        } else {
+            client.release();
+        }
     }
 }
 
@@ -1284,6 +1329,180 @@ export async function deletePushSubscriptionsForUser(userId, deps = {}) {
         await ensureDbSchema();
         const { rowCount } = await queryFn(
             `DELETE FROM public.push_subscriptions WHERE user_id = $1`,
+            [ownerId],
+        );
+        return Number(rowCount) || 0;
+    } catch (err) {
+        if (err?.code === '42P01') {
+            return 0;
+        }
+        throw err;
+    }
+}
+
+export function normalizePushPreferences(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const pick = (camel, snake, fallback) => {
+        if (typeof src[camel] === 'boolean') {
+            return src[camel];
+        }
+        if (typeof src[snake] === 'boolean') {
+            return src[snake];
+        }
+        return fallback;
+    };
+    return {
+        newMedia: pick(
+            'newMedia',
+            'new_media',
+            DEFAULT_PUSH_PREFERENCES.newMedia,
+        ),
+        guestDrops: pick(
+            'guestDrops',
+            'guest_drops',
+            DEFAULT_PUSH_PREFERENCES.guestDrops,
+        ),
+        ownUploadsDone: pick(
+            'ownUploadsDone',
+            'own_uploads_done',
+            DEFAULT_PUSH_PREFERENCES.ownUploadsDone,
+        ),
+        captions: pick(
+            'captions',
+            'captions',
+            DEFAULT_PUSH_PREFERENCES.captions,
+        ),
+    };
+}
+
+export function validatePushPreferencesPatch(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return {
+            ok: false,
+            error: 'Некорректные настройки уведомлений',
+        };
+    }
+
+    const keys = Object.keys(input);
+    if (keys.length === 0) {
+        return {
+            ok: false,
+            error: 'Укажите хотя бы одну настройку уведомлений',
+        };
+    }
+
+    const patch = {};
+    for (const key of keys) {
+        if (!PUSH_PREFERENCE_KEY_SET.has(key)) {
+            return {
+                ok: false,
+                error: 'Неизвестная настройка уведомлений',
+            };
+        }
+        if (typeof input[key] !== 'boolean') {
+            return {
+                ok: false,
+                error: 'Значение настройки уведомлений должно быть true или false',
+            };
+        }
+        patch[key] = input[key];
+    }
+
+    return { ok: true, patch };
+}
+
+export async function getPushPreferencesForUser(userId, deps = {}) {
+    const ownerId = String(userId ?? '').trim();
+    if (!ownerId) {
+        return { ...DEFAULT_PUSH_PREFERENCES };
+    }
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    try {
+        await ensureDbSchema();
+        const { rows } = await queryFn(
+            `SELECT new_media, guest_drops, own_uploads_done, captions
+             FROM public.user_push_preferences
+             WHERE user_id = $1
+             LIMIT 1`,
+            [ownerId],
+        );
+        return normalizePushPreferences(rows?.[0]);
+    } catch (err) {
+        if (err?.code === '42P01') {
+            return { ...DEFAULT_PUSH_PREFERENCES };
+        }
+        throw err;
+    }
+}
+
+export async function upsertPushPreferencesForUser(
+    userId,
+    patchInput,
+    deps = {},
+) {
+    const ownerId = String(userId ?? '').trim();
+    if (!ownerId) {
+        throw new Error('userId is required');
+    }
+
+    const check = validatePushPreferencesPatch(patchInput);
+    if (!check.ok) {
+        const err = new Error(check.error);
+        err.code = 'INVALID_PUSH_PREFERENCES';
+        err.httpStatus = 400;
+        throw err;
+    }
+
+    const { patch } = check;
+    const hasOwn = (k) => Object.prototype.hasOwnProperty.call(patch, k);
+    const newMedia = hasOwn('newMedia') ? patch.newMedia : null;
+    const guestDrops = hasOwn('guestDrops') ? patch.guestDrops : null;
+    const ownUploadsDone = hasOwn('ownUploadsDone')
+        ? patch.ownUploadsDone
+        : null;
+    const captions = hasOwn('captions') ? patch.captions : null;
+
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    await ensureDbSchema();
+
+    const { rows } = await queryFn(
+        `INSERT INTO public.user_push_preferences (
+             user_id, new_media, guest_drops, own_uploads_done, captions, updated_at
+         )
+         VALUES (
+             $1,
+             COALESCE($2::boolean, true),
+             COALESCE($3::boolean, true),
+             COALESCE($4::boolean, true),
+             COALESCE($5::boolean, false),
+             CURRENT_TIMESTAMP
+         )
+         ON CONFLICT (user_id) DO UPDATE SET
+             new_media = COALESCE($2::boolean, public.user_push_preferences.new_media),
+             guest_drops = COALESCE($3::boolean, public.user_push_preferences.guest_drops),
+             own_uploads_done = COALESCE($4::boolean, public.user_push_preferences.own_uploads_done),
+             captions = COALESCE($5::boolean, public.user_push_preferences.captions),
+             updated_at = CURRENT_TIMESTAMP
+         RETURNING new_media, guest_drops, own_uploads_done, captions`,
+        [ownerId, newMedia, guestDrops, ownUploadsDone, captions],
+    );
+
+    return normalizePushPreferences(rows?.[0] || patch);
+}
+
+export async function deletePushPreferencesForUser(userId, deps = {}) {
+    const ownerId = String(userId ?? '').trim();
+    if (!ownerId) {
+        return 0;
+    }
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    try {
+        await ensureDbSchema();
+        const { rowCount } = await queryFn(
+            `DELETE FROM public.user_push_preferences WHERE user_id = $1`,
             [ownerId],
         );
         return Number(rowCount) || 0;
@@ -1551,12 +1770,14 @@ export function buildPushNotificationPayload({
     videoCount,
     appName,
     language = 'ru',
+    isGuestDrop = false,
 }) {
     const lang = normalizeLanguage(language, 'ru');
     const cleanFolder = String(folderPath || '')
         .trim()
         .replace(/^\/+/, '');
     const title = resolvePushTitle(appName, lang);
+    const tagPrefix = isGuestDrop ? 'guest-drop' : 'album-upload';
 
     // Никаких S3 URL, имён файлов или секретов — только безопасный относительный путь альбома
     return {
@@ -1569,7 +1790,7 @@ export function buildPushNotificationPayload({
             language: lang,
         }),
         url: cleanFolder ? `/${cleanFolder}` : '/',
-        tag: cleanFolder ? `album-upload:${cleanFolder}` : 'album-upload',
+        tag: cleanFolder ? `${tagPrefix}:${cleanFolder}` : tagPrefix,
     };
 }
 
@@ -1614,6 +1835,248 @@ export function buildTestPushPayload({ appName, language = 'ru' } = {}) {
         body,
         url: '/',
         tag: 'pg-push-test',
+    };
+}
+
+export function buildCaptionNotificationPayload({
+    actorName,
+    folderPath,
+    albumTitle,
+    appName,
+    language = 'ru',
+} = {}) {
+    const lang = normalizeLanguage(language, 'ru');
+    const cleanFolder = String(folderPath || '')
+        .trim()
+        .replace(/^\/+/, '');
+    const title = resolvePushTitle(appName, lang);
+    const name =
+        String(actorName || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80) || (lang === 'en' ? 'Someone' : 'Кто-то из семьи');
+    const album =
+        String(albumTitle || cleanFolder || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 120) || (lang === 'en' ? 'Album' : 'Альбом');
+    // Lock-screen safe: никогда не включаем текст подписи или S3-ключи
+    const body =
+        lang === 'en'
+            ? `${name} added a caption in «${album}»`
+            : `${name} добавил(а) подпись в «${album}»`;
+
+    return {
+        title,
+        body,
+        url: cleanFolder ? `/${cleanFolder}` : '/',
+        tag: cleanFolder ? `media-caption:${cleanFolder}` : 'media-caption',
+    };
+}
+
+function isInCaptionCooldown(cooldownKey, nowMs, cooldownMs) {
+    if (!cooldownKey || cooldownMs <= 0) {
+        return false;
+    }
+    const existing = captionCooldownMap.get(cooldownKey);
+    return existing !== undefined && nowMs - existing < cooldownMs;
+}
+
+function recordCaptionCooldown(cooldownKey, nowMs, cooldownMs) {
+    if (!cooldownKey || cooldownMs <= 0) {
+        return true;
+    }
+    if (isInCaptionCooldown(cooldownKey, nowMs, cooldownMs)) {
+        return false;
+    }
+    if (captionCooldownMap.size >= MAX_CAPTION_COOLDOWN_ENTRIES) {
+        for (const [k, ts] of captionCooldownMap.entries()) {
+            if (nowMs - ts >= cooldownMs) {
+                captionCooldownMap.delete(k);
+            }
+        }
+        while (captionCooldownMap.size >= MAX_CAPTION_COOLDOWN_ENTRIES) {
+            const oldestKey = captionCooldownMap.keys().next().value;
+            if (oldestKey === undefined) {
+                break;
+            }
+            captionCooldownMap.delete(oldestKey);
+        }
+    }
+    captionCooldownMap.delete(cooldownKey);
+    captionCooldownMap.set(cooldownKey, nowMs);
+    return true;
+}
+
+export async function notifyMediaCaption(
+    {
+        actorUserId,
+        actorName = '',
+        folderPath,
+        albumTitle = '',
+        previewKey = '',
+    } = {},
+    deps = {},
+) {
+    const env = deps.env || process.env;
+    if (!isWebPushEnabled(env)) {
+        return {
+            enabled: false,
+            sent: 0,
+            expired: 0,
+            failed: 0,
+            throttled: false,
+        };
+    }
+
+    const parsedFolder = parseCardPath(folderPath);
+    const cleanFolder =
+        parsedFolder?.path ||
+        String(folderPath || '')
+            .trim()
+            .replace(/^\/+/, '');
+    if (!cleanFolder) {
+        return {
+            enabled: true,
+            sent: 0,
+            expired: 0,
+            failed: 0,
+            throttled: false,
+        };
+    }
+
+    void previewKey;
+    const actorId = String(actorUserId ?? '').trim();
+    // Cooldown на уровне альбома на актора (не per-photo), чтобы массовая
+    // правка подписей в одном альбоме слала не более 1 push за 60с на альбом.
+    const cooldownKey = `${actorId}:${cleanFolder}`;
+    const nowFn = typeof deps.now === 'function' ? deps.now : () => Date.now();
+    const cooldownMs =
+        typeof deps.cooldownMs === 'number' && Number.isFinite(deps.cooldownMs)
+            ? Math.max(0, deps.cooldownMs)
+            : CAPTION_PUSH_COOLDOWN_MS;
+
+    if (isInCaptionCooldown(cooldownKey, nowFn(), cooldownMs)) {
+        return {
+            enabled: true,
+            sent: 0,
+            expired: 0,
+            failed: 0,
+            throttled: true,
+        };
+    }
+
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    const sendFn = deps.sendNotification || sendPushViaSafeHttps;
+    const loadVapid = deps.getVapidConfig || (() => getVapidConfig(deps));
+    const loadAppConfig =
+        deps.getAppConfig ||
+        (() =>
+            getAppConfig({
+                query: deps.query,
+                ensureSchema: ensureDbSchema,
+                env,
+            }));
+
+    await ensureDbSchema();
+
+    let recipients = [];
+    try {
+        const res = await queryFn(
+            `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth
+             FROM public.push_subscriptions ps
+             INNER JOIN public.users u ON u.id::text = ps.user_id
+             INNER JOIN public.user_push_preferences upp ON upp.user_id = ps.user_id
+             WHERE u.is_active = true
+               AND upp.captions = true
+               AND ps.user_id <> $1`,
+            [actorId],
+        );
+        recipients = Array.isArray(res?.rows) ? res.rows : [];
+    } catch (err) {
+        if (err?.code === '42P01') {
+            return {
+                enabled: true,
+                sent: 0,
+                expired: 0,
+                failed: 0,
+                throttled: false,
+            };
+        }
+        throw err;
+    }
+
+    // Early-return до загрузки VAPID и app_settings, если никто не включил opt-in captions
+    if (recipients.length === 0) {
+        return {
+            enabled: true,
+            sent: 0,
+            expired: 0,
+            failed: 0,
+            throttled: false,
+        };
+    }
+
+    const vapid = await loadVapid();
+    if (!vapid?.enabled || !vapid.publicKey || !vapid.privateKey) {
+        return {
+            enabled: false,
+            sent: 0,
+            expired: 0,
+            failed: 0,
+            throttled: false,
+        };
+    }
+
+    if (!recordCaptionCooldown(cooldownKey, nowFn(), cooldownMs)) {
+        return {
+            enabled: true,
+            sent: 0,
+            expired: 0,
+            failed: 0,
+            throttled: true,
+        };
+    }
+
+    const resolvedConfig =
+        deps.appName !== undefined && deps.language !== undefined
+            ? {
+                  appName: deps.appName,
+                  language: normalizeLanguage(deps.language, 'ru'),
+              }
+            : await loadAppConfig();
+    const effectiveLanguage = normalizeLanguage(
+        deps.language ?? resolvedConfig?.language,
+        'ru',
+    );
+    const effectiveAppName =
+        deps.appName !== undefined ? deps.appName : resolvedConfig?.appName;
+
+    const payload = buildCaptionNotificationPayload({
+        actorName,
+        folderPath: cleanFolder,
+        albumTitle: albumTitle || cleanFolder,
+        appName: effectiveAppName,
+        language: effectiveLanguage,
+    });
+
+    const delivery = await deliverPushPayloadToSubscriptions({
+        recipients,
+        payloadJson: JSON.stringify(payload),
+        vapid,
+        queryFn,
+        sendFn,
+        env,
+        logPrefix: '[push-caption]',
+    });
+
+    return {
+        enabled: true,
+        sent: delivery.sent,
+        expired: delivery.expired,
+        failed: delivery.failed,
+        throttled: false,
     };
 }
 
@@ -2049,21 +2512,29 @@ export async function flushReadyPushBatches(deps = {}) {
         ),
     ];
 
-    // Батч-загрузка активных подписок за 1 запрос (убираем N+1 по каждому батчу)
+    // Батч-загрузка активных подписок и пользовательских настроек за 1 запрос (убираем N+1)
     let allActiveSubs = [];
     if (activeBatches.length > 0) {
         const subsRes = needsFamilySubs
             ? await queryFn(
-                  `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth
+                  `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth,
+                          COALESCE(upp.new_media, true) AS pref_new_media,
+                          COALESCE(upp.guest_drops, true) AS pref_guest_drops,
+                          COALESCE(upp.own_uploads_done, true) AS pref_own_uploads_done
                    FROM public.push_subscriptions ps
                    INNER JOIN public.users u ON u.id::text = ps.user_id
+                   LEFT JOIN public.user_push_preferences upp ON upp.user_id = ps.user_id
                    WHERE u.is_active = true`,
                   [],
               )
             : await queryFn(
-                  `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth
+                  `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth,
+                          COALESCE(upp.new_media, true) AS pref_new_media,
+                          COALESCE(upp.guest_drops, true) AS pref_guest_drops,
+                          COALESCE(upp.own_uploads_done, true) AS pref_own_uploads_done
                    FROM public.push_subscriptions ps
                    INNER JOIN public.users u ON u.id::text = ps.user_id
+                   LEFT JOIN public.user_push_preferences upp ON upp.user_id = ps.user_id
                    WHERE ps.user_id = ANY($1::text[])
                      AND u.is_active = true`,
                   [uploaderIds],
@@ -2109,10 +2580,15 @@ export async function flushReadyPushBatches(deps = {}) {
 
         if (photoCount + videoCount > 0 && albumTitle) {
             const uploaderId = String(batch.uploader_user_id);
+            const isGuestDrop = uploaderId.startsWith('drop:');
 
             if (familyPhotoCount + familyVideoCount > 0) {
                 const familyRecipients = allActiveSubs.filter(
-                    (s) => String(s.user_id) !== uploaderId,
+                    (s) =>
+                        String(s.user_id) !== uploaderId &&
+                        (isGuestDrop
+                            ? s.pref_guest_drops !== false
+                            : s.pref_new_media !== false),
                 );
                 if (familyRecipients.length > 0) {
                     const familyPayload = buildPushNotificationPayload({
@@ -2123,6 +2599,7 @@ export async function flushReadyPushBatches(deps = {}) {
                         videoCount: familyVideoCount,
                         appName: effectiveAppName,
                         language: effectiveLanguage,
+                        isGuestDrop,
                     });
                     await deliverToRecipients(
                         familyRecipients,
@@ -2131,9 +2608,11 @@ export async function flushReadyPushBatches(deps = {}) {
                 }
             }
 
-            if (!signal?.aborted) {
+            if (!signal?.aborted && !isGuestDrop) {
                 const uploaderRecipients = allActiveSubs.filter(
-                    (s) => String(s.user_id) === uploaderId,
+                    (s) =>
+                        String(s.user_id) === uploaderId &&
+                        s.pref_own_uploads_done !== false,
                 );
                 if (uploaderRecipients.length > 0) {
                     const uploaderPayload = buildUploaderCompletePayload({

@@ -4,6 +4,9 @@ import { ensureSchema } from './schema.js';
 export const ALLOWED_LANGUAGES = new Set(['ru', 'en']);
 export const DEFAULT_LANGUAGE = 'ru';
 export const UI_LANGUAGE_SETTING_KEY = 'ui_language';
+export const STRIP_GPS_SETTING_KEY = 'strip_gps_by_default';
+export const STRIP_GPS_ORIGINALS_SETTING_KEY = STRIP_GPS_SETTING_KEY;
+export const STRIP_GPS_DERIVED_SETTING_KEY = 'strip_gps_derived';
 export const APP_CONFIG_CACHE_TTL_MS = 30 * 1000;
 
 const APP_NAME_MAX_LEN = 80;
@@ -15,11 +18,15 @@ const DEFAULT_APP_NAMES = Object.freeze({
         appName: 'Приватная галерея',
         appShortName: 'Галерея',
         description: 'Приватная семейная фото- и видеогалерея',
+        shortcutUploadName: 'Загрузить фото',
+        shortcutUploadShortName: 'Загрузить',
     },
     en: {
         appName: 'Private Gallery',
         appShortName: 'Gallery',
         description: 'Private family photo and video gallery',
+        shortcutUploadName: 'Upload photos',
+        shortcutUploadShortName: 'Upload',
     },
 });
 
@@ -42,18 +49,6 @@ const MANIFEST_ICONS = Object.freeze([
         type: 'image/png',
         purpose: 'maskable',
     },
-    {
-        src: '/icon-192.svg',
-        sizes: '192x192',
-        type: 'image/svg+xml',
-        purpose: 'any',
-    },
-    {
-        src: '/icon-512.svg',
-        sizes: '512x512',
-        type: 'image/svg+xml',
-        purpose: 'any',
-    },
 ]);
 
 const MANIFEST_SHARE_TARGET = Object.freeze({
@@ -71,9 +66,13 @@ const MANIFEST_SHARE_TARGET = Object.freeze({
 });
 
 let uiLanguageCache = null;
+let stripGpsCache = null;
+let stripGpsDerivedCache = null;
 
 export function invalidateAppConfigCache() {
     uiLanguageCache = null;
+    stripGpsCache = null;
+    stripGpsDerivedCache = null;
 }
 
 export function sanitizeAppText(raw, maxLen = APP_NAME_MAX_LEN) {
@@ -250,6 +249,226 @@ export async function setUiLanguage(lang, deps = {}) {
     return lang;
 }
 
+export function resolveDefaultStripGps(env = process.env) {
+    return (
+        String(env?.STRIP_GPS_ON_UPLOAD || '')
+            .trim()
+            .toLowerCase() === 'true'
+    );
+}
+
+export async function getStripGpsByDefault(deps = {}) {
+    const env = deps.env || process.env;
+    const nowFn = deps.now || Date.now;
+    const ttlMs =
+        Number.isFinite(Number(deps.cacheTtlMs)) && Number(deps.cacheTtlMs) >= 0
+            ? Number(deps.cacheTtlMs)
+            : APP_CONFIG_CACHE_TTL_MS;
+    const canUseCache =
+        !deps.skipCache && (!deps.query || deps.useCache === true);
+
+    if (canUseCache && stripGpsCache && nowFn() < stripGpsCache.expiresAt) {
+        return typeof stripGpsCache.dbValue === 'boolean'
+            ? stripGpsCache.dbValue
+            : resolveDefaultStripGps(env);
+    }
+
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+
+    let dbValue = null;
+    try {
+        if (!deps.skipEnsureSchema) {
+            await ensureDbSchema();
+        }
+        const { rows } = await queryFn(
+            `SELECT key, value
+             FROM public.app_settings
+             WHERE key = ANY($1::text[])`,
+            [[STRIP_GPS_SETTING_KEY]],
+        );
+        const row = (rows || []).find((r) => r?.key === STRIP_GPS_SETTING_KEY);
+        const raw = String(row?.value ?? '')
+            .trim()
+            .toLowerCase();
+        if (raw === 'true') {
+            dbValue = true;
+        } else if (raw === 'false') {
+            dbValue = false;
+        }
+    } catch (err) {
+        if (err?.code !== '42P01') {
+            throw err;
+        }
+    }
+
+    if (canUseCache) {
+        stripGpsCache = {
+            dbValue,
+            expiresAt: nowFn() + ttlMs,
+        };
+    }
+
+    return typeof dbValue === 'boolean' ? dbValue : resolveDefaultStripGps(env);
+}
+
+export async function setStripGpsByDefault(value, deps = {}) {
+    if (typeof value !== 'boolean') {
+        const err = new Error('stripGpsByDefault must be a boolean');
+        err.code = 'INVALID_STRIP_GPS';
+        err.httpStatus = 400;
+        throw err;
+    }
+
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    const nowFn = deps.now || Date.now;
+    const ttlMs =
+        Number.isFinite(Number(deps.cacheTtlMs)) && Number(deps.cacheTtlMs) >= 0
+            ? Number(deps.cacheTtlMs)
+            : APP_CONFIG_CACHE_TTL_MS;
+
+    if (!deps.skipEnsureSchema) {
+        await ensureDbSchema();
+    }
+
+    await queryFn(
+        `INSERT INTO public.app_settings (key, value, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (key) DO UPDATE SET
+             value = EXCLUDED.value,
+             updated_at = NOW()`,
+        [STRIP_GPS_SETTING_KEY, value ? 'true' : 'false'],
+    );
+
+    if (!deps.query || deps.useCache === true) {
+        stripGpsCache = {
+            dbValue: value,
+            expiresAt: nowFn() + ttlMs,
+        };
+    } else {
+        stripGpsCache = null;
+    }
+
+    return value;
+}
+
+export const resolveDefaultStripGpsOriginals = resolveDefaultStripGps;
+export const getStripGpsOriginals = getStripGpsByDefault;
+export const setStripGpsOriginals = setStripGpsByDefault;
+
+export function resolveDefaultStripGpsDerived(env = process.env) {
+    return (
+        String(env?.STRIP_GPS_DERIVED ?? '')
+            .trim()
+            .toLowerCase() !== 'false'
+    );
+}
+
+export async function getStripGpsDerived(deps = {}) {
+    const env = deps.env || process.env;
+    const nowFn = deps.now || Date.now;
+    const ttlMs =
+        Number.isFinite(Number(deps.cacheTtlMs)) && Number(deps.cacheTtlMs) >= 0
+            ? Number(deps.cacheTtlMs)
+            : APP_CONFIG_CACHE_TTL_MS;
+    const canUseCache =
+        !deps.skipCache && (!deps.query || deps.useCache === true);
+
+    if (
+        canUseCache &&
+        stripGpsDerivedCache &&
+        nowFn() < stripGpsDerivedCache.expiresAt
+    ) {
+        return typeof stripGpsDerivedCache.dbValue === 'boolean'
+            ? stripGpsDerivedCache.dbValue
+            : resolveDefaultStripGpsDerived(env);
+    }
+
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+
+    let dbValue = null;
+    try {
+        if (!deps.skipEnsureSchema) {
+            await ensureDbSchema();
+        }
+        const { rows } = await queryFn(
+            `SELECT key, value
+             FROM public.app_settings
+             WHERE key = ANY($1::text[])`,
+            [[STRIP_GPS_DERIVED_SETTING_KEY]],
+        );
+        const row = (rows || []).find(
+            (r) => r?.key === STRIP_GPS_DERIVED_SETTING_KEY,
+        );
+        const raw = String(row?.value ?? '')
+            .trim()
+            .toLowerCase();
+        if (raw === 'true') {
+            dbValue = true;
+        } else if (raw === 'false') {
+            dbValue = false;
+        }
+    } catch (err) {
+        if (err?.code !== '42P01') {
+            throw err;
+        }
+    }
+
+    if (canUseCache) {
+        stripGpsDerivedCache = {
+            dbValue,
+            expiresAt: nowFn() + ttlMs,
+        };
+    }
+
+    return typeof dbValue === 'boolean'
+        ? dbValue
+        : resolveDefaultStripGpsDerived(env);
+}
+
+export async function setStripGpsDerived(value, deps = {}) {
+    if (typeof value !== 'boolean') {
+        const err = new Error('stripGpsDerived must be a boolean');
+        err.code = 'INVALID_STRIP_GPS';
+        err.httpStatus = 400;
+        throw err;
+    }
+
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const ensureDbSchema = deps.ensureSchema || ensureSchema;
+    const nowFn = deps.now || Date.now;
+    const ttlMs =
+        Number.isFinite(Number(deps.cacheTtlMs)) && Number(deps.cacheTtlMs) >= 0
+            ? Number(deps.cacheTtlMs)
+            : APP_CONFIG_CACHE_TTL_MS;
+
+    if (!deps.skipEnsureSchema) {
+        await ensureDbSchema();
+    }
+
+    await queryFn(
+        `INSERT INTO public.app_settings (key, value, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (key) DO UPDATE SET
+             value = EXCLUDED.value,
+             updated_at = NOW()`,
+        [STRIP_GPS_DERIVED_SETTING_KEY, value ? 'true' : 'false'],
+    );
+
+    if (!deps.query || deps.useCache === true) {
+        stripGpsDerivedCache = {
+            dbValue: value,
+            expiresAt: nowFn() + ttlMs,
+        };
+    } else {
+        stripGpsDerivedCache = null;
+    }
+
+    return value;
+}
+
 export async function getAppConfig(deps = {}) {
     const env = deps.env || process.env;
     const language = await getUiLanguage(deps);
@@ -267,6 +486,7 @@ export function buildWebManifest(config = {}) {
         defaults.appShortName;
 
     return {
+        id: '/',
         name,
         short_name: shortName,
         description: defaults.description,
@@ -277,6 +497,20 @@ export function buildWebManifest(config = {}) {
         background_color: '#0d131c',
         theme_color: '#0d131c',
         icons: MANIFEST_ICONS.map((icon) => ({ ...icon })),
+        shortcuts: [
+            {
+                name: defaults.shortcutUploadName,
+                short_name: defaults.shortcutUploadShortName,
+                url: '/edit',
+                icons: [
+                    {
+                        src: '/icon-192.png',
+                        sizes: '192x192',
+                        type: 'image/png',
+                    },
+                ],
+            },
+        ],
         share_target: {
             ...MANIFEST_SHARE_TARGET,
             params: {

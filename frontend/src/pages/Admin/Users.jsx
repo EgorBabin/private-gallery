@@ -1,22 +1,49 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, BellOff, Globe } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { AlertTriangle, Bell, BellOff, Globe } from 'lucide-react';
 import styles from './Admin.module.css';
+import userStyles from './Users.module.css';
 import AdminNav from './AdminNav';
 import AccountMenu from '@/components/AccountMenu/AccountMenu';
+import InfoHint from '@/components/InfoHint/InfoHint';
 import { useTitle } from '@/hooks/useTitle';
 import { useCsrfFetch } from '@/hooks/useCsrfFetch';
-import { useCheckSession } from '@/hooks/useCheckSession';
+import {
+  invalidateSessionCache,
+  useCheckSession,
+} from '@/hooks/useCheckSession';
 import { useUnsavedGuard } from '@/hooks/useUnsavedGuard';
 import { useVibration } from '@/hooks/useVibration';
 import { applyAppConfig, translate, useI18n } from '@/i18n';
 import { parseApiResponse } from '@/utils/apiResponse';
+import { invalidateAllGalleryCaches } from '@/utils/galleryCache';
 import { notify, notifyError } from '@/utils/notifications';
+import { clearAllOfflineCaches } from '@/utils/offlinePreviewCache';
+
+const USERNAME_RE = /^[a-zA-Zа-яА-ЯёЁ_-]{3,64}$/;
 
 const ROLE_KEYS = {
   user: 'roles.user',
   editor: 'roles.editor',
   admin: 'roles.admin',
 };
+
+const DEVICE_PLATFORM_KEYS = {
+  desktop: 'admin.deviceDesktop',
+  ios: 'admin.deviceIos',
+  android: 'admin.deviceAndroid',
+};
+
+function formatPushPlatforms(platforms, t) {
+  if (!Array.isArray(platforms)) return '';
+  return platforms
+    .filter(Boolean)
+    .map((raw) => {
+      const key = DEVICE_PLATFORM_KEYS[String(raw).trim().toLowerCase()];
+      return key ? t(key) : raw;
+    })
+    .join(', ');
+}
 
 function roleBadgeClass(role) {
   if (role === 'admin') return `${styles.badge} ${styles.badgeAccent}`;
@@ -80,9 +107,29 @@ export default function UsersPage() {
   tRef.current = t;
 
   useTitle(t('admin.usersTitle'));
+  const nav = useNavigate();
   const csrfFetch = useCsrfFetch();
   const vibrate = useVibration();
   const { user: currentUser } = useCheckSession();
+
+  const handleAuthStatus = useCallback(
+    (status) => {
+      if (status === 401) {
+        invalidateSessionCache();
+        invalidateAllGalleryCaches();
+        void clearAllOfflineCaches({ preserveShell: true });
+        nav('/login?reason=expired', { replace: true });
+        return true;
+      }
+      if (status === 403) {
+        invalidateSessionCache();
+        nav('/', { replace: true });
+        return true;
+      }
+      return false;
+    },
+    [nav],
+  );
 
   const [users, setUsers] = useState([]);
   const [drafts, setDrafts] = useState({});
@@ -90,12 +137,18 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingLang, setSavingLang] = useState(false);
+  const [stripGpsOriginals, setStripGpsOriginals] = useState(null);
+  const [stripGpsDerived, setStripGpsDerived] = useState(null);
+  const [loadingSettings, setLoadingSettings] = useState(true);
+  const [savingGpsPolicy, setSavingGpsPolicy] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [adding, setAdding] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
   const fetchAbortRef = useRef(null);
   const fetchRequestIdRef = useRef(0);
+  const settingsAbortRef = useRef(null);
+  const settingsRequestIdRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -104,6 +157,8 @@ export default function UsersPage() {
       mountedRef.current = false;
       fetchAbortRef.current?.abort();
       fetchAbortRef.current = null;
+      settingsAbortRef.current?.abort();
+      settingsAbortRef.current = null;
     };
   }, []);
 
@@ -132,6 +187,16 @@ export default function UsersPage() {
     setLoading(true);
     try {
       const res = await csrfFetch('/api/users', { signal: controller.signal });
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== fetchRequestIdRef.current
+      ) {
+        return;
+      }
+      if (handleAuthStatus(res.status)) {
+        return;
+      }
       const { data } = await parseApiResponse(
         res,
         tRef.current('admin.loadUsersError'),
@@ -160,11 +225,132 @@ export default function UsersPage() {
         setLoading(false);
       }
     }
-  }, [csrfFetch, vibrate]);
+  }, [csrfFetch, handleAuthStatus, vibrate]);
+
+  const fetchSettings = useCallback(async () => {
+    settingsAbortRef.current?.abort();
+    const controller = new AbortController();
+    settingsAbortRef.current = controller;
+    const requestId = ++settingsRequestIdRef.current;
+    setLoadingSettings(true);
+    try {
+      const res = await csrfFetch('/api/admin/settings', {
+        signal: controller.signal,
+      });
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== settingsRequestIdRef.current
+      ) {
+        return;
+      }
+      if (handleAuthStatus(res.status)) {
+        return;
+      }
+      const { data } = await parseApiResponse(
+        res,
+        tRef.current('admin.settingsLoadError'),
+      );
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== settingsRequestIdRef.current
+      ) {
+        return;
+      }
+      const nextOriginals = Boolean(
+        data?.stripGpsOriginals ?? data?.stripGpsByDefault,
+      );
+      const nextDerived =
+        typeof data?.stripGpsDerived === 'boolean'
+          ? data.stripGpsDerived
+          : true;
+      setStripGpsOriginals(nextOriginals);
+      setStripGpsDerived(nextDerived);
+    } catch (e) {
+      if (
+        e?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        requestId !== settingsRequestIdRef.current
+      ) {
+        return;
+      }
+      notifyError(e, tRef.current('admin.settingsLoadError'));
+    } finally {
+      if (mountedRef.current && requestId === settingsRequestIdRef.current) {
+        setLoadingSettings(false);
+      }
+    }
+  }, [csrfFetch, handleAuthStatus]);
 
   useEffect(() => {
     void fetchUsers();
-  }, [fetchUsers]);
+    void fetchSettings();
+  }, [fetchUsers, fetchSettings]);
+
+  const handleGpsPolicyChange = async ({
+    nextOriginals = stripGpsOriginals,
+    nextDerived = stripGpsDerived,
+  }) => {
+    if (
+      stripGpsOriginals === null ||
+      stripGpsDerived === null ||
+      savingGpsPolicy ||
+      loadingSettings
+    ) {
+      return;
+    }
+    const originalsBool = Boolean(nextOriginals);
+    const derivedBool = Boolean(nextDerived);
+    if (
+      stripGpsOriginals === originalsBool &&
+      stripGpsDerived === derivedBool
+    ) {
+      return;
+    }
+    setSavingGpsPolicy(true);
+    try {
+      const res = await csrfFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          stripGpsOriginals: originalsBool,
+          stripGpsDerived: derivedBool,
+        }),
+      });
+      const { data } = await parseApiResponse(
+        res,
+        t('admin.settingsSaveError'),
+      );
+      if (!mountedRef.current) return;
+      const resolvedOriginals =
+        typeof data?.stripGpsOriginals === 'boolean'
+          ? data.stripGpsOriginals
+          : typeof data?.stripGpsByDefault === 'boolean'
+            ? data.stripGpsByDefault
+            : originalsBool;
+      const resolvedDerived =
+        typeof data?.stripGpsDerived === 'boolean'
+          ? data.stripGpsDerived
+          : derivedBool;
+      setStripGpsOriginals(resolvedOriginals);
+      setStripGpsDerived(resolvedDerived);
+      vibrate('click');
+      notify({
+        status: 'success',
+        title: t('admin.settingsSaved'),
+        message: t('admin.gpsDefaultSaved'),
+      });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      vibrate('false');
+      notifyError(e, t('admin.settingsSaveError'));
+    } finally {
+      if (mountedRef.current) {
+        setSavingGpsPolicy(false);
+      }
+    }
+  };
 
   const handleLanguageChange = async (nextLang) => {
     if (savingLang || nextLang === lang) return;
@@ -349,7 +535,15 @@ export default function UsersPage() {
     const telegramInvalid =
       trimmedTelegramId.length > 0 && !/^\d{1,20}$/.test(trimmedTelegramId);
 
-    if (!trimmedUsername || emailInvalid || telegramInvalid) {
+    if (!trimmedUsername || !USERNAME_RE.test(trimmedUsername)) {
+      vibrate('warn');
+      notify({
+        status: 'warning',
+        message: tRef.current('admin.usernameFormatHint'),
+      });
+      return;
+    }
+    if (emailInvalid || telegramInvalid) {
       vibrate('warn');
       notify({
         status: 'warning',
@@ -404,14 +598,26 @@ export default function UsersPage() {
     }
   }
 
+  const gpsPolicyDisabled =
+    stripGpsOriginals === null ||
+    stripGpsDerived === null ||
+    loadingSettings ||
+    savingGpsPolicy;
+
   const fieldClass = (patch, key) =>
     patch && key in patch
       ? `${styles.field} ${styles.fieldChanged}`
       : styles.field;
 
+  const addUsernameTrimmed = form.username.trim();
+  const addUsernameInvalid =
+    addUsernameTrimmed.length > 0 && !USERNAME_RE.test(addUsernameTrimmed);
+
   return (
-    <div className={styles.page}>
+    <main className={styles.page}>
       <AdminNav />
+
+      <h1 className={styles.title}>{t('admin.usersTitle')}</h1>
 
       <section
         className={styles.settingsCard}
@@ -459,39 +665,133 @@ export default function UsersPage() {
             </button>
           </div>
         </div>
+
+        <div
+          className={userStyles.gpsSection}
+          role="group"
+          aria-label={t('admin.gpsDefaultLabel')}
+        >
+          <div className={userStyles.gpsSectionTitle}>
+            {t('admin.gpsDefaultLabel')}
+          </div>
+
+          <div className={styles.settingsRow}>
+            <div className={styles.settingsLabelWithHint}>
+              <span className={styles.settingsLabel}>
+                {t('admin.gpsOriginalsLabel')}
+              </span>
+              <InfoHint
+                text={t('admin.gpsOriginalsHint')}
+                label={t('admin.gpsOriginalsLabel')}
+                align="auto"
+              />
+            </div>
+            <div
+              className={styles.segmented}
+              role="group"
+              aria-label={t('admin.gpsOriginalsLabel')}
+            >
+              <button
+                type="button"
+                className={`${styles.segmentBtn} ${stripGpsOriginals === false ? styles.segmentBtnActive : ''}`}
+                aria-pressed={stripGpsOriginals === false}
+                disabled={gpsPolicyDisabled}
+                onClick={() => handleGpsPolicyChange({ nextOriginals: false })}
+              >
+                {t('admin.gpsStripNo')}
+              </button>
+              <button
+                type="button"
+                className={`${styles.segmentBtn} ${stripGpsOriginals === true ? styles.segmentBtnActive : ''}`}
+                aria-pressed={stripGpsOriginals === true}
+                disabled={gpsPolicyDisabled}
+                onClick={() => handleGpsPolicyChange({ nextOriginals: true })}
+              >
+                {t('admin.gpsStripYes')}
+              </button>
+            </div>
+          </div>
+
+          <div className={`${styles.settingsRow} ${userStyles.settingsRowSub}`}>
+            <div className={styles.settingsLabelWithHint}>
+              <span className={styles.settingsLabel}>
+                {t('admin.gpsDerivedLabel')}
+              </span>
+              <InfoHint
+                text={t('admin.gpsDerivedHint')}
+                label={t('admin.gpsDerivedLabel')}
+                align="auto"
+              />
+            </div>
+            <div
+              className={styles.segmented}
+              role="group"
+              aria-label={t('admin.gpsDerivedLabel')}
+            >
+              <button
+                type="button"
+                className={`${styles.segmentBtn} ${stripGpsDerived === false ? styles.segmentBtnActive : ''}`}
+                aria-pressed={stripGpsDerived === false}
+                disabled={gpsPolicyDisabled}
+                onClick={() => handleGpsPolicyChange({ nextDerived: false })}
+              >
+                {t('admin.gpsStripNo')}
+              </button>
+              <button
+                type="button"
+                className={`${styles.segmentBtn} ${stripGpsDerived === true ? styles.segmentBtnActive : ''}`}
+                aria-pressed={stripGpsDerived === true}
+                disabled={gpsPolicyDisabled}
+                onClick={() => handleGpsPolicyChange({ nextDerived: true })}
+              >
+                {t('admin.gpsStripYes')}
+              </button>
+            </div>
+          </div>
+
+          {!loadingSettings && stripGpsDerived === false && (
+            <div className={userStyles.gpsWarningBanner} role="alert">
+              <AlertTriangle
+                className={userStyles.gpsWarningIcon}
+                aria-hidden="true"
+              />
+              <span>{t('admin.gpsDerivedShareWarning')}</span>
+            </div>
+          )}
+        </div>
       </section>
 
-      <h1 className={styles.title}>{t('admin.usersTitle')}</h1>
-
-      <div
-        className={`${styles.saveBar} ${dirtyCount > 0 ? styles.saveBarDirty : ''}`}
-      >
-        <span className={styles.saveBarText}>
-          {saving
-            ? t('common.saving')
-            : dirtyCount > 0
-              ? t('admin.unsavedChanges', { count: dirtyCount })
-              : t('admin.allChangesSaved')}
-        </span>
-        <div className={styles.actions}>
-          <button
-            type="button"
-            className={styles.button}
-            onClick={handleDiscard}
-            disabled={dirtyCount === 0 || saving}
-          >
-            {t('common.cancelAction')}
-          </button>
-          <button
-            type="button"
-            className={`${styles.button} ${styles.buttonPrimary}`}
-            onClick={handleSave}
-            disabled={dirtyCount === 0 || saving}
-          >
-            {t('common.save')}
-          </button>
+      {(dirtyCount > 0 || saving) && (
+        <div
+          className={`${styles.saveBar} ${dirtyCount > 0 ? styles.saveBarDirty : ''}`}
+          role="region"
+          aria-label={t('admin.usersTitle')}
+        >
+          <span className={styles.saveBarText}>
+            {saving
+              ? t('common.saving')
+              : t('admin.unsavedChanges', { count: dirtyCount })}
+          </span>
+          <div className={styles.actions}>
+            <button
+              type="button"
+              className={styles.button}
+              onClick={handleDiscard}
+              disabled={dirtyCount === 0 || saving}
+            >
+              {t('common.cancelAction')}
+            </button>
+            <button
+              type="button"
+              className={`${styles.button} ${styles.buttonPrimary}`}
+              onClick={handleSave}
+              disabled={dirtyCount === 0 || saving}
+            >
+              {t('common.save')}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {loading ? (
         <p className={styles.empty}>{t('common.loading')}</p>
@@ -503,10 +803,10 @@ export default function UsersPage() {
             const error = rowErrors[user.id];
             const isSelf = Number(currentUser?.id) === Number(user.id);
             const pushDevices = Number(user.pushDevices) || 0;
-            const pushPlatforms = Array.isArray(user.pushPlatforms)
-              ? user.pushPlatforms.filter(Boolean)
-              : [];
-            const pushPlatformsText = pushPlatforms.join(', ');
+            const pushPlatformsText = formatPushPlatforms(
+              user.pushPlatforms,
+              t,
+            );
             const pushBadgeTitle =
               pushDevices > 0
                 ? `${t('admin.notificationsLabel')}: ${tp('admin.devicesCount', pushDevices)}${pushPlatformsText ? ` (${pushPlatformsText})` : ''}`
@@ -610,9 +910,9 @@ export default function UsersPage() {
                     disabled={isSelf || saving}
                     onChange={(e) => updateDraft(user, 'role', e.target.value)}
                   >
-                    <option value="user">{t('roles.userWithCode')}</option>
-                    <option value="editor">{t('roles.editorWithCode')}</option>
-                    <option value="admin">{t('roles.adminWithCode')}</option>
+                    <option value="user">{t('roles.user')}</option>
+                    <option value="editor">{t('roles.editor')}</option>
+                    <option value="admin">{t('roles.admin')}</option>
                   </select>
                 </label>
                 <label className={fieldClass(patch, 'is_active')}>
@@ -690,6 +990,8 @@ export default function UsersPage() {
               required
               disabled={adding}
               value={form.username}
+              aria-describedby="add-user-name-hint"
+              aria-invalid={addUsernameInvalid ? 'true' : undefined}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, username: e.target.value }))
               }
@@ -729,19 +1031,25 @@ export default function UsersPage() {
                 setForm((prev) => ({ ...prev, role: e.target.value }))
               }
             >
-              <option value="user">{t('roles.userWithCode')}</option>
-              <option value="editor">{t('roles.editorWithCode')}</option>
-              <option value="admin">{t('roles.adminWithCode')}</option>
+              <option value="user">{t('roles.user')}</option>
+              <option value="editor">{t('roles.editor')}</option>
+              <option value="admin">{t('roles.admin')}</option>
             </select>
           </label>
           <button
             type="submit"
             className={`${styles.button} ${styles.buttonPrimary}`}
-            disabled={adding || !form.username.trim()}
+            disabled={adding || !addUsernameTrimmed || addUsernameInvalid}
           >
             {adding ? t('common.adding') : t('common.add')}
           </button>
         </form>
+        <p
+          id="add-user-name-hint"
+          className={addUsernameInvalid ? styles.errorText : styles.fieldHint}
+        >
+          {t('admin.usernameFormatHint')}
+        </p>
       </section>
 
       <footer className={styles.adminFooter}>
@@ -750,6 +1058,6 @@ export default function UsersPage() {
         </span>
         <AccountMenu placement="up" showName />
       </footer>
-    </div>
+    </main>
   );
 }

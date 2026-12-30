@@ -2,9 +2,14 @@ import express from 'express';
 import pool from '../db.js';
 import { formatSafeError, logAction } from '../utils/logger.js';
 import { sendError, sendSuccess } from '../utils/apiResponse.js';
-import { invalidateUserAuthCache } from '../utils/s3Cache.js';
+import {
+    clearUserAuthRevocation,
+    markUserAuthRevoked,
+} from '../utils/checkSession.js';
+import { abortMultipartUpload, deleteFromS3 } from '../utils/s3Client.js';
 import { revokeAllUploadTokensForUser } from '../utils/uploadTokenStore.js';
 import {
+    deletePushPreferencesForUser,
     deletePushSubscriptionsForUser,
     getPushDeviceSummaryByUser,
 } from '../utils/pushService.js';
@@ -12,7 +17,7 @@ import { normalizeEmailForMatch } from '../utils/userLookup.js';
 
 const router = express.Router();
 
-const USERS_MUTATION_LOCK_ID = 732910454;
+const USERS_MUTATION_LOCK_ID = 732910470;
 
 router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -35,7 +40,8 @@ function normalizeUser(row) {
     if (!row) {
         return row;
     }
-    const { telegramid, ...rest } = row;
+    const { telegramid, session_version: sessionVersion, ...rest } = row;
+    void sessionVersion;
     return { ...rest, telegramID: telegramid ?? null };
 }
 
@@ -181,6 +187,7 @@ async function withUsersLockTx(fn) {
         return fn((sql, params) => pool.query(sql, params), { mocked: true });
     }
     const client = await pool.connect();
+    let releaseWithDestroy = false;
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock($1)', [
@@ -192,11 +199,90 @@ async function withUsersLockTx(fn) {
         await client.query('COMMIT');
         return result;
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            releaseWithDestroy = true;
+        }
         throw err;
     } finally {
-        client.release();
+        if (releaseWithDestroy) {
+            client.release(true);
+        } else {
+            client.release();
+        }
     }
+}
+
+export async function cleanupUserUploadSessions(userId, deps = {}) {
+    const queryFn = deps.query || ((sql, params) => pool.query(sql, params));
+    const abortUpload = deps.abortMultipartUpload || abortMultipartUpload;
+    const deleteKey = deps.deleteFromS3 || deleteFromS3;
+
+    let rows = [];
+    try {
+        const res = await queryFn(
+            `UPDATE public.upload_sessions
+             SET status = 'expiring', updated_at = NOW()
+             WHERE user_id = $1 AND status = 'active'
+             RETURNING id, source_key, cover_source_key, s3_upload_id`,
+            [String(userId)],
+        );
+        rows = Array.isArray(res?.rows) ? res.rows : [];
+    } catch (err) {
+        if (err?.code === '42P01') {
+            return { aborted: 0, failed: 0 };
+        }
+        throw err;
+    }
+
+    let aborted = 0;
+    let failed = 0;
+    for (const row of rows) {
+        let s3Ok = true;
+        if (row.source_key && row.s3_upload_id) {
+            try {
+                await abortUpload({
+                    key: row.source_key,
+                    uploadId: row.s3_upload_id,
+                });
+            } catch (err) {
+                s3Ok = false;
+                console.error(
+                    'Failed to abort S3 multipart upload of deleted user:',
+                    formatSafeError(err),
+                );
+            }
+        }
+        if (row.cover_source_key) {
+            try {
+                await deleteKey(row.cover_source_key);
+            } catch (err) {
+                s3Ok = false;
+                console.error(
+                    'Failed to delete cover_source_key of deleted user:',
+                    formatSafeError(err),
+                );
+            }
+        }
+        if (s3Ok) {
+            await queryFn(
+                `UPDATE public.upload_sessions
+                 SET status = 'aborted', updated_at = NOW()
+                 WHERE id = $1 AND status = 'expiring'`,
+                [row.id],
+            ).catch((err) => {
+                console.error(
+                    'Failed to finalize aborted upload session of deleted user:',
+                    formatSafeError(err),
+                );
+            });
+            aborted += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    return { aborted, failed };
 }
 
 async function assertUniqueIdentity(
@@ -454,7 +540,8 @@ router.delete('/:id', async (req, res) => {
             });
         }
 
-        // открытые сессии, кэш прав, upload-токены и push-подписки удалённого пользователя закрываются сразу
+        // открытые сессии, кэш прав, upload-токены, push-подписки, просмотры альбомов
+        // и активные multipart-загрузки удалённого пользователя закрываются сразу
         await Promise.all([
             pool
                 .query(`DELETE FROM "session" WHERE sess->'user'->>'id' = $1`, [
@@ -466,7 +553,33 @@ router.delete('/:id', async (req, res) => {
                         formatSafeError(err),
                     );
                 }),
-            invalidateUserAuthCache(id),
+            markUserAuthRevoked(id, {
+                role: targetInfo?.role || 'user',
+            }).catch((err) => {
+                console.error(
+                    'Failed to mark deleted user auth revoked:',
+                    formatSafeError(err),
+                );
+            }),
+            pool
+                .query(
+                    'DELETE FROM public.user_album_views WHERE user_id = $1',
+                    [String(id)],
+                )
+                .catch((err) => {
+                    if (err?.code !== '42P01') {
+                        console.error(
+                            'Failed to delete album views of deleted user:',
+                            formatSafeError(err),
+                        );
+                    }
+                }),
+            cleanupUserUploadSessions(id).catch((err) => {
+                console.error(
+                    'Failed to abort upload sessions of deleted user:',
+                    formatSafeError(err),
+                );
+            }),
             revokeAllUploadTokensForUser(id).catch((err) => {
                 console.error(
                     'Failed to revoke upload tokens of deleted user:',
@@ -476,6 +589,12 @@ router.delete('/:id', async (req, res) => {
             deletePushSubscriptionsForUser(id).catch((err) => {
                 console.error(
                     'Failed to delete push subscriptions of deleted user:',
+                    formatSafeError(err),
+                );
+            }),
+            deletePushPreferencesForUser(id).catch((err) => {
+                console.error(
+                    'Failed to delete push preferences of deleted user:',
                     formatSafeError(err),
                 );
             }),
@@ -634,6 +753,12 @@ router.put('/:id', async (req, res) => {
                 }
 
                 values.push(id);
+                const includeSessionVersionInReturning = Boolean(
+                    bumpVersion || patch.is_active === false,
+                );
+                const returningCols = includeSessionVersionInReturning
+                    ? 'id, username, email, telegramID, role, created_at, is_active, session_version'
+                    : 'id, username, email, telegramID, role, created_at, is_active';
                 let result;
                 try {
                     result = await queryFn(
@@ -641,12 +766,15 @@ router.put('/:id', async (req, res) => {
                             UPDATE users
                             SET ${sets.join(', ')}
                             WHERE id = $${index}
-                            RETURNING id, username, email, telegramID, role, created_at, is_active
+                            RETURNING ${returningCols}
                         `,
                         values,
                     );
                 } catch (err) {
-                    if (bumpVersion && err?.code === '42703') {
+                    if (
+                        includeSessionVersionInReturning &&
+                        err?.code === '42703'
+                    ) {
                         const fallbackSets = sets.filter(
                             (s) => !s.startsWith('session_version'),
                         );
@@ -680,7 +808,14 @@ router.put('/:id', async (req, res) => {
             });
         }
 
-        await invalidateUserAuthCache(id);
+        if (patch.is_active === false) {
+            await markUserAuthRevoked(id, {
+                role: updatedRow.role,
+                sessionVersion: updatedRow.session_version,
+            });
+        } else {
+            await clearUserAuthRevocation(id);
+        }
         const sideEffects = [];
         if (shouldRevokeSessions) {
             sideEffects.push(

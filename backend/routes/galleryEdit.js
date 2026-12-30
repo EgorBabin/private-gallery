@@ -32,11 +32,17 @@ import {
     listCards,
     getCardById,
     getCardByPath,
+    getGeoCountsByFolder,
+    getGeoCountForFolder,
     createCard,
     updateCard,
+    reorderCards,
     deleteCard,
     parseCardPath,
     updateCardPreviewKey,
+    normalizeMapCoords,
+    normalizeMapEnabled,
+    normalizeMapLabel,
 } from '../utils/cardsStore.js';
 import {
     syncCardByPath,
@@ -52,6 +58,7 @@ import {
 import {
     clearMediaIndex,
     clearPreviewCache,
+    getJobProgress,
     getJobProgressBatch,
     invalidateCardExistsCache,
     setJobProgress,
@@ -76,26 +83,61 @@ import {
     VIDEO_EXTENSIONS,
     sourceKind,
 } from '../utils/sourceDecoder.js';
-import { hasLocation, stripLocation } from '../utils/stripLocation.js';
+import {
+    extractLocation,
+    hasLocation,
+    stripLocation,
+} from '../utils/stripLocation.js';
+import {
+    getStripGpsByDefault,
+    getStripGpsDerived,
+    resolveDefaultStripGps,
+    resolveDefaultStripGpsDerived,
+} from '../utils/appConfig.js';
 import {
     computeFastContentFingerprint,
     extractPhotoExifInfo,
     isValidContentFingerprint,
 } from '../utils/contentFingerprint.js';
 import {
+    batchSetMediaLocation,
+    clearMediaLocation,
     findMatchingContentHashes,
     getMediaMetadataForPreviews,
+    normalizeMediaCoordinates,
 } from '../utils/mediaDimensions.js';
-import { requireAdmin } from '../utils/requireRole.js';
+import {
+    DEFAULT_PLACE_RADIUS_M,
+    MAX_PLACE_RADIUS_M,
+    MIN_PLACE_RADIUS_M,
+    createSavedPlace,
+    deleteSavedPlace,
+    getSavedPlaceById,
+    updateSavedPlace,
+} from '../utils/placesStore.js';
+import { requireAdmin, requireEditorOrAdmin } from '../utils/requireRole.js';
 import {
     SHARE_MAX_TTL_HOURS,
     SHARE_MIN_TTL_HOURS,
     createShareLink,
     isValidShareId,
     listActiveShareLinks,
+    normalizeMaxViews,
+    normalizeSelectedItems,
     revokeShareLink,
     revokeShareLinksByFolder,
 } from '../utils/shareStore.js';
+import {
+    DROP_DEFAULT_MAX_FILES,
+    DROP_MAX_TTL_HOURS,
+    DROP_MIN_TTL_HOURS,
+    createDropLink,
+    isValidDropId,
+    listDropLinksByFolder,
+    normalizeDropMaxFiles,
+    revokeDropLink,
+    revokeDropLinksByFolder,
+} from '../utils/dropStore.js';
 import {
     UploadTokenLimitError,
     createUploadToken,
@@ -103,7 +145,7 @@ import {
     listActiveUploadTokensForUser,
     revokeUploadToken,
 } from '../utils/uploadTokenStore.js';
-import { rateLimit } from '../utils/rateLimit.js';
+import { normalizeRateLimitKey, rateLimit } from '../utils/rateLimit.js';
 import {
     MAX_VIDEO_DURATION_SEC,
     MIN_TMP_FREE_BYTES,
@@ -178,6 +220,52 @@ const MAX_CONCURRENT_PARTS_GLOBAL = 6;
 const PART1_WAIT_TIMEOUT_MS = 4000;
 const COVER_SHARP_MAX_PIXELS = 220_000_000;
 const COVER_SHARP_MAX_DIMENSION = 25_000;
+export const COVER_SYNC_SHARP_MAX_PIXELS = 25_000_000;
+export const COVER_SYNC_SHARP_NO_SHRINK_MAX_PIXELS = 12_000_000;
+export const COVER_SYNC_SHARP_MAX_BYTES = 10 * 1024 * 1024;
+const COVER_SYNC_NO_SHRINK_FORMATS = new Set(['png', 'tiff', 'webp']);
+
+/**
+ * Определяет, нужно ли выгрузить сырую обложку в processing/cover/... для обработки
+ * в 1024 MiB контейнере photo-worker вместо синхронного декодирования sharp в 384 MiB backend:
+ * - > 25 MP (любой формат);
+ * - > 10 MiB размер файла;
+ * - любая EXIF-ориентация > 1 (ломает sequentialRead в libvips и материализует весь растр в RAM);
+ * - PNG / TIFF / WebP > 12 MP (нет shrink-on-load, полный RGBA-растр в памяти).
+ */
+export function shouldOffloadCoverToWorker({
+    width,
+    height,
+    fileSizeBytes = 0,
+    format = null,
+    orientation = 1,
+} = {}) {
+    const w = Number(width) || 0;
+    const h = Number(height) || 0;
+    const pixels = w * h;
+    const size = Number(fileSizeBytes) || 0;
+    const orient = Number(orientation) || 1;
+    const fmt = String(format || '')
+        .trim()
+        .toLowerCase();
+
+    if (pixels <= 0 || pixels > COVER_SYNC_SHARP_MAX_PIXELS) {
+        return true;
+    }
+    if (size > COVER_SYNC_SHARP_MAX_BYTES) {
+        return true;
+    }
+    if (orient > 1) {
+        return true;
+    }
+    if (
+        COVER_SYNC_NO_SHRINK_FORMATS.has(fmt) &&
+        pixels > COVER_SYNC_SHARP_NO_SHRINK_MAX_PIXELS
+    ) {
+        return true;
+    }
+    return false;
+}
 const MAX_STATUS_JSON_BYTES = 256 * 1024;
 const TMP_MIDSTREAM_CHECK_INTERVAL_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_DELETE_S3_PAGES = 20;
@@ -196,6 +284,15 @@ const ACTIVE_FOLDER_CONFLICT_JOB_TYPES = [
     'photo-upload',
     'video-upload',
 ];
+const KEY_MUTATING_JOB_TYPES = ['gallery-reorder', 'gallery-reconcile'];
+
+function buildResultErrorPayload(result) {
+    const payload = { ...(result?.payload || {}) };
+    if (result?.code && !payload.code) {
+        payload.code = result.code;
+    }
+    return payload;
+}
 
 let activeMultipartPartsGlobal = 0;
 const activeMultipartPartsBySession = new Map();
@@ -364,10 +461,50 @@ const UPLOAD_RATE_LIMIT_MAX =
     Number.isInteger(rawUploadRateLimit) && rawUploadRateLimit > 0
         ? rawUploadRateLimit
         : 30;
-const uploadRateLimiter = rateLimit({
-    windowMs: 10 * 60 * 1000,
+const UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const UPLOAD_IP_RATE_LIMIT_MAX = Math.max(UPLOAD_RATE_LIMIT_MAX * 3, 90);
+
+export function buildUploadPerUserRateLimitKey(req) {
+    const uid =
+        req?.session?.user?.id ??
+        req?.session?.userId ??
+        req?.user?.id ??
+        req?.mobileAuth?.user?.id;
+    if (uid !== undefined && uid !== null && String(uid).trim() !== '') {
+        return `upload:user:${String(uid).trim()}`;
+    }
+    return `upload:ip:${normalizeRateLimitKey(
+        req?.ip || req?.socket?.remoteAddress || 'unknown',
+    )}`;
+}
+
+const uploadPerUserRateLimiter = rateLimit({
+    windowMs: UPLOAD_RATE_LIMIT_WINDOW_MS,
     max: UPLOAD_RATE_LIMIT_MAX,
+    keyGenerator: buildUploadPerUserRateLimitKey,
 });
+
+const uploadPerIpCapRateLimiter = rateLimit({
+    windowMs: UPLOAD_RATE_LIMIT_WINDOW_MS,
+    max: UPLOAD_IP_RATE_LIMIT_MAX,
+    keyGenerator: (req) =>
+        `upload:ip-cap:${normalizeRateLimitKey(
+            req.ip || req.socket?.remoteAddress || 'unknown',
+        )}`,
+});
+
+function uploadRateLimiter(req, res, next) {
+    return uploadPerUserRateLimiter(req, res, (userErr) => {
+        if (userErr) {
+            return next(userErr);
+        }
+        return uploadPerIpCapRateLimiter(req, res, next);
+    });
+}
+uploadRateLimiter.stop = () => {
+    uploadPerUserRateLimiter.stop();
+    uploadPerIpCapRateLimiter.stop();
+};
 
 const rawMaxConcurrentVideoUploads = Number(
     process.env.MAX_CONCURRENT_VIDEO_UPLOADS || 2,
@@ -454,7 +591,7 @@ export function createAsyncSemaphore(maxConcurrency = 1) {
 const photoGpsStripSemaphore = createAsyncSemaphore(
     MAX_CONCURRENT_PHOTO_GPS_STRIPS,
 );
-const coverSharpSemaphore = createAsyncSemaphore(2);
+const coverSharpSemaphore = createAsyncSemaphore(1);
 
 class VideoConcurrencyLimitError extends Error {
     constructor(message) {
@@ -538,13 +675,60 @@ function isTiffHeader(buf) {
     return [42, 43, 0x4f52, 0x5352, 0x55].includes(magic);
 }
 
+const ISOBMFF_IMAGE_BRANDS = new Set([
+    'heic',
+    'heix',
+    'hevc',
+    'hevx',
+    'heim',
+    'heis',
+    'hevm',
+    'hevs',
+    'mif1',
+    'msf1',
+    'avif',
+    'avis',
+    'crx ',
+]);
+
+const ISOBMFF_VIDEO_MAJOR_BRANDS = new Set([
+    'isom',
+    'iso2',
+    'mp41',
+    'mp42',
+    'M4V ',
+    'm4v ',
+    'qt  ',
+    '3gp4',
+    '3gp5',
+    '3gp6',
+    '3g2a',
+]);
+
 function isIsoBmffHeader(buf) {
     if (buf.length < 12) {
         return false;
     }
     const boxSize = buf.readUInt32BE(0);
     const atom = buf.toString('latin1', 4, 8);
-    return atom === 'ftyp' && (boxSize === 1 || boxSize >= 8);
+    if (atom !== 'ftyp' || (boxSize !== 1 && boxSize < 12)) {
+        return false;
+    }
+    const majorBrand = buf.toString('latin1', 8, 12);
+    if (ISOBMFF_VIDEO_MAJOR_BRANDS.has(majorBrand)) {
+        return false;
+    }
+    if (ISOBMFF_IMAGE_BRANDS.has(majorBrand)) {
+        return true;
+    }
+    const ftypEnd = boxSize === 1 ? buf.length : Math.min(buf.length, boxSize);
+    for (let offset = 16; offset + 4 <= ftypEnd; offset += 4) {
+        const compatBrand = buf.toString('latin1', offset, offset + 4);
+        if (ISOBMFF_IMAGE_BRANDS.has(compatBrand)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export function validatePhotoMagicBuffer(buf, ext = '') {
@@ -736,10 +920,6 @@ function pickVideoExtension(file) {
     );
 }
 
-// STRIP_GPS_ON_UPLOAD=true: у новых оригиналов сразу затираются координаты
-// (без изменения изображения, см. utils/stripLocation.js и videoProcessor.js)
-const STRIP_GPS_ON_UPLOAD = process.env.STRIP_GPS_ON_UPLOAD === 'true';
-
 function parsePositiveInt(raw, fallback) {
     const parsed = Number(raw);
     return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
@@ -749,6 +929,9 @@ const MAX_UPLOAD_FILES = parsePositiveInt(
     process.env.MAX_UPLOAD_FILES,
     parsePositiveInt(process.env.MAX_UPLOAD_IMAGES, 15),
 );
+export const MAX_UPLOAD_QUEUE_FILES = 150;
+export const DROP_MAX_FILES_PER_REQUEST = 15;
+export const DROP_MAX_PHOTO_BYTES = MAX_PHOTO_UPLOAD_BYTES;
 
 export function parseBooleanDefaultTrue(value) {
     if (value === undefined || value === null || value === '') {
@@ -762,6 +945,25 @@ export function parseBooleanDefaultTrue(value) {
         return false;
     }
     return true;
+}
+
+export function parseOptionalStrictBoolean(value) {
+    if (value === undefined || value === null || value === '') {
+        return { ok: true, value: undefined };
+    }
+    if (typeof value === 'boolean') {
+        return { ok: true, value };
+    }
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === 'true') {
+            return { ok: true, value: true };
+        }
+        if (normalized === 'false') {
+            return { ok: true, value: false };
+        }
+    }
+    return { ok: false, value: undefined };
 }
 
 function ensureRequestUploadDir(req) {
@@ -1043,6 +1245,50 @@ export const mobileUploadFields = upload.fields([
     { name: 'media', maxCount: MAX_UPLOAD_FILES },
 ]);
 
+export const dropUploadFields = multer({
+    storage: createBoundedDiskStorage({
+        prefix: 'gallery-drop-',
+        maxPhotoBytes: DROP_MAX_PHOTO_BYTES,
+        maxVideoBytes: DROP_MAX_PHOTO_BYTES,
+        maxFiles: DROP_MAX_FILES_PER_REQUEST,
+    }),
+    limits: {
+        fileSize: DROP_MAX_PHOTO_BYTES,
+        files: DROP_MAX_FILES_PER_REQUEST,
+    },
+    fileFilter: (req, file, cb) => {
+        if (req?._uploadAbortController?.signal?.aborted) {
+            const abortErr = new Error('Upload aborted');
+            abortErr.name = 'AbortError';
+            return cb(abortErr);
+        }
+        if (
+            file.fieldname !== 'files' &&
+            file.fieldname !== 'file' &&
+            file.fieldname !== 'image' &&
+            file.fieldname !== 'media'
+        ) {
+            return cb(new Error('Unsupported drop file type'));
+        }
+        // Drop-ссылки строго photo-only (видео отклоняется сразу без записи на диск)
+        if (!pickImageExtension(file)) {
+            return cb(new Error('Unsupported drop file type'));
+        }
+        req._dropFieldCount = (req._dropFieldCount || 0) + 1;
+        if (req._dropFieldCount > DROP_MAX_FILES_PER_REQUEST) {
+            return cb(
+                new multer.MulterError('LIMIT_FILE_COUNT', file.fieldname),
+            );
+        }
+        return cb(null, true);
+    },
+}).fields([
+    { name: 'files', maxCount: DROP_MAX_FILES_PER_REQUEST },
+    { name: 'file', maxCount: DROP_MAX_FILES_PER_REQUEST },
+    { name: 'image', maxCount: DROP_MAX_FILES_PER_REQUEST },
+    { name: 'media', maxCount: DROP_MAX_FILES_PER_REQUEST },
+]);
+
 const uploadCoverSingle = multer({
     storage: createBoundedDiskStorage({
         prefix: 'gallery-upload-cover-',
@@ -1055,7 +1301,11 @@ const uploadCoverSingle = multer({
         files: 1,
     },
     fileFilter: (req, file, cb) => {
-        void req;
+        if (req?._uploadAbortController?.signal?.aborted) {
+            const abortErr = new Error('Upload aborted');
+            abortErr.name = 'AbortError';
+            return cb(abortErr);
+        }
         if (file.fieldname !== 'cover' || !pickImageExtension(file)) {
             return cb(new Error('Unsupported cover file type'));
         }
@@ -1126,7 +1376,7 @@ export async function cleanupRequestUploadTemp(
     }
 }
 
-function releaseVideoUploadSlot(req) {
+export function releaseVideoUploadSlot(req) {
     if (req?._reservedVideoSlot) {
         req._reservedVideoSlot = false;
         activeVideoUploads = Math.max(0, activeVideoUploads - 1);
@@ -1148,6 +1398,8 @@ const UPLOAD_STATUS_KEY_RE =
     /^processing\/\d{1,4}\/[A-Za-z]+\/(?:video_)?\d+\.json$/;
 const REORDER_STATUS_KEY_RE =
     /^processing\/reorder\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.json$/;
+const RECONCILE_STATUS_KEY_RE =
+    /^processing\/reconcile\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.json$/;
 const CARD_PREVIEW_KEY_RE =
     /^preview\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.(?:webp|jpe?g|png|avif|gif)$/i;
 const MAX_UPLOAD_STATUS_BATCH = 20;
@@ -1189,6 +1441,19 @@ export function isValidReorderStatusKey(value) {
         return false;
     }
     return REORDER_STATUS_KEY_RE.test(raw);
+}
+
+export function isValidReconcileStatusKey(value) {
+    const raw = String(value || '').trim();
+    if (
+        !raw ||
+        raw.includes('..') ||
+        raw.includes('\\') ||
+        raw.includes('\0')
+    ) {
+        return false;
+    }
+    return RECONCILE_STATUS_KEY_RE.test(raw);
 }
 
 export function isValidCardPreviewKey(value) {
@@ -1834,6 +2099,11 @@ function parseOrderKeyEntry(entry) {
 
 function toCardResponse(card, extra = {}) {
     const parsedPath = parseCardPath(card.path);
+    const geoCount = Number.isInteger(extra.geoCount)
+        ? extra.geoCount
+        : Number.isInteger(card.geoCount)
+          ? card.geoCount
+          : 0;
     return {
         id: card.id,
         path: card.path,
@@ -1845,6 +2115,11 @@ function toCardResponse(card, extra = {}) {
         sortOrder: card.sortOrder,
         previewKey: card.previewKey,
         thumbnailUrl: extra.thumbnailUrl || null,
+        mapEnabled: card.mapEnabled !== false,
+        mapLat: card.mapLat ?? null,
+        mapLon: card.mapLon ?? null,
+        mapLabel: card.mapLabel || null,
+        geoCount,
         createdAt: card.createdAt,
         updatedAt: card.updatedAt,
     };
@@ -1913,11 +2188,15 @@ router.get('/cards-admin', async (req, res) => {
                 .trim()
                 .toLowerCase(),
         );
-        const storedCards = await listCards();
+        const [storedCards, geoCounts] = await Promise.all([
+            listCards(),
+            getGeoCountsByFolder().catch(() => new Map()),
+        ]);
         const rawCards = await mapWithConcurrency(
             storedCards,
             CARDS_S3_CONCURRENCY,
             async (card) => {
+                const geoCount = Number(geoCounts.get(card.path)) || 0;
                 if (forceRefresh) {
                     try {
                         const synced = await syncCardByPath(card.path);
@@ -1930,7 +2209,10 @@ router.get('/cards-admin', async (req, res) => {
                                   synced.previewEtag || '',
                               ).catch(() => signPreviewUrl(synced.previewKey))
                             : null;
-                        return toCardResponse(synced, { thumbnailUrl });
+                        return toCardResponse(synced, {
+                            thumbnailUrl,
+                            geoCount,
+                        });
                     } catch (err) {
                         logRedactedError(
                             'Failed to force-refresh card for admin list:',
@@ -1939,7 +2221,10 @@ router.get('/cards-admin', async (req, res) => {
                         const thumbnailUrl = await signPreviewUrl(
                             card.previewKey,
                         );
-                        return toCardResponse(card, { thumbnailUrl });
+                        return toCardResponse(card, {
+                            thumbnailUrl,
+                            geoCount,
+                        });
                     }
                 }
 
@@ -1992,7 +2277,7 @@ router.get('/cards-admin', async (req, res) => {
                             : 0,
                         previewKey,
                     },
-                    { thumbnailUrl },
+                    { thumbnailUrl, geoCount },
                 );
             },
         );
@@ -2068,16 +2353,32 @@ router.post('/cards-admin', async (req, res) => {
             sortOrder: body.sortOrder,
             previewKey,
             imageCount: 0,
+            ...(body.mapEnabled !== undefined
+                ? { mapEnabled: body.mapEnabled }
+                : {}),
+            ...(body.mapLat !== undefined || body.mapLon !== undefined
+                ? { mapLat: body.mapLat, mapLon: body.mapLon }
+                : {}),
+            ...(body.mapLabel !== undefined ? { mapLabel: body.mapLabel } : {}),
         });
 
-        // Отзываем любые устаревшие сиротские гостевые ссылки для этого пути
-        await revokeShareLinksByFolder(created.path).catch((shareErr) => {
-            console.error(
-                'Failed to revoke stale shares on card create',
-                created.path,
-                redactSecrets(shareErr?.message || shareErr),
-            );
-        });
+        // Отзываем любые устаревшие сиротские гостевые share и drop ссылки для этого пути
+        await Promise.all([
+            revokeShareLinksByFolder(created.path).catch((shareErr) => {
+                console.error(
+                    'Failed to revoke stale shares on card create',
+                    created.path,
+                    redactSecrets(shareErr?.message || shareErr),
+                );
+            }),
+            revokeDropLinksByFolder(created.path).catch((dropErr) => {
+                console.error(
+                    'Failed to revoke stale drops on card create',
+                    created.path,
+                    redactSecrets(dropErr?.message || dropErr),
+                );
+            }),
+        ]);
 
         const synced =
             (await syncCardByPath(created.path, previewKey)) || created;
@@ -2102,6 +2403,7 @@ router.post('/cards-admin', async (req, res) => {
                 httpStatus: 409,
                 status: 'warning',
                 message: 'Карточка с таким путём уже есть',
+                payload: { code: 'DUPLICATE_PATH' },
             });
         }
         if (isValidationError(err)) {
@@ -2119,7 +2421,89 @@ router.post('/cards-admin', async (req, res) => {
     }
 });
 
-router.put('/cards-admin/:id', async (req, res) => {
+// PUT /api/gallery/cards-admin/reorder — регистрируется ДО /cards-admin/:id!
+router.put('/cards-admin/reorder', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        const order = req.body?.order;
+        if (!Array.isArray(order) || order.length === 0) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Передайте непустой массив id альбомов в поле order',
+            });
+        }
+
+        const [reordered, geoCounts] = await Promise.all([
+            reorderCards(order),
+            getGeoCountsByFolder().catch(() => new Map()),
+        ]);
+        const cards = await mapWithConcurrency(
+            reordered,
+            CARDS_S3_CONCURRENCY,
+            async (card) => {
+                const previewKey = normalizePreviewInput(card.previewKey);
+                let thumbnailUrl = null;
+                if (previewKey) {
+                    thumbnailUrl = await getStableSignedUrl(
+                        previewKey,
+                        card.previewEtag || '',
+                    ).catch(() => signPreviewUrl(previewKey));
+                }
+                return toCardResponse(card, {
+                    thumbnailUrl,
+                    geoCount: Number(geoCounts.get(card.path)) || 0,
+                });
+            },
+        );
+
+        logAction(req, 'Изменён порядок альбомов', `count=${cards.length}`, {
+            category: 'admin',
+            meta: { order: reordered.map((c) => c.id) },
+        });
+
+        return sendSuccess(res, {
+            message: 'Порядок альбомов сохранён',
+            payload: { ok: true, cards },
+        });
+    } catch (err) {
+        if (err?.code === 'INVALID_CARD_ORDER' || isValidationError(err)) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: resolveValidationMessage(
+                    err,
+                    'Некорректный список альбомов для сортировки',
+                ),
+            });
+        }
+        logRedactedError('reorder cards error:', err);
+        return sendError(res, {
+            httpStatus: 500,
+            message: 'Не удалось сохранить порядок альбомов',
+        });
+    }
+});
+
+export async function handleUpdateCardAdmin(req, res, deps = {}) {
+    const loadCardById = deps.getCardById || getCardById;
+    const getBusyFolders =
+        deps.getFoldersWithActiveJobs || getFoldersWithActiveJobs;
+    const saveCard = deps.updateCard || updateCard;
+    const customRevokeShares = deps.revokeShareLinksByFolder || null;
+    const revokeDrops = deps.revokeDropLinksByFolder || revokeDropLinksByFolder;
+    const abortSessions =
+        deps.abortActiveUploadSessionsForFolder ||
+        abortActiveUploadSessionsForFolder;
+    const deletePushQueue =
+        deps.deletePendingPushQueueForFolder || deletePendingPushQueueForFolder;
+    const resetPreviewCache = deps.clearPreviewCache || clearPreviewCache;
+    const resetMediaIndex = deps.clearMediaIndex || clearMediaIndex;
+    const syncCard = deps.syncCardByPath || syncCardByPath;
+    const loadGeoCount = deps.getGeoCountForFolder || getGeoCountForFolder;
+    const signPreview = deps.signPreviewUrl || signPreviewUrl;
+    const recordAction = deps.logAction || logAction;
+
     try {
         res.set('Cache-Control', 'no-store');
         const body = req.body || {};
@@ -2143,6 +2527,28 @@ router.put('/cards-admin/:id', async (req, res) => {
         }
         if (body.previewKey !== undefined) {
             patch.previewKey = body.previewKey;
+        }
+        if (body.mapEnabled !== undefined) {
+            patch.mapEnabled = normalizeMapEnabled(body.mapEnabled);
+        }
+        if (body.mapLat !== undefined || body.mapLon !== undefined) {
+            if ((body.mapLat !== undefined) !== (body.mapLon !== undefined)) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message:
+                        'Укажите обе координаты (mapLat и mapLon) или передайте null для обеих',
+                });
+            }
+            const { mapLat, mapLon } = normalizeMapCoords(
+                body.mapLat,
+                body.mapLon,
+            );
+            patch.mapLat = mapLat;
+            patch.mapLon = mapLon;
+        }
+        if (body.mapLabel !== undefined) {
+            patch.mapLabel = normalizeMapLabel(body.mapLabel);
         }
 
         if (patch.path === undefined && patch.year && patch.category) {
@@ -2172,12 +2578,13 @@ router.put('/cards-admin/:id', async (req, res) => {
             }
         }
 
-        const previousCard = await getCardById(req.params.id);
+        const previousCard = await loadCardById(req.params.id);
         if (!previousCard) {
             return sendError(res, {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Карточка не найдена',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
 
@@ -2208,23 +2615,48 @@ router.put('/cards-admin/:id', async (req, res) => {
             }
         }
 
-        const updated = await updateCard(req.params.id, patch);
+        if (patch.path && patch.path !== previousCard.path) {
+            const busyFolders = await getBusyFolders(
+                ACTIVE_FOLDER_CONFLICT_JOB_TYPES,
+            );
+            if (
+                busyFolders.has(previousCard.path.toLowerCase()) ||
+                busyFolders.has(patch.path.toLowerCase())
+            ) {
+                return sendError(res, {
+                    httpStatus: 409,
+                    status: 'warning',
+                    message:
+                        'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+                    payload: { code: 'FOLDER_BUSY' },
+                });
+            }
+        }
+
+        const updated = await saveCard(req.params.id, patch);
         if (!updated) {
             return sendError(res, {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Карточка не найдена',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
 
         if (updated.path !== previousCard.path) {
             const cleanupResults = await Promise.allSettled([
-                revokeShareLinksByFolder(previousCard.path),
-                revokeShareLinksByFolder(updated.path),
-                abortActiveUploadSessionsForFolder(previousCard.path),
-                deletePendingPushQueueForFolder(previousCard.path),
-                clearPreviewCache(previousCard.path),
-                clearMediaIndex(previousCard.path),
+                customRevokeShares
+                    ? customRevokeShares(previousCard.path)
+                    : revokeShareLinksByFolder(previousCard.path),
+                customRevokeShares
+                    ? customRevokeShares(updated.path)
+                    : revokeShareLinksByFolder(updated.path),
+                revokeDrops(previousCard.path),
+                revokeDrops(updated.path),
+                abortSessions(previousCard.path),
+                deletePushQueue(previousCard.path),
+                resetPreviewCache(previousCard.path),
+                resetMediaIndex(previousCard.path),
             ]);
             for (const item of cleanupResults) {
                 if (item.status === 'rejected') {
@@ -2238,15 +2670,20 @@ router.put('/cards-admin/:id', async (req, res) => {
             }
         }
 
-        const synced =
-            (await syncCardByPath(updated.path, patch.previewKey)) || updated;
-        const thumbnailUrl = await signPreviewUrl(synced.previewKey);
+        const [syncedRaw, geoCount] = await Promise.all([
+            syncCard(updated.path, patch.previewKey),
+            loadGeoCount(updated.path).catch(() => 0),
+        ]);
+        const synced = syncedRaw || updated;
+        const thumbnailUrl = await signPreview(synced.previewKey);
 
         sendSuccess(res, {
             message: 'Карточка обновлена',
-            payload: { card: toCardResponse(synced, { thumbnailUrl }) },
+            payload: {
+                card: toCardResponse(synced, { thumbnailUrl, geoCount }),
+            },
         });
-        logAction(
+        recordAction(
             req,
             'Updated card',
             `${synced.path}
@@ -2258,6 +2695,7 @@ router.put('/cards-admin/:id', async (req, res) => {
                 httpStatus: 409,
                 status: 'warning',
                 message: 'Карточка с таким путём уже есть',
+                payload: { code: 'DUPLICATE_PATH' },
             });
         }
         if (isValidationError(err)) {
@@ -2273,7 +2711,9 @@ router.put('/cards-admin/:id', async (req, res) => {
             message: 'Не удалось обновить карточку',
         });
     }
-});
+}
+
+router.put('/cards-admin/:id', (req, res) => handleUpdateCardAdmin(req, res));
 
 export async function abortActiveUploadSessionsForFolder(
     folderPath,
@@ -2331,12 +2771,34 @@ export async function deletePendingPushQueueForFolder(folderPath, deps = {}) {
 router.delete('/cards-admin/:id', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store');
+        const existingCard = await getCardById(req.params.id);
+        if (!existingCard) {
+            return sendError(res, {
+                httpStatus: 404,
+                status: 'warning',
+                message: 'Карточка не найдена',
+                payload: { code: 'ALBUM_NOT_FOUND' },
+            });
+        }
+        const busyFolders = await getFoldersWithActiveJobs(
+            ACTIVE_FOLDER_CONFLICT_JOB_TYPES,
+        );
+        if (busyFolders.has(existingCard.path.toLowerCase())) {
+            return sendError(res, {
+                httpStatus: 409,
+                status: 'warning',
+                message:
+                    'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+                payload: { code: 'FOLDER_BUSY' },
+            });
+        }
         const deleted = await deleteCard(req.params.id);
         if (!deleted) {
             return sendError(res, {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Карточка не найдена',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
         await Promise.all([
@@ -2345,6 +2807,13 @@ router.delete('/cards-admin/:id', async (req, res) => {
                     'Failed to revoke shares on card delete',
                     deleted.path,
                     redactSecrets(shareErr?.message || shareErr),
+                );
+            }),
+            revokeDropLinksByFolder(deleted.path).catch((dropErr) => {
+                console.error(
+                    'Failed to revoke drops on card delete',
+                    deleted.path,
+                    redactSecrets(dropErr?.message || dropErr),
                 );
             }),
             abortActiveUploadSessionsForFolder(deleted.path).catch(
@@ -2392,19 +2861,29 @@ router.delete('/cards-admin/:id', async (req, res) => {
     }
 });
 
-router.get('/upload-config', (req, res) => {
+router.get('/upload-config', async (req, res) => {
     void req;
+    const [stripGpsOriginals, stripGpsDerived] = await Promise.all([
+        getStripGpsByDefault().catch(() => true),
+        getStripGpsDerived().catch(() => true),
+    ]);
+    const resolvedOriginals = Boolean(stripGpsOriginals);
+    const resolvedDerived = Boolean(stripGpsDerived);
     return sendSuccess(res, {
         message: 'OK',
         payload: {
             maxPhotoMb: MAX_PHOTO_UPLOAD_MB,
             maxVideoMb: MAX_VIDEO_UPLOAD_MB,
             maxFiles: MAX_UPLOAD_FILES,
+            maxQueueFiles: MAX_UPLOAD_QUEUE_FILES,
             maxVideoDurationSec: MAX_VIDEO_DURATION_SEC,
             chunkUploadThresholdMb: VIDEO_CHUNK_THRESHOLD_MB,
             chunkSizeMb: VIDEO_UPLOAD_CHUNK_MB,
             largeChunkSizeMb: VIDEO_UPLOAD_LARGE_CHUNK_MB,
             multipartEnabled: true,
+            stripGpsOriginals: resolvedOriginals,
+            stripGpsDerived: resolvedDerived,
+            stripGpsByDefault: resolvedOriginals,
             imageExtensions: ORIGINAL_IMAGE_EXTENSIONS,
             videoExtensions: VIDEO_EXTENSIONS,
         },
@@ -2686,11 +3165,13 @@ router.post('/upload/multipart/init', uploadRateLimiter, async (req, res) => {
             activeMultipart + activeVideoUploads >=
             MAX_CONCURRENT_VIDEO_UPLOADS
         ) {
+            res.set('Retry-After', '60');
             return sendError(res, {
                 httpStatus: 429,
                 status: 'warning',
                 message:
                     'Сервер уже принимает максимум видео одновременно. Повторите через минуту.',
+                payload: { code: 'VIDEO_SLOTS_FULL' },
             });
         }
 
@@ -2702,13 +3183,37 @@ router.post('/upload/multipart/init', uploadRateLimiter, async (req, res) => {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Альбом не найден',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
+
+        const parsedStripGps = parseOptionalStrictBoolean(body.stripGps);
+        if (!parsedStripGps.ok) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Параметр stripGps должен быть true или false',
+            });
+        }
+
+        const envStripGps = resolveDefaultStripGps();
+        const [stripGpsByDefault, stripGpsDerivedSetting] = await Promise.all([
+            getStripGpsByDefault().catch(() => true),
+            getStripGpsDerived().catch(() => true),
+        ]);
+        const effectiveStripGps =
+            typeof parsedStripGps.value === 'boolean'
+                ? parsedStripGps.value
+                : Boolean(stripGpsByDefault);
+        const saveMapCoords = !effectiveStripGps;
+        const stripOriginalGps = effectiveStripGps || envStripGps;
+        const stripDerivedGps =
+            stripOriginalGps || Boolean(stripGpsDerivedSetting);
 
         const bareName = makeNumericName(req);
         const baseName = `video_${bareName}`;
         const originalVideoKey = `${ORIGINAL_VIDEO_ROOT}${folderPath}/${bareName}${videoExt}`;
-        const sourceKey = STRIP_GPS_ON_UPLOAD
+        const sourceKey = stripOriginalGps
             ? `${PROCESSING_SOURCE_ROOT}${folderPath}/${baseName}${videoExt}`
             : originalVideoKey;
         const statusKey = `processing/${folderPath}/${baseName}.json`;
@@ -2723,6 +3228,7 @@ router.post('/upload/multipart/init', uploadRateLimiter, async (req, res) => {
         const notifyFamily = parseBooleanDefaultTrue(body.notifyFamily);
 
         const client = await pool.connect();
+        let rollbackFailed = false;
         try {
             await client.query('BEGIN');
             await client.query('SELECT pg_advisory_xact_lock($1)', [
@@ -2738,11 +3244,13 @@ router.post('/upload/multipart/init', uploadRateLimiter, async (req, res) => {
                 const toAbort = createdS3Upload;
                 createdS3Upload = null;
                 await abortMultipartUpload(toAbort).catch(() => {});
+                res.set('Retry-After', '60');
                 return sendError(res, {
                     httpStatus: 429,
                     status: 'warning',
                     message:
                         'Сервер уже принимает максимум видео одновременно. Повторите через минуту.',
+                    payload: { code: 'VIDEO_SLOTS_FULL' },
                 });
             }
 
@@ -2752,13 +3260,13 @@ router.post('/upload/multipart/init', uploadRateLimiter, async (req, res) => {
                     filename, content_type, source_key, original_video_key,
                     status_key, s3_upload_id, gallery_uid, file_size,
                     part_size, total_parts, uploaded_parts, status, expires_at,
-                    notify_family
+                    notify_family, strip_gps, strip_gps_derived, save_map_coords
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6,
                     $7, $8, $9, $10,
                     $11, $12, $13, $14,
                     $15, $16, '{}'::jsonb, 'active', $17,
-                    $18
+                    $18, $19, $20, $21
                 )`,
                 [
                     sessionId,
@@ -2779,15 +3287,22 @@ router.post('/upload/multipart/init', uploadRateLimiter, async (req, res) => {
                     totalParts,
                     expiresAt.toISOString(),
                     notifyFamily,
+                    stripOriginalGps,
+                    stripDerivedGps,
+                    saveMapCoords,
                 ],
             );
             await client.query('COMMIT');
             createdS3Upload = null;
         } catch (txErr) {
-            await client.query('ROLLBACK').catch(() => {});
+            try {
+                await client.query('ROLLBACK');
+            } catch {
+                rollbackFailed = true;
+            }
             throw txErr;
         } finally {
-            client.release();
+            client.release(rollbackFailed);
         }
 
         logAction(
@@ -2984,6 +3499,7 @@ router.put('/upload/multipart/:uploadId/part/:partNumber', async (req, res) => {
         releasePartSlot = acquireMultipartPartSlot(session.id);
         if (!releasePartSlot) {
             req.resume();
+            res.set('Retry-After', '3');
             return sendError(res, {
                 httpStatus: 429,
                 status: 'warning',
@@ -3180,14 +3696,26 @@ async function requireActiveMultipartSession(req, res, next) {
     }
 }
 
+function markPhotoOnlyUpload(req, _res, next) {
+    req._photoOnlyUpload = true;
+    return next();
+}
+
 // 4. POST /api/gallery/upload/multipart/:uploadId/cover
 router.post(
     '/upload/multipart/:uploadId/cover',
     uploadRateLimiter,
     requireActiveMultipartSession,
+    markPhotoOnlyUpload,
+    preUploadGuard,
     uploadCoverSingle,
     async (req, res) => {
+        req._uploadHandlerActive = true;
+        const uploadSignal = req._uploadAbortController?.signal || null;
         try {
+            if (uploadSignal?.aborted) {
+                return;
+            }
             const session = req._uploadSession;
 
             const coverFile = req.file;
@@ -3235,8 +3763,16 @@ router.post(
             }
 
             let coverSourceKey;
-            if (sourceKind(`cover${origCoverExt}`) === 'image') {
-                const coverWebpBuffer = await coverSharpSemaphore(async () => {
+            let offloadRawCover =
+                sourceKind(`cover${origCoverExt}`) !== 'image';
+            let coverWebpBuffer = null;
+            if (!offloadRawCover) {
+                coverWebpBuffer = await coverSharpSemaphore(async () => {
+                    if (uploadSignal?.aborted) {
+                        const abortErr = new Error('Upload aborted');
+                        abortErr.name = 'AbortError';
+                        throw abortErr;
+                    }
                     const srcMeta = await sharp(coverFile.path, {
                         failOn: 'truncated',
                         limitInputPixels: COVER_SHARP_MAX_PIXELS,
@@ -3254,9 +3790,21 @@ router.post(
                             `Video cover dimensions exceed limit (${cw}x${ch})`,
                         );
                     }
+                    if (
+                        shouldOffloadCoverToWorker({
+                            width: cw,
+                            height: ch,
+                            fileSizeBytes: Number(coverFile.size) || 0,
+                            format: srcMeta?.format,
+                            orientation: srcMeta?.orientation,
+                        })
+                    ) {
+                        offloadRawCover = true;
+                        return null;
+                    }
                     const buf = await sharp(coverFile.path, {
                         failOn: 'truncated',
-                        limitInputPixels: COVER_SHARP_MAX_PIXELS,
+                        limitInputPixels: COVER_SYNC_SHARP_MAX_PIXELS,
                         sequentialRead: true,
                     })
                         .rotate()
@@ -3270,16 +3818,31 @@ router.post(
                         .toBuffer();
                     await sharp(buf, {
                         failOn: 'truncated',
-                        limitInputPixels: COVER_SHARP_MAX_PIXELS,
+                        limitInputPixels: COVER_SYNC_SHARP_MAX_PIXELS,
                     }).metadata();
                     return buf;
-                });
+                }, uploadSignal);
+            }
+
+            if (coverWebpBuffer && !offloadRawCover) {
                 coverSourceKey = `${PROCESSING_COVER_ROOT}${session.folder_path}/${session.base_name}.webp`;
-                await uploadToS3(coverWebpBuffer, coverSourceKey, 'image/webp');
+                await uploadToS3(
+                    coverWebpBuffer,
+                    coverSourceKey,
+                    'image/webp',
+                    { signal: uploadSignal },
+                );
             } else {
                 coverSourceKey = `${PROCESSING_COVER_ROOT}${session.folder_path}/${session.base_name}${origCoverExt}`;
-                if (STRIP_GPS_ON_UPLOAD) {
+                const stripCoverGps =
+                    Boolean(session.strip_gps) || resolveDefaultStripGps();
+                if (stripCoverGps) {
                     await photoGpsStripSemaphore(async () => {
+                        if (uploadSignal?.aborted) {
+                            const abortErr = new Error('Upload aborted');
+                            abortErr.name = 'AbortError';
+                            throw abortErr;
+                        }
                         const rawCover = await fs.readFile(coverFile.path);
                         const stripResult = stripLocation(rawCover, {
                             inPlace: true,
@@ -3292,10 +3855,17 @@ router.post(
                                 'Failed to strip GPS location metadata from cover image',
                             );
                         }
-                        await uploadToS3(stripResult.buffer, coverSourceKey);
-                    });
+                        await uploadToS3(
+                            stripResult.buffer,
+                            coverSourceKey,
+                            null,
+                            { signal: uploadSignal },
+                        );
+                    }, uploadSignal);
                 } else {
-                    await uploadFileToS3(coverFile.path, coverSourceKey);
+                    await uploadFileToS3(coverFile.path, coverSourceKey, null, {
+                        signal: uploadSignal,
+                    });
                 }
             }
 
@@ -3327,6 +3897,14 @@ router.post(
                 },
             });
         } catch (err) {
+            if (
+                uploadSignal?.aborted ||
+                req.aborted ||
+                res.writableEnded ||
+                err?.name === 'AbortError'
+            ) {
+                return;
+            }
             logRedactedError('multipart upload cover error:', err);
             const safeMsg = sanitizeUploadErrorMessage(err, { kind: 'cover' });
             const isValidation =
@@ -3341,6 +3919,7 @@ router.post(
                     : 'Не удалось загрузить обложку',
             });
         } finally {
+            releaseVideoUploadSlot(req);
             await cleanupRequestUploadTemp(req);
         }
     },
@@ -3422,6 +4001,7 @@ export async function completeMultipartSession({
     userId,
     uploaderName = null,
     notifyFamily = undefined,
+    stripGps: requestedStripGps = undefined,
     deps = {},
 }) {
     const query = deps.query || ((sql, params) => pool.query(sql, params));
@@ -3438,13 +4018,17 @@ export async function completeMultipartSession({
     const abortUpload = deps.abortMultipartUpload || abortMultipartUpload;
     const headObject = deps.headObjectMeta || headObjectMeta;
     const putS3 = deps.uploadToS3 || uploadToS3;
-    const delS3 = deps.deleteFromS3 || deleteFromS3;
+    const delS3 =
+        deps.deleteFromS3 ||
+        (deps.completeMultipartUpload ? async () => {} : deleteFromS3);
     const setProgress = deps.setJobProgress || setJobProgress;
     const publishJob = deps.publishPhotoJob || publishPhotoJob;
-    const stripGps =
-        deps.stripGps !== undefined
-            ? Boolean(deps.stripGps)
-            : STRIP_GPS_ON_UPLOAD;
+    const envStripGps =
+        deps.envStripGpsOnUpload !== undefined
+            ? Boolean(deps.envStripGpsOnUpload)
+            : resolveDefaultStripGps();
+    const fallbackStripGps =
+        deps.stripGps !== undefined ? Boolean(deps.stripGps) : envStripGps;
 
     if (!UUID_RE.test(String(uploadId || ''))) {
         return {
@@ -3550,6 +4134,7 @@ export async function completeMultipartSession({
                     ok: false,
                     httpStatus: 404,
                     status: 'warning',
+                    code: 'ALBUM_NOT_FOUND',
                     message: 'Альбом не найден',
                 };
             }
@@ -3719,10 +4304,59 @@ export async function completeMultipartSession({
                     ok: false,
                     httpStatus: 404,
                     status: 'warning',
+                    code: 'ALBUM_NOT_FOUND',
                     message: 'Альбом не найден',
                 };
             }
         }
+
+        const effectiveNotifyFamily =
+            notifyFamily !== undefined
+                ? Boolean(notifyFamily)
+                : session.notify_family !== false;
+        const effectiveUploaderName = String(uploaderName || '').trim() || null;
+        const hasSessionStrip = typeof session.strip_gps === 'boolean';
+        const hasSessionSaveMap = typeof session.save_map_coords === 'boolean';
+        const sourceIsTemp = session.source_key !== session.original_video_key;
+
+        let jobStripGps;
+        let jobSaveMapCoords;
+        if (hasSessionStrip) {
+            // Значения, зафиксированные на /init (вместе с выбором source_key),
+            // авторитетны и не могут быть рассинхронизированы повторным флагом на /complete.
+            jobStripGps = session.strip_gps || envStripGps;
+            jobSaveMapCoords = hasSessionSaveMap
+                ? session.save_map_coords
+                : !session.strip_gps;
+        } else if (typeof requestedStripGps === 'boolean') {
+            jobSaveMapCoords = !requestedStripGps;
+            jobStripGps = requestedStripGps || envStripGps;
+        } else {
+            jobStripGps = fallbackStripGps;
+            jobSaveMapCoords = hasSessionSaveMap
+                ? session.save_map_coords
+                : !jobStripGps;
+        }
+        const cleanupSource = sourceIsTemp;
+        let resolvedStripGpsDerived;
+        if (typeof session.strip_gps_derived === 'boolean') {
+            resolvedStripGpsDerived = session.strip_gps_derived;
+        } else if (deps.stripGpsDerived !== undefined) {
+            resolvedStripGpsDerived = Boolean(deps.stripGpsDerived);
+        } else if (deps.getStripGpsDerived) {
+            resolvedStripGpsDerived = Boolean(
+                await Promise.resolve(deps.getStripGpsDerived()).catch(
+                    () => true,
+                ),
+            );
+        } else if (deps.query) {
+            resolvedStripGpsDerived = resolveDefaultStripGpsDerived();
+        } else {
+            resolvedStripGpsDerived = Boolean(
+                await getStripGpsDerived().catch(() => true),
+            );
+        }
+        const jobStripGpsDerived = jobStripGps || resolvedStripGpsDerived;
 
         const queuedPayload = {
             status: 'queued',
@@ -3736,18 +4370,10 @@ export async function completeMultipartSession({
             error: null,
         };
         await setProgress(session.status_key, queuedPayload);
-        await putS3(
-            Buffer.from(JSON.stringify(queuedPayload)),
-            session.status_key,
-            'application/json',
-        );
 
-        const effectiveNotifyFamily =
-            notifyFamily !== undefined
-                ? Boolean(notifyFamily)
-                : session.notify_family !== false;
-        const effectiveUploaderName = String(uploaderName || '').trim() || null;
-
+        // Публикуем video-upload задачу в PostgreSQL СТРОГО ДО записи status_key в S3:
+        // при аварийном падении backend до publishJob в S3 не останется осиротевшего status_key,
+        // мешающего multipartSweeper удалить 5–10 ГБ объект из processing/source/.
         await publishJob({
             jobType: 'video-upload',
             folderPath: session.folder_path,
@@ -3758,14 +4384,27 @@ export async function completeMultipartSession({
             originalVideoKey: session.original_video_key,
             coverSourceKey: session.cover_source_key || null,
             statusKey: session.status_key,
-            stripGps,
-            cleanupSource: stripGps,
+            stripGps: jobStripGps,
+            stripGpsDerived: jobStripGpsDerived,
+            saveMapCoords: jobSaveMapCoords,
+            cleanupSource,
             galleryUid: session.gallery_uid,
             notifyFamily: effectiveNotifyFamily,
             uploaderUserId: ownerId,
             uploaderName: effectiveUploaderName,
         });
         jobPublished = true;
+
+        await putS3(
+            Buffer.from(JSON.stringify(queuedPayload)),
+            session.status_key,
+            'application/json',
+        ).catch((statusErr) => {
+            logRedactedError(
+                `multipart complete: job published, failed to persist initial status_key (${session.id}):`,
+                statusErr,
+            );
+        });
 
         // Переводим в 'completed' после публикации задачи; если этот UPDATE упадёт,
         // задача УЖЕ в очереди и обрабатывается воркером — ни в коем случае не удаляем
@@ -3828,6 +4467,9 @@ export async function completeMultipartSession({
             ).catch(() => {});
             await markFailed();
         } else if (!completedInS3 && isS3NoSuchUploadError(err)) {
+            if (session.cover_source_key) {
+                await delS3(session.cover_source_key).catch(() => {});
+            }
             await markFailed();
         } else if (!jobPublished) {
             await revertToActive();
@@ -3935,6 +4577,14 @@ export async function abortMultipartSession({ uploadId, userId, deps = {} }) {
 router.post('/upload/multipart/:uploadId/complete', async (req, res) => {
     try {
         const bodyNotify = req.body?.notifyFamily;
+        const parsedStripGps = parseOptionalStrictBoolean(req.body?.stripGps);
+        if (!parsedStripGps.ok) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Параметр stripGps должен быть true или false',
+            });
+        }
         const result = await completeMultipartSession({
             uploadId: req.params.uploadId,
             userId: req.session.user.id,
@@ -3943,13 +4593,14 @@ router.post('/upload/multipart/:uploadId/complete', async (req, res) => {
                 bodyNotify !== undefined
                     ? parseBooleanDefaultTrue(bodyNotify)
                     : undefined,
+            stripGps: parsedStripGps.value,
         });
         if (!result.ok) {
             return sendError(res, {
                 httpStatus: result.httpStatus,
                 status: result.status,
                 message: result.message,
-                payload: result.payload || {},
+                payload: buildResultErrorPayload(result),
             });
         }
         if (!result.idempotent && result.session) {
@@ -3957,7 +4608,14 @@ router.post('/upload/multipart/:uploadId/complete', async (req, res) => {
                 req,
                 'Загрузка файлов',
                 `1/1 → ${result.session.folder_path} (${result.session.base_name}, multipart)`,
-                { meta: { uploaded: 1, folder: result.session.folder_path } },
+                {
+                    meta: {
+                        uploaded: 1,
+                        uploadedPhotos: 0,
+                        uploadedVideos: 1,
+                        folder: result.session.folder_path,
+                    },
+                },
             );
         }
         return sendSuccess(res, {
@@ -4027,7 +4685,8 @@ export async function preUploadGuard(req, res, next) {
         const contentLength = Number(req.headers['content-length']);
         const hasContentLength =
             Number.isFinite(contentLength) && contentLength > 0;
-        const declaredVideo = isDeclaredVideoHeader(req);
+        const declaredVideo =
+            req._photoOnlyUpload !== true && isDeclaredVideoHeader(req);
 
         // Для мелких фото не требуем 1 ГБ свободного места; при отсутствии
         // Content-Length (HTTP/2 / chunked) проверяем минимальный порог диска.
@@ -4045,6 +4704,7 @@ export async function preUploadGuard(req, res, next) {
                 status: 'error',
                 message:
                     'Недостаточно свободного места на сервере для загрузки файлов',
+                payload: { code: 'LOW_DISK_SPACE' },
             });
         }
 
@@ -4066,11 +4726,15 @@ export async function preUploadGuard(req, res, next) {
                 activeVideoUploads + activeMultipart >=
                 MAX_CONCURRENT_VIDEO_UPLOADS
             ) {
+                if (typeof res?.set === 'function') {
+                    res.set('Retry-After', '60');
+                }
                 return sendError(res, {
                     httpStatus: 429,
                     status: 'warning',
                     message:
                         'Сервер уже принимает максимум видео одновременно. Повторите через минуту.',
+                    payload: { code: 'VIDEO_SLOTS_FULL' },
                 });
             }
             activeVideoUploads += 1;
@@ -4089,7 +4753,33 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
     const deps = options.deps || {};
     const requireExistingCard = Boolean(options.requireExistingCard);
     const allowFileField = Boolean(options.allowFileField);
+    const allowFilesField = Boolean(options.allowFilesField);
     const acceptNotifyAlias = Boolean(options.acceptNotifyAlias);
+    const fixedFolderPath = options.fixedFolderPath
+        ? String(options.fixedFolderPath).trim()
+        : null;
+    const forceStripGps = Boolean(options.forceStripGps);
+    const allowVideos = options.allowVideos !== false;
+    const disableLegacyVideoFlag = Boolean(options.disableLegacyVideoFlag);
+    const disableCoverUpload = Boolean(options.disableCoverUpload);
+    const redactInternalKeys = Boolean(options.redactInternalKeys);
+    const maxFilesPerRequest =
+        Number.isInteger(Number(options.maxFilesPerRequest)) &&
+        Number(options.maxFilesPerRequest) > 0
+            ? Number(options.maxFilesPerRequest)
+            : MAX_UPLOAD_FILES;
+    const beforeProcessFiles =
+        typeof options.beforeProcessFiles === 'function'
+            ? options.beforeProcessFiles
+            : null;
+    const afterProcessFiles =
+        typeof options.afterProcessFiles === 'function'
+            ? options.afterProcessFiles
+            : null;
+    const formatResponse =
+        typeof options.formatResponse === 'function'
+            ? options.formatResponse
+            : null;
 
     const loadCardByPath = deps.getCardByPath || getCardByPath;
     const putS3 = deps.uploadToS3 || uploadToS3;
@@ -4102,31 +4792,98 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
     const probeVideo = deps.probeAndValidateVideo || probeAndValidateVideo;
     const countActiveMultipart =
         deps.countActiveMultipartSessions || countActiveMultipartSessions;
-    const stripGpsOnUpload =
-        deps.stripGpsOnUpload !== undefined
-            ? Boolean(deps.stripGpsOnUpload)
-            : STRIP_GPS_ON_UPLOAD;
+    const envStripGps =
+        deps.envStripGpsOnUpload !== undefined
+            ? Boolean(deps.envStripGpsOnUpload)
+            : deps.stripGpsOnUpload !== undefined
+              ? Boolean(deps.stripGpsOnUpload)
+              : resolveDefaultStripGps();
+    const loadStripGpsByDefault = deps.getStripGpsByDefault
+        ? () => Promise.resolve(deps.getStripGpsByDefault()).catch(() => true)
+        : deps.stripGpsOnUpload !== undefined
+          ? async () => Boolean(deps.stripGpsOnUpload)
+          : deps.getCardByPath
+            ? async () => envStripGps
+            : () => getStripGpsByDefault().catch(() => true);
+    const loadStripGpsDerived = deps.getStripGpsDerived
+        ? () => Promise.resolve(deps.getStripGpsDerived()).catch(() => true)
+        : deps.stripGpsDerived !== undefined
+          ? async () => Boolean(deps.stripGpsDerived)
+          : deps.getCardByPath
+            ? async () => resolveDefaultStripGpsDerived()
+            : () => getStripGpsDerived().catch(() => true);
     const runWithGpsStripSlot =
         deps.withPhotoGpsStripSlot || photoGpsStripSemaphore;
     const recordAction = deps.logAction || logAction;
 
     const actor = req.session?.user || req.mobileAuth?.user || null;
     const uploaderUserId =
-        actor?.id !== undefined && actor?.id !== null ? String(actor.id) : null;
-    const uploaderName = String(actor?.username || '').trim() || null;
+        options.actorOverride !== undefined && options.actorOverride !== null
+            ? options.actorOverride.uploaderUserId !== undefined &&
+              options.actorOverride.uploaderUserId !== null
+                ? String(options.actorOverride.uploaderUserId).trim() || null
+                : null
+            : actor?.id !== undefined && actor?.id !== null
+              ? String(actor.id)
+              : null;
+    const uploaderName =
+        options.actorOverride !== undefined && options.actorOverride !== null
+            ? String(options.actorOverride.uploaderName || '').trim() || null
+            : String(actor?.username || '').trim() || null;
     const rawNotify = acceptNotifyAlias
         ? req.body?.notify !== undefined
             ? req.body.notify
             : req.body?.notifyFamily
         : req.body?.notifyFamily;
-    const notifyFamily = parseBooleanDefaultTrue(rawNotify);
+    const notifyFamily = forceStripGps
+        ? true
+        : parseBooleanDefaultTrue(rawNotify);
+    const parsedStripGps = forceStripGps
+        ? { ok: true, value: true }
+        : parseOptionalStrictBoolean(req.body?.stripGps);
+
+    let reservedByHook = false;
+    let afterHookRan = false;
+    let files = [];
+    const results = [];
 
     try {
         if (uploadSignal?.aborted) {
             return;
         }
+        if (!parsedStripGps.ok) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Параметр stripGps должен быть true или false',
+            });
+        }
+        let saveMapCoords;
+        let stripGpsOnUpload;
+        let stripGpsDerivedForJob;
+        if (forceStripGps) {
+            stripGpsOnUpload = true;
+            stripGpsDerivedForJob = true;
+            saveMapCoords = false;
+        } else {
+            const [stripGpsByDefault, stripGpsDerivedSetting] =
+                await Promise.all([
+                    loadStripGpsByDefault(),
+                    loadStripGpsDerived(),
+                ]);
+            const effectiveStripGps =
+                typeof parsedStripGps.value === 'boolean'
+                    ? parsedStripGps.value
+                    : Boolean(stripGpsByDefault);
+            saveMapCoords = !effectiveStripGps;
+            stripGpsOnUpload = effectiveStripGps || envStripGps;
+            stripGpsDerivedForJob =
+                stripGpsOnUpload || Boolean(stripGpsDerivedSetting);
+        }
 
-        const parsedFolderPath = parseCardPath(req.body?.path);
+        const parsedFolderPath = parseCardPath(
+            fixedFolderPath !== null ? fixedFolderPath : req.body?.path,
+        );
         if (!parsedFolderPath) {
             recordAction(
                 req,
@@ -4147,6 +4904,12 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
         const folderPath = parsedFolderPath.path;
         const fieldMap =
             req.files && !Array.isArray(req.files) ? req.files : {};
+        const arrayFiles =
+            allowFilesField && Array.isArray(req.files) ? req.files : [];
+        const filesFieldFiles =
+            allowFilesField && Array.isArray(fieldMap.files)
+                ? fieldMap.files
+                : [];
         const fileFieldFiles =
             allowFileField && Array.isArray(fieldMap.file) ? fieldMap.file : [];
         const imageFieldFiles = Array.isArray(fieldMap.image)
@@ -4155,8 +4918,13 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
         const mediaFieldFiles = Array.isArray(fieldMap.media)
             ? fieldMap.media
             : [];
-        const coverFiles = Array.isArray(fieldMap.cover) ? fieldMap.cover : [];
-        const files = [
+        const coverFiles =
+            !disableCoverUpload && Array.isArray(fieldMap.cover)
+                ? fieldMap.cover
+                : [];
+        files = [
+            ...arrayFiles,
+            ...filesFieldFiles,
             ...fileFieldFiles,
             ...imageFieldFiles,
             ...mediaFieldFiles,
@@ -4176,30 +4944,33 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
             });
         }
 
-        if (files.length > MAX_UPLOAD_FILES) {
+        if (files.length > maxFilesPerRequest) {
             return sendError(res, {
                 httpStatus: 413,
                 status: 'warning',
-                message: `Слишком много файлов. Максимум ${MAX_UPLOAD_FILES}`,
+                message: `Слишком много файлов. Максимум ${maxFilesPerRequest}`,
             });
         }
 
-        let coverMap;
-        try {
-            coverMap = parseCoverMap(
-                req.body?.coverMap,
-                files.length,
-                coverFiles.length,
-            );
-        } catch (mapErr) {
-            return sendError(res, {
-                httpStatus: 400,
-                status: 'warning',
-                message: mapErr.message,
-            });
+        let coverMap = new Map();
+        if (!disableCoverUpload) {
+            try {
+                coverMap = parseCoverMap(
+                    req.body?.coverMap,
+                    files.length,
+                    coverFiles.length,
+                );
+            } catch (mapErr) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message: mapErr.message,
+                });
+            }
         }
 
-        const hasAnyVideo = files.some((f) => Boolean(pickVideoExtension(f)));
+        const hasAnyVideo =
+            allowVideos && files.some((f) => Boolean(pickVideoExtension(f)));
         if (hasAnyVideo) {
             const activeMultipart = await countActiveMultipart().catch(() => 0);
             if (req._reservedVideoSlot) {
@@ -4208,11 +4979,15 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                     activeVideoUploads + activeMultipart >
                         MAX_CONCURRENT_VIDEO_UPLOADS
                 ) {
+                    if (typeof res?.set === 'function') {
+                        res.set('Retry-After', '60');
+                    }
                     return sendError(res, {
                         httpStatus: 429,
                         status: 'warning',
                         message:
                             'Сервер уже принимает максимум видео одновременно. Повторите через минуту.',
+                        payload: { code: 'VIDEO_SLOTS_FULL' },
                     });
                 }
                 req._videoSlotNeedsMultipartCheck = false;
@@ -4221,11 +4996,15 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                     activeVideoUploads + activeMultipart >=
                     MAX_CONCURRENT_VIDEO_UPLOADS
                 ) {
+                    if (typeof res?.set === 'function') {
+                        res.set('Retry-After', '60');
+                    }
                     return sendError(res, {
                         httpStatus: 429,
                         status: 'warning',
                         message:
                             'Сервер уже принимает максимум видео одновременно. Повторите через минуту.',
+                        payload: { code: 'VIDEO_SLOTS_FULL' },
                     });
                 }
                 activeVideoUploads += 1;
@@ -4249,6 +5028,7 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                     status: 'error',
                     message:
                         'Недостаточно свободного места на сервере для загрузки видео',
+                    payload: { code: 'LOW_DISK_SPACE' },
                 });
             }
         } else {
@@ -4263,14 +5043,37 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Альбом не найден',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
 
+        if (beforeProcessFiles) {
+            const preCheck = await beforeProcessFiles(files);
+            if (preCheck && preCheck.ok === false) {
+                const prePayload = { ...(preCheck.payload || {}) };
+                if (
+                    !prePayload.code &&
+                    (preCheck.httpStatus || 409) === 409 &&
+                    prePayload.remainingFiles !== undefined
+                ) {
+                    prePayload.code = 'QUOTA_REACHED';
+                }
+                return sendError(res, {
+                    httpStatus: preCheck.httpStatus || 409,
+                    status: preCheck.status || 'warning',
+                    message: preCheck.message || 'Загрузка отклонена',
+                    ...(Object.keys(prePayload).length > 0
+                        ? { payload: prePayload }
+                        : {}),
+                });
+            }
+            reservedByHook = true;
+        }
+
         const legacyVideoFlag =
+            !disableLegacyVideoFlag &&
             !requireExistingCard &&
             String(req.body?.video || '').toLowerCase() === 'true';
-
-        const results = [];
 
         for (let index = 0; index < files.length; index += 1) {
             if (uploadSignal?.aborted) {
@@ -4289,6 +5092,10 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
             try {
                 if (!(Number(file.size) > 0)) {
                     throw new Error('Файл пустой');
+                }
+
+                if (isActualVideo && !allowVideos) {
+                    throw new Error('Unsupported file type');
                 }
 
                 if (isActualVideo) {
@@ -4356,10 +5163,23 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                                             `Video cover dimensions exceed limit (${cw}x${ch})`,
                                         );
                                     }
+                                    if (
+                                        shouldOffloadCoverToWorker({
+                                            width: cw,
+                                            height: ch,
+                                            fileSizeBytes:
+                                                Number(coverFile.size) || 0,
+                                            format: srcMeta?.format,
+                                            orientation: srcMeta?.orientation,
+                                        })
+                                    ) {
+                                        streamRawCoverToWorker = true;
+                                        return null;
+                                    }
                                     const buf = await sharp(coverFile.path, {
                                         failOn: 'truncated',
                                         limitInputPixels:
-                                            COVER_SHARP_MAX_PIXELS,
+                                            COVER_SYNC_SHARP_MAX_PIXELS,
                                         sequentialRead: true,
                                     })
                                         .rotate()
@@ -4374,13 +5194,15 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                                     await sharp(buf, {
                                         failOn: 'truncated',
                                         limitInputPixels:
-                                            COVER_SHARP_MAX_PIXELS,
+                                            COVER_SYNC_SHARP_MAX_PIXELS,
                                     }).metadata();
                                     return buf;
                                 },
                                 uploadSignal,
                             );
-                            coverExt = '.webp';
+                            if (coverWebpBuffer && !streamRawCoverToWorker) {
+                                coverExt = '.webp';
+                            }
                         } else {
                             // HEIC/RAW декодируется один раз в фоновом photo-worker
                             streamRawCoverToWorker = true;
@@ -4389,7 +5211,7 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                     }
 
                     // Строгая проверка magic bytes + ffprobe ДО загрузки в S3
-                    await probeVideo(file.path, {
+                    const probedVideo = await probeVideo(file.path, {
                         signal: uploadSignal,
                     });
                     if (uploadSignal?.aborted) {
@@ -4397,6 +5219,10 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                         abortErr.name = 'AbortError';
                         throw abortErr;
                     }
+                    const videoLocation =
+                        saveMapCoords && probedVideo?.location
+                            ? probedVideo.location
+                            : null;
 
                     // Передаём исходное расширение videoExt (как в multipart), чтобы
                     // videoJobProcessor корректно выполнил нормализацию контейнера (.3gp/.mp4).
@@ -4508,6 +5334,10 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                         coverSourceKey: uploadedCoverKey,
                         statusKey,
                         stripGps: stripGpsOnUpload,
+                        stripGpsDerived: stripGpsDerivedForJob,
+                        saveMapCoords,
+                        latitude: videoLocation?.latitude ?? null,
+                        longitude: videoLocation?.longitude ?? null,
                         cleanupSource: stripGpsOnUpload,
                         galleryUid: uploadRes?.uid || null,
                         notifyFamily,
@@ -4573,6 +5403,7 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                 const photoFileSize = Number(file.size) || null;
                 let photoContentHash = null;
                 let photoExif = { takenAt: null, cameraModel: null };
+                let photoLocation = null;
 
                 if (stripGpsOnUpload) {
                     // Семафор ограничивает число одновременных in-memory буферов RAW/JPEG,
@@ -4588,6 +5419,9 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                             uploaded,
                         ).catch(() => null);
                         photoExif = extractPhotoExifInfo(uploaded);
+                        if (saveMapCoords) {
+                            photoLocation = extractLocation(uploaded);
+                        }
                         const stripResult = stripLocation(uploaded, {
                             inPlace: true,
                         });
@@ -4648,6 +5482,10 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                     statusKey,
                     videoFlag: legacyVideoFlag,
                     stripGps: stripGpsOnUpload,
+                    stripGpsDerived: stripGpsDerivedForJob,
+                    saveMapCoords,
+                    latitude: photoLocation?.latitude ?? null,
+                    longitude: photoLocation?.longitude ?? null,
                     cleanupSource: legacyVideoFlag,
                     fileSize: photoFileSize,
                     contentHash: photoContentHash,
@@ -4723,11 +5561,30 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
             }
         }
 
+        const uploadedCount = results.filter((r) => r.success).length;
+        const failedCount = results.length - uploadedCount;
+        const uploadedPhotos = results.filter(
+            (r) => r.success && r.kind !== 'video',
+        ).length;
+        const uploadedVideos = results.filter(
+            (r) => r.success && r.kind === 'video',
+        ).length;
+
+        if (reservedByHook && afterProcessFiles && !afterHookRan) {
+            afterHookRan = true;
+            await afterProcessFiles({
+                files,
+                results,
+                uploadedCount,
+                failedCount,
+                aborted: Boolean(uploadSignal?.aborted),
+            });
+        }
+
         if (uploadSignal?.aborted || res.writableEnded) {
             return;
         }
 
-        const uploadedCount = results.filter((r) => r.success).length;
         const allFilesRejected = uploadedCount === 0 && results.length > 0;
         recordAction(
             req,
@@ -4737,19 +5594,45 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
                 ...(allFilesRejected ? { outcome: 'fail' } : {}),
                 meta: {
                     uploaded: uploadedCount,
+                    uploadedPhotos,
+                    uploadedVideos,
                     total: files.length,
-                    failed: results.length - uploadedCount,
+                    failed: failedCount,
                     folder: folderPath,
                 },
             },
         );
 
+        const publicResults = redactInternalKeys
+            ? results.map((item) =>
+                  item.success
+                      ? { index: item.index, success: true, kind: item.kind }
+                      : {
+                            index: item.index,
+                            success: false,
+                            kind: item.kind,
+                            error: item.error,
+                        },
+              )
+            : results;
+
+        if (formatResponse) {
+            return formatResponse({
+                results: publicResults,
+                uploadedCount,
+                failedCount,
+                allFilesRejected,
+                res,
+            });
+        }
+
         if (allFilesRejected) {
             return sendError(res, {
                 httpStatus: 400,
                 status: 'warning',
-                message: results[0]?.error || 'Не удалось загрузить файлы',
-                payload: { files: results },
+                message:
+                    publicResults[0]?.error || 'Не удалось загрузить файлы',
+                payload: { files: publicResults },
             });
         }
 
@@ -4757,11 +5640,11 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
             httpStatus: 200,
             status: 'success',
             message:
-                uploadedCount < results.length
-                    ? `Загружено ${uploadedCount} из ${results.length} файлов`
+                uploadedCount < publicResults.length
+                    ? `Загружено ${uploadedCount} из ${publicResults.length} файлов`
                     : 'Файлы загружены и поставлены в обработку',
             payload: {
-                files: results,
+                files: publicResults,
             },
         });
     } catch (err) {
@@ -4783,6 +5666,17 @@ export async function handleMediaUploadRequest(req, res, options = {}) {
             );
         }
     } finally {
+        if (reservedByHook && afterProcessFiles && !afterHookRan) {
+            afterHookRan = true;
+            const committedCount = results.filter((r) => r.success).length;
+            await afterProcessFiles({
+                files,
+                results,
+                uploadedCount: committedCount,
+                failedCount: Math.max(0, files.length - committedCount),
+                aborted: true,
+            }).catch(() => {});
+        }
         releaseVideoUploadSlot(req);
         await cleanupRequestUploadTemp(req);
     }
@@ -4797,16 +5691,15 @@ router.post(
 );
 
 export function buildNarrowPrefixesForGroupBase(folderPath, groupBase) {
-    const photoRoots = [
-        `${PREVIEW_ROOT}${folderPath}/`,
-        ...SCREEN_DIRS.map((dir) => `${dir}/${folderPath}/`),
+    const nonPreviewPhotoRoots = [
         `${ORIGINAL_ROOT}${folderPath}/`,
+        ...SCREEN_DIRS.map((dir) => `${dir}/${folderPath}/`),
     ];
     const videoRoots = [
         `${ORIGINAL_VIDEO_ROOT}${folderPath}/`,
         ...VIDEO_DIRS.map((dir) => `${dir}/${folderPath}/`),
     ];
-    const prefixes = photoRoots.map((root) => `${root}${groupBase}.`);
+    const prefixes = nonPreviewPhotoRoots.map((root) => `${root}${groupBase}.`);
     const isVideoBase =
         groupBase.startsWith('video_') ||
         Boolean(
@@ -4821,6 +5714,9 @@ export function buildNarrowPrefixesForGroupBase(folderPath, groupBase) {
             }
         }
     }
+    // preview/ строго последним: маркер видимости/удаления переносится только
+    // после всех оригиналов и производных, чтобы сбой не оставлял сирот.
+    prefixes.push(`${PREVIEW_ROOT}${folderPath}/${groupBase}.`);
     return prefixes;
 }
 
@@ -4840,6 +5736,1106 @@ export function resolveMoveUid(variant, jobId) {
     }
     return null;
 }
+
+const CLEAR_LOCATION_PREVIEW_KEY_RE =
+    /^preview\/\d{1,4}\/[A-Za-z]+\/(?:video_)?[A-Za-z0-9_-]+\.webp$/;
+const MAX_BATCH_MEDIA_LOCATION_KEYS = 200;
+const MAX_SAVED_PLACE_NAME_LEN = 80;
+const MAX_SAVED_PLACE_ICON_LEN = 16;
+const INT4_MIN_SAFE = -2147483648;
+const INT4_MAX_SAFE = 2147483647;
+
+function parsePositiveInt32Id(raw) {
+    if (typeof raw === 'number') {
+        return Number.isInteger(raw) && raw >= 1 && raw <= INT4_MAX_SAFE
+            ? raw
+            : null;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!/^\d+$/.test(trimmed)) {
+            return null;
+        }
+        const parsed = Number(trimmed);
+        return Number.isInteger(parsed) &&
+            parsed >= 1 &&
+            parsed <= INT4_MAX_SAFE
+            ? parsed
+            : null;
+    }
+    return null;
+}
+
+function sanitizePlaceText(raw, maxLen) {
+    if (typeof raw !== 'string') {
+        return null;
+    }
+    let cleaned = '';
+    for (let i = 0; i < raw.length; i += 1) {
+        const code = raw.charCodeAt(i);
+        if (code === 0 || isBidiFormatCode(code)) {
+            continue;
+        }
+        if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+            cleaned += ' ';
+        } else {
+            cleaned += raw[i];
+        }
+    }
+    const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+    if (!collapsed) {
+        return '';
+    }
+    if ([...collapsed].length > maxLen) {
+        return null;
+    }
+    return collapsed;
+}
+
+function parseStrictCoordinateNumber(raw) {
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) ? raw : NaN;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            return NaN;
+        }
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? parsed : NaN;
+    }
+    return NaN;
+}
+
+function parseSavedPlaceCoords(rawLat, rawLon) {
+    const lat = parseStrictCoordinateNumber(rawLat);
+    const lon = parseStrictCoordinateNumber(rawLon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return {
+            ok: false,
+            message: 'Укажите корректные координаты (latitude и longitude)',
+        };
+    }
+    const coords = normalizeMediaCoordinates(lat, lon);
+    if (coords.latitude === null || coords.longitude === null) {
+        return {
+            ok: false,
+            message:
+                'Некорректные координаты (широта -90..90, долгота -180..180, кроме 0,0)',
+        };
+    }
+    return {
+        ok: true,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+    };
+}
+
+function parseSavedPlaceRadius(raw, fallback = DEFAULT_PLACE_RADIUS_M) {
+    if (raw === undefined || raw === null || raw === '') {
+        return { ok: true, value: fallback };
+    }
+    if (typeof raw === 'boolean') {
+        return {
+            ok: false,
+            message: `radiusM должен быть целым числом от ${MIN_PLACE_RADIUS_M} до ${MAX_PLACE_RADIUS_M}`,
+        };
+    }
+    const parsed =
+        typeof raw === 'number'
+            ? raw
+            : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+              ? Number(raw.trim())
+              : NaN;
+    if (
+        !Number.isInteger(parsed) ||
+        parsed < MIN_PLACE_RADIUS_M ||
+        parsed > MAX_PLACE_RADIUS_M
+    ) {
+        return {
+            ok: false,
+            message: `radiusM должен быть целым числом от ${MIN_PLACE_RADIUS_M} до ${MAX_PLACE_RADIUS_M}`,
+        };
+    }
+    return { ok: true, value: parsed };
+}
+
+function parseSavedPlaceIcon(raw) {
+    if (raw === undefined) {
+        return { ok: true, value: undefined };
+    }
+    if (raw === null || raw === '') {
+        return { ok: true, value: null };
+    }
+    if (typeof raw !== 'string') {
+        return { ok: false, message: 'icon должен быть строкой' };
+    }
+    const cleaned = sanitizePlaceText(raw, MAX_SAVED_PLACE_ICON_LEN);
+    if (cleaned === null) {
+        return {
+            ok: false,
+            message: `icon не может быть длиннее ${MAX_SAVED_PLACE_ICON_LEN} символов`,
+        };
+    }
+    return { ok: true, value: cleaned || null };
+}
+
+function parseSavedPlaceSortOrder(raw) {
+    if (raw === undefined) {
+        return { ok: true, value: undefined };
+    }
+    if (typeof raw === 'boolean' || raw === null || raw === '') {
+        return { ok: false, message: 'sortOrder должен быть целым числом' };
+    }
+    const parsed =
+        typeof raw === 'number'
+            ? raw
+            : typeof raw === 'string' && /^-?\d+$/.test(raw.trim())
+              ? Number(raw.trim())
+              : NaN;
+    if (
+        !Number.isInteger(parsed) ||
+        parsed < INT4_MIN_SAFE ||
+        parsed > INT4_MAX_SAFE
+    ) {
+        return { ok: false, message: 'sortOrder должен быть целым числом' };
+    }
+    return { ok: true, value: parsed };
+}
+
+function serializeSavedPlace(place) {
+    return {
+        id: Number(place.id),
+        name: place.name,
+        latitude: place.latitude,
+        longitude: place.longitude,
+        radiusM: Number(place.radiusM) || DEFAULT_PLACE_RADIUS_M,
+        icon: place.icon ?? null,
+        sortOrder: Number(place.sortOrder) || 0,
+        createdAt: place.createdAt ?? null,
+        updatedAt: place.updatedAt ?? null,
+    };
+}
+
+export async function createSavedPlaceRequest({
+    body = {},
+    user = null,
+    deps = {},
+}) {
+    const createPlace = deps.createSavedPlace || createSavedPlace;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректное тело запроса',
+        };
+    }
+
+    const name = sanitizePlaceText(body.name, MAX_SAVED_PLACE_NAME_LEN);
+    if (!name) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: `Название места обязательно (1..${MAX_SAVED_PLACE_NAME_LEN} символов)`,
+        };
+    }
+
+    const coordsRes = parseSavedPlaceCoords(body.latitude, body.longitude);
+    if (!coordsRes.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: coordsRes.message,
+        };
+    }
+
+    const radiusRes = parseSavedPlaceRadius(
+        body.radiusM,
+        DEFAULT_PLACE_RADIUS_M,
+    );
+    if (!radiusRes.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: radiusRes.message,
+        };
+    }
+
+    const iconRes = parseSavedPlaceIcon(body.icon);
+    if (!iconRes.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: iconRes.message,
+        };
+    }
+
+    const sortRes = parseSavedPlaceSortOrder(body.sortOrder);
+    if (!sortRes.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: sortRes.message,
+        };
+    }
+
+    try {
+        const place = await createPlace({
+            name,
+            latitude: coordsRes.latitude,
+            longitude: coordsRes.longitude,
+            radiusM: radiusRes.value,
+            icon: iconRes.value ?? null,
+            ...(sortRes.value !== undefined
+                ? { sortOrder: sortRes.value }
+                : {}),
+            createdBy: user?.id ?? null,
+        });
+        return {
+            ok: true,
+            httpStatus: 201,
+            place: serializeSavedPlace(place),
+        };
+    } catch (err) {
+        const status = err?.status || err?.httpStatus;
+        if (status === 409 || err?.code === '23505') {
+            return {
+                ok: false,
+                httpStatus: 409,
+                status: 'warning',
+                ...(err?.code !== '23505'
+                    ? { code: 'PLACES_LIMIT_REACHED' }
+                    : {}),
+                message: resolveValidationMessage(
+                    err,
+                    'Достигнут лимит сохранённых мест',
+                ),
+            };
+        }
+        if (status === 400 || isValidationError(err)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: resolveValidationMessage(
+                    err,
+                    'Некорректные данные сохранённого места',
+                ),
+            };
+        }
+        throw err;
+    }
+}
+
+export async function updateSavedPlaceRequest({ rawId, body = {}, deps = {} }) {
+    const updatePlace = deps.updateSavedPlace || updateSavedPlace;
+    const id = parsePositiveInt32Id(rawId);
+    if (!id) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный id сохранённого места',
+        };
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректное тело запроса',
+        };
+    }
+
+    const patch = {};
+    if (body.name !== undefined) {
+        const name = sanitizePlaceText(body.name, MAX_SAVED_PLACE_NAME_LEN);
+        if (!name) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: `Название места должно быть от 1 до ${MAX_SAVED_PLACE_NAME_LEN} символов`,
+            };
+        }
+        patch.name = name;
+    }
+
+    if (body.latitude !== undefined || body.longitude !== undefined) {
+        if (body.latitude === undefined || body.longitude === undefined) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Укажите обе координаты (latitude и longitude)',
+            };
+        }
+        const coordsRes = parseSavedPlaceCoords(body.latitude, body.longitude);
+        if (!coordsRes.ok) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: coordsRes.message,
+            };
+        }
+        patch.latitude = coordsRes.latitude;
+        patch.longitude = coordsRes.longitude;
+    }
+
+    if (body.radiusM !== undefined) {
+        const radiusRes = parseSavedPlaceRadius(body.radiusM, null);
+        if (!radiusRes.ok || radiusRes.value === null) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    radiusRes.message ||
+                    `radiusM должен быть целым числом от ${MIN_PLACE_RADIUS_M} до ${MAX_PLACE_RADIUS_M}`,
+            };
+        }
+        patch.radiusM = radiusRes.value;
+    }
+
+    if (body.icon !== undefined) {
+        const iconRes = parseSavedPlaceIcon(body.icon);
+        if (!iconRes.ok) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: iconRes.message,
+            };
+        }
+        patch.icon = iconRes.value;
+    }
+
+    if (body.sortOrder !== undefined) {
+        const sortRes = parseSavedPlaceSortOrder(body.sortOrder);
+        if (!sortRes.ok) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: sortRes.message,
+            };
+        }
+        patch.sortOrder = sortRes.value;
+    }
+
+    if (Object.keys(patch).length === 0) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Не указаны поля для обновления',
+        };
+    }
+
+    try {
+        const updated = await updatePlace(id, patch);
+        if (!updated) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                message: 'Сохранённое место не найдено',
+            };
+        }
+        return {
+            ok: true,
+            httpStatus: 200,
+            place: serializeSavedPlace(updated),
+        };
+    } catch (err) {
+        const status = err?.status || err?.httpStatus;
+        if (status === 409 || err?.code === '23505') {
+            return {
+                ok: false,
+                httpStatus: 409,
+                status: 'warning',
+                message: resolveValidationMessage(
+                    err,
+                    'Конфликт обновления сохранённого места',
+                ),
+            };
+        }
+        if (status === 400 || isValidationError(err)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: resolveValidationMessage(
+                    err,
+                    'Некорректные данные сохранённого места',
+                ),
+            };
+        }
+        throw err;
+    }
+}
+
+export async function deleteSavedPlaceRequest({ rawId, deps = {} }) {
+    const removePlace = deps.deleteSavedPlace || deleteSavedPlace;
+    const id = parsePositiveInt32Id(rawId);
+    if (!id) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный id сохранённого места',
+        };
+    }
+    const deleted = await removePlace(id);
+    if (!deleted) {
+        return {
+            ok: false,
+            httpStatus: 404,
+            status: 'warning',
+            message: 'Сохранённое место не найдено',
+        };
+    }
+    return {
+        ok: true,
+        httpStatus: 200,
+        deletedId: id,
+    };
+}
+
+export async function batchSetMediaLocationRequest({ body = {}, deps = {} }) {
+    const getCard = deps.getCardByPath || getCardByPath;
+    const getPlace = deps.getSavedPlaceById || getSavedPlaceById;
+    const loadPreviews = deps.getFolderPreviews || getFolderPreviews;
+    const batchSetLocation =
+        deps.batchSetMediaLocation || batchSetMediaLocation;
+    const loadGeoCount = deps.getGeoCountForFolder || getGeoCountForFolder;
+    const getBusyFolders =
+        deps.getFoldersWithActiveJobs ||
+        (deps.batchSetMediaLocation || deps.getFolderPreviews
+            ? null
+            : getFoldersWithActiveJobs);
+
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректное тело запроса',
+        };
+    }
+
+    const parsedFolder = parseCardPath(body.folderPath ?? body.path ?? '');
+    if (!parsedFolder) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message:
+                'Некорректный folderPath. Используйте формат "year/category"',
+        };
+    }
+    const folderPath = parsedFolder.path;
+
+    if (
+        !Array.isArray(body.keys) ||
+        body.keys.length === 0 ||
+        body.keys.length > MAX_BATCH_MEDIA_LOCATION_KEYS
+    ) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: `Передайте от 1 до ${MAX_BATCH_MEDIA_LOCATION_KEYS} ключей в поле keys`,
+        };
+    }
+
+    const uniqueKeys = [];
+    const seenKeys = new Set();
+    for (const rawKey of body.keys) {
+        if (typeof rawKey !== 'string' || !rawKey.trim()) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный preview key',
+            };
+        }
+        const trimmed = rawKey.trim();
+        if (hasUnsafeKeyChars(trimmed)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный preview key',
+            };
+        }
+        const key = sanitizeS3Key(trimmed);
+        if (!CLEAR_LOCATION_PREVIEW_KEY_RE.test(key)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный preview key',
+            };
+        }
+        const parts = key.slice(PREVIEW_ROOT.length).split('/');
+        const keyFolder = parseCardPath(`${parts[0]}/${parts[1]}`);
+        if (!keyFolder || keyFolder.path !== folderPath) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Все ключи должны относиться к указанному альбому',
+            };
+        }
+        const base = stripExt(parts[2]);
+        if (!base || base.startsWith('delete_') || parseSoftDeleteBase(base)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Нельзя изменить геолокацию удалённого файла',
+            };
+        }
+        const normalizedKey = `${PREVIEW_ROOT}${folderPath}/${parts[2]}`;
+        if (!seenKeys.has(normalizedKey)) {
+            seenKeys.add(normalizedKey);
+            uniqueKeys.push(normalizedKey);
+        }
+    }
+
+    const hasPlaceId =
+        body.placeId !== undefined &&
+        body.placeId !== null &&
+        String(body.placeId).trim() !== '';
+
+    let targetLat = null;
+    let targetLon = null;
+    let cleared = false;
+    let resolvedPlaceId = null;
+
+    if (hasPlaceId) {
+        const placeId = parsePositiveInt32Id(body.placeId);
+        if (!placeId) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный placeId',
+            };
+        }
+        const activeCard = await getCard(folderPath);
+        if (!activeCard) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                code: 'ALBUM_NOT_FOUND',
+                message: 'Альбом не найден',
+            };
+        }
+        const place = await getPlace(placeId);
+        if (!place) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                message: 'Сохранённое место не найдено',
+            };
+        }
+        const coords = normalizeMediaCoordinates(
+            place.latitude,
+            place.longitude,
+        );
+        if (coords.latitude === null || coords.longitude === null) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'У выбранного места некорректные координаты',
+            };
+        }
+        targetLat = coords.latitude;
+        targetLon = coords.longitude;
+        cleared = false;
+        resolvedPlaceId = placeId;
+    } else if (body.latitude === null && body.longitude === null) {
+        const activeCard = await getCard(folderPath);
+        if (!activeCard) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                code: 'ALBUM_NOT_FOUND',
+                message: 'Альбом не найден',
+            };
+        }
+        targetLat = null;
+        targetLon = null;
+        cleared = true;
+    } else if (body.latitude === undefined && body.longitude === undefined) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message:
+                'Укажите координаты (latitude и longitude), placeId или null для очистки',
+        };
+    } else {
+        const coordsRes = parseSavedPlaceCoords(body.latitude, body.longitude);
+        if (!coordsRes.ok) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: coordsRes.message,
+            };
+        }
+        const activeCard = await getCard(folderPath);
+        if (!activeCard) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                code: 'ALBUM_NOT_FOUND',
+                message: 'Альбом не найден',
+            };
+        }
+        targetLat = coordsRes.latitude;
+        targetLon = coordsRes.longitude;
+        cleared = false;
+    }
+
+    if (typeof getBusyFolders === 'function') {
+        const busyFolders = await getBusyFolders(KEY_MUTATING_JOB_TYPES);
+        if (busyFolders && busyFolders.has(folderPath.toLowerCase())) {
+            return {
+                ok: false,
+                httpStatus: 409,
+                status: 'warning',
+                code: 'FOLDER_BUSY',
+                message:
+                    'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+            };
+        }
+    }
+
+    const previewItems = await Promise.resolve(loadPreviews(folderPath));
+    const activeEtagByKey = new Map();
+    if (Array.isArray(previewItems)) {
+        for (const item of previewItems) {
+            const k = sanitizeS3Key(item?.key || item?.Key);
+            if (!k || !k.startsWith(`${PREVIEW_ROOT}${folderPath}/`)) {
+                continue;
+            }
+            const itemBase = parsePreviewBaseFromKey(k, folderPath);
+            if (
+                !itemBase ||
+                itemBase.startsWith('delete_') ||
+                parseSoftDeleteBase(itemBase)
+            ) {
+                continue;
+            }
+            activeEtagByKey.set(k, normalizeEtag(item?.etag || item?.ETag));
+        }
+    }
+
+    const entries = [];
+    for (const previewKey of uniqueKeys) {
+        if (!activeEtagByKey.has(previewKey)) {
+            continue;
+        }
+        entries.push({
+            previewKey,
+            etag: activeEtagByKey.get(previewKey) || null,
+        });
+    }
+
+    if (entries.length === 0) {
+        return {
+            ok: false,
+            httpStatus: 404,
+            status: 'warning',
+            message: 'Выбранные файлы не найдены в альбоме',
+        };
+    }
+
+    const batchResult = await batchSetLocation({
+        folderPath,
+        entries,
+        latitude: targetLat,
+        longitude: targetLon,
+    });
+    const updatedCount = Math.max(
+        0,
+        Number(batchResult?.updatedCount ?? entries.length) || 0,
+    );
+    const geoCountRaw = await Promise.resolve(loadGeoCount(folderPath)).catch(
+        () => 0,
+    );
+    const geoCount = Math.max(0, Number(geoCountRaw) || 0);
+
+    return {
+        ok: true,
+        httpStatus: 200,
+        folderPath,
+        updatedCount,
+        cleared,
+        latitude: targetLat,
+        longitude: targetLon,
+        geoCount,
+        placeId: resolvedPlaceId,
+    };
+}
+
+export async function clearMediaLocationRequest({ rawKey, deps = {} }) {
+    if (typeof rawKey !== 'string' || !rawKey.trim()) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный preview key',
+        };
+    }
+    const trimmed = rawKey.trim();
+    if (hasUnsafeKeyChars(trimmed)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный preview key',
+        };
+    }
+    const key = sanitizeS3Key(trimmed);
+    if (!CLEAR_LOCATION_PREVIEW_KEY_RE.test(key)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный preview key',
+        };
+    }
+
+    const parts = key.slice(PREVIEW_ROOT.length).split('/');
+    const parsedFolder = parseCardPath(`${parts[0]}/${parts[1]}`);
+    if (!parsedFolder) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный preview key',
+        };
+    }
+    const normalizedKey = `${PREVIEW_ROOT}${parsedFolder.path}/${parts[2]}`;
+    const base = stripExt(parts[2]);
+    if (!base || base.startsWith('delete_') || parseSoftDeleteBase(base)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Нельзя изменить геолокацию удалённого файла',
+        };
+    }
+
+    let etag = normalizeEtag(deps.etag);
+    const getBusyFolders =
+        deps.getFoldersWithActiveJobs ||
+        (deps.clearMediaLocation || deps.getFolderPreviews
+            ? null
+            : getFoldersWithActiveJobs);
+    if (typeof getBusyFolders === 'function') {
+        const busyFolders = await getBusyFolders(KEY_MUTATING_JOB_TYPES);
+        if (busyFolders && busyFolders.has(parsedFolder.path.toLowerCase())) {
+            return {
+                ok: false,
+                httpStatus: 409,
+                status: 'warning',
+                code: 'FOLDER_BUSY',
+                message:
+                    'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+            };
+        }
+    }
+    const loadPreviews =
+        deps.getFolderPreviews ||
+        (deps.clearMediaLocation ? null : getFolderPreviews);
+    if (loadPreviews) {
+        const previews = await Promise.resolve(loadPreviews(parsedFolder.path));
+        const matched = Array.isArray(previews)
+            ? previews.find((item) => {
+                  const k = sanitizeS3Key(item?.key || item?.Key);
+                  if (k !== normalizedKey) {
+                      return false;
+                  }
+                  const itemBase = parsePreviewBaseFromKey(
+                      k,
+                      parsedFolder.path,
+                  );
+                  return Boolean(
+                      itemBase &&
+                          !itemBase.startsWith('delete_') &&
+                          !parseSoftDeleteBase(itemBase),
+                  );
+              })
+            : null;
+        if (!matched) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                message: 'Файл не найден',
+            };
+        }
+        if (!etag) {
+            etag = normalizeEtag(matched?.etag || matched?.ETag);
+        }
+    }
+
+    const clearFn = deps.clearMediaLocation || clearMediaLocation;
+    await clearFn(normalizedKey, {
+        folderPath: parsedFolder.path,
+        etag,
+    });
+    return {
+        ok: true,
+        httpStatus: 200,
+        key: normalizedKey,
+        folderPath: parsedFolder.path,
+    };
+}
+
+function registerPlacesAndLocationRoutes(targetRouter, deps = {}) {
+    const recordAction = deps.logAction || logAction;
+
+    // POST /api/gallery/places — создать сохранённое место (editor/admin + CSRF)
+    targetRouter.post('/places', requireEditorOrAdmin, async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const result = await createSavedPlaceRequest({
+                body: req.body || {},
+                user: req.session?.user || null,
+                deps,
+            });
+            if (!result.ok) {
+                return sendError(res, {
+                    httpStatus: result.httpStatus,
+                    status: result.status,
+                    message: result.message,
+                    payload: buildResultErrorPayload(result),
+                });
+            }
+            recordAction(
+                req,
+                'Создано сохранённое место',
+                `${result.place.name} (#${result.place.id})`,
+                {
+                    category: 'admin',
+                    meta: { placeId: result.place.id },
+                },
+            );
+            return sendSuccess(res, {
+                httpStatus: 201,
+                status: 'success',
+                message: 'Место сохранено',
+                payload: { place: result.place },
+            });
+        } catch (err) {
+            logRedactedError('create saved place error:', err);
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось сохранить место',
+            });
+        }
+    });
+
+    // PUT /api/gallery/places/:id — обновить сохранённое место (editor/admin + CSRF)
+    targetRouter.put('/places/:id', requireEditorOrAdmin, async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const result = await updateSavedPlaceRequest({
+                rawId: req.params.id,
+                body: req.body || {},
+                deps,
+            });
+            if (!result.ok) {
+                return sendError(res, {
+                    httpStatus: result.httpStatus,
+                    status: result.status,
+                    message: result.message,
+                });
+            }
+            recordAction(
+                req,
+                'Обновлено сохранённое место',
+                `${result.place.name} (#${result.place.id})`,
+                {
+                    category: 'admin',
+                    meta: { placeId: result.place.id },
+                },
+            );
+            return sendSuccess(res, {
+                httpStatus: 200,
+                status: 'success',
+                message: 'Место обновлено',
+                payload: { place: result.place },
+            });
+        } catch (err) {
+            logRedactedError('update saved place error:', err);
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось обновить место',
+            });
+        }
+    });
+
+    // DELETE /api/gallery/places/:id — удалить сохранённое место (editor/admin + CSRF)
+    targetRouter.delete(
+        '/places/:id',
+        requireEditorOrAdmin,
+        async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            try {
+                const result = await deleteSavedPlaceRequest({
+                    rawId: req.params.id,
+                    deps,
+                });
+                if (!result.ok) {
+                    return sendError(res, {
+                        httpStatus: result.httpStatus,
+                        status: result.status,
+                        message: result.message,
+                    });
+                }
+                recordAction(
+                    req,
+                    'Удалено сохранённое место',
+                    `#${result.deletedId}`,
+                    {
+                        category: 'admin',
+                        meta: { placeId: result.deletedId },
+                    },
+                );
+                return sendSuccess(res, {
+                    httpStatus: 200,
+                    status: 'success',
+                    message: 'Место удалено',
+                    payload: { deletedId: result.deletedId },
+                });
+            } catch (err) {
+                logRedactedError('delete saved place error:', err);
+                return sendError(res, {
+                    httpStatus: 500,
+                    message: 'Не удалось удалить место',
+                });
+            }
+        },
+    );
+
+    // POST /api/gallery/media-location/batch — пакетная установка/очистка GPS (editor/admin + CSRF)
+    targetRouter.post(
+        '/media-location/batch',
+        requireEditorOrAdmin,
+        async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            try {
+                const result = await batchSetMediaLocationRequest({
+                    body: req.body || {},
+                    deps,
+                });
+                if (!result.ok) {
+                    return sendError(res, {
+                        httpStatus: result.httpStatus,
+                        status: result.status,
+                        message: result.message,
+                        payload: buildResultErrorPayload(result),
+                    });
+                }
+                recordAction(
+                    req,
+                    result.cleared
+                        ? 'Удалена геолокация медиа (пакетно)'
+                        : 'Обновлена геолокация медиа (пакетно)',
+                    `${result.folderPath} (count=${result.updatedCount})`,
+                    {
+                        category: 'admin',
+                        meta: {
+                            folder: result.folderPath,
+                            updatedCount: result.updatedCount,
+                            cleared: result.cleared,
+                            ...(result.placeId
+                                ? { placeId: result.placeId }
+                                : {}),
+                        },
+                    },
+                );
+                return sendSuccess(res, {
+                    message: result.cleared
+                        ? 'Геолокация удалена'
+                        : 'Геолокация обновлена',
+                    payload: {
+                        updatedCount: result.updatedCount,
+                        cleared: result.cleared,
+                        latitude: result.latitude,
+                        longitude: result.longitude,
+                        geoCount: result.geoCount,
+                    },
+                });
+            } catch (err) {
+                logRedactedError('batch media location error:', err);
+                return sendError(res, {
+                    httpStatus: 500,
+                    message: 'Не удалось обновить геолокацию',
+                });
+            }
+        },
+    );
+
+    // POST /api/gallery/media-location/clear — удалить GPS-координаты конкретного медиафайла с карты
+    targetRouter.post(
+        '/media-location/clear',
+        requireEditorOrAdmin,
+        async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            try {
+                const result = await clearMediaLocationRequest({
+                    rawKey: req.body?.key,
+                    deps,
+                });
+                if (!result.ok) {
+                    return sendError(res, {
+                        httpStatus: result.httpStatus,
+                        status: result.status,
+                        message: result.message,
+                        payload: buildResultErrorPayload(result),
+                    });
+                }
+                recordAction(req, 'Удалена геолокация медиа', result.key, {
+                    category: 'admin',
+                    meta: { key: result.key, folder: result.folderPath },
+                });
+                return sendSuccess(res, {
+                    message: 'Геолокация удалена',
+                    payload: { ok: true, key: result.key },
+                });
+            } catch (err) {
+                logRedactedError('clear media location error:', err);
+                return sendError(res, {
+                    httpStatus: 500,
+                    message: 'Не удалось удалить геолокацию',
+                });
+            }
+        },
+    );
+}
+
+registerPlacesAndLocationRoutes(router);
 
 router.post('/media-soft-delete', async (req, res) => {
     try {
@@ -4916,6 +6912,7 @@ router.post('/media-soft-delete', async (req, res) => {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Альбом не найден',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
 
@@ -4928,6 +6925,7 @@ router.post('/media-soft-delete', async (req, res) => {
                 status: 'warning',
                 message:
                     'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+                payload: { code: 'FOLDER_BUSY' },
             });
         }
 
@@ -5154,6 +7152,7 @@ router.post('/media-soft-delete', async (req, res) => {
                 status: 'warning',
                 message:
                     'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+                payload: { code: 'FOLDER_BUSY' },
             });
         }
 
@@ -5516,6 +7515,7 @@ export async function enqueueGalleryReorderPlan({
                 ok: false,
                 httpStatus: 409,
                 status: 'warning',
+                code: 'FOLDER_BUSY',
                 message:
                     'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
             };
@@ -5597,6 +7597,7 @@ router.post('/reorder', async (req, res) => {
                 httpStatus: 404,
                 status: 'warning',
                 message: 'Альбом не найден',
+                payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
 
@@ -5609,6 +7610,7 @@ router.post('/reorder', async (req, res) => {
                 status: 'warning',
                 message:
                     'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+                payload: { code: 'FOLDER_BUSY' },
             });
         }
 
@@ -5672,6 +7674,7 @@ router.post('/reorder', async (req, res) => {
                 httpStatus: plan.httpStatus,
                 status: plan.status,
                 message: plan.message,
+                payload: buildResultErrorPayload(plan),
             });
         }
 
@@ -5805,6 +7808,7 @@ router.get('/reorder-status', async (req, res) => {
 export async function enqueueReconcileJob({
     rawPrefix,
     rawLimit = 0,
+    forceMetadataScan = false,
     deps = {},
 }) {
     const getCard = deps.getCardByPath || getCardByPath;
@@ -5813,7 +7817,10 @@ export async function enqueueReconcileJob({
         deps.publishReconcileJobSingleFlight || publishReconcileJobSingleFlight;
     const putS3 = deps.uploadToS3 || uploadToS3;
     const delS3 = deps.deleteFromS3 || deleteFromS3;
+    const writeProgress =
+        deps.setJobProgress || (deps.uploadToS3 ? null : setJobProgress);
 
+    const normalizedForceMetadataScan = Boolean(forceMetadataScan);
     const limitNum = Number(rawLimit ?? 0);
     const limit =
         Number.isFinite(limitNum) && limitNum > 0
@@ -5838,6 +7845,7 @@ export async function enqueueReconcileJob({
             ok: false,
             httpStatus: 404,
             status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
             message: 'Карточка для указанного пути не найдена',
         };
     }
@@ -5849,6 +7857,7 @@ export async function enqueueReconcileJob({
             ok: false,
             httpStatus: 409,
             status: 'warning',
+            code: 'FOLDER_BUSY',
             message: `Восстановление уже выполняется (${activeFolder}). Дождитесь завершения.`,
         };
     }
@@ -5856,17 +7865,23 @@ export async function enqueueReconcileJob({
     const jobId = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
     const queuedAt = new Date().toISOString();
     const statusKey = `processing/reconcile/${prefix}/${jobId}.json`;
+    const initialStatus = {
+        status: 'queued',
+        phase: 'queued',
+        forceMetadataScan: normalizedForceMetadataScan,
+        startedAt: queuedAt,
+    };
 
     await putS3(
-        Buffer.from(
-            JSON.stringify({
-                status: 'queued',
-                startedAt: queuedAt,
-            }),
-        ),
+        Buffer.from(JSON.stringify(initialStatus)),
         statusKey,
         'application/json',
     );
+    if (writeProgress) {
+        await Promise.resolve(writeProgress(statusKey, initialStatus)).catch(
+            () => {},
+        );
+    }
 
     let publishRes;
     try {
@@ -5877,6 +7892,7 @@ export async function enqueueReconcileJob({
             limit,
             statusKey,
             queuedAt,
+            forceMetadataScan: normalizedForceMetadataScan,
         });
     } catch (err) {
         await delS3(statusKey).catch(() => {});
@@ -5890,6 +7906,7 @@ export async function enqueueReconcileJob({
             ok: false,
             httpStatus: 409,
             status: 'warning',
+            code: 'FOLDER_BUSY',
             message: `Восстановление уже выполняется (${activeFolder}). Дождитесь завершения.`,
         };
     }
@@ -5899,7 +7916,11 @@ export async function enqueueReconcileJob({
         httpStatus: 202,
         status: 'accepted',
         message: 'Задача на восстановление принята',
-        payload: { statusKey, jobId },
+        payload: {
+            statusKey,
+            jobId,
+            forceMetadataScan: normalizedForceMetadataScan,
+        },
     };
 }
 
@@ -5934,6 +7955,7 @@ export async function computeServerHealth(deps = {}) {
 
     let activeJobs = 0;
     let queuedJobs = 0;
+    let oldestQueuedSec = 0;
     try {
         const { rows } = await queryFn(
             `SELECT
@@ -5944,16 +7966,37 @@ export async function computeServerHealth(deps = {}) {
                  count(*) FILTER (
                      WHERE locked_at IS NULL
                         OR locked_at < CURRENT_TIMESTAMP - make_interval(secs => $1)
-                 )::int AS queued_jobs
+                 )::int AS queued_jobs,
+                 COALESCE(
+                     FLOOR(
+                         EXTRACT(
+                             EPOCH FROM (
+                                 CURRENT_TIMESTAMP - MIN(created_at) FILTER (
+                                     WHERE COALESCE(payload->>'internalSweep', 'false') <> 'true'
+                                       AND (
+                                           locked_at IS NULL
+                                           OR locked_at < CURRENT_TIMESTAMP - make_interval(secs => $1)
+                                       )
+                                 )
+                             )
+                         )
+                     ),
+                     0
+                 )::int AS oldest_queued_sec
              FROM public.jobs`,
             [JOB_LOCK_TIMEOUT_MS / 1000],
         );
         activeJobs = Number(rows?.[0]?.active_jobs) || 0;
         queuedJobs = Number(rows?.[0]?.queued_jobs) || 0;
+        oldestQueuedSec = Math.max(
+            0,
+            Number(rows?.[0]?.oldest_queued_sec) || 0,
+        );
     } catch (err) {
         if (err?.code !== '42P01') {
             activeJobs = 0;
             queuedJobs = 0;
+            oldestQueuedSec = 0;
         }
     }
 
@@ -5976,6 +8019,7 @@ export async function computeServerHealth(deps = {}) {
         status,
         activeJobs,
         queuedJobs,
+        oldestQueuedSec,
         activeVideoUploads: totalActiveVideoUploads,
         maxConcurrentVideoUploads: maxVideoUploads,
         freeDiskGb,
@@ -6053,6 +8097,7 @@ export async function checkFolderDuplicates({
                 ok: false,
                 httpStatus: 404,
                 status: 'warning',
+                code: 'ALBUM_NOT_FOUND',
                 message: 'Альбом не найден',
             };
         }
@@ -6109,6 +8154,7 @@ router.post('/check-duplicates', async (req, res) => {
                 httpStatus: result.httpStatus,
                 status: result.status,
                 message: result.message,
+                payload: buildResultErrorPayload(result),
             });
         }
         return sendSuccess(res, {
@@ -6183,6 +8229,7 @@ export async function setAlbumCover({ rawPath, rawPreviewKey, deps = {} }) {
             ok: false,
             httpStatus: 404,
             status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
             message: 'Альбом не найден',
         };
     }
@@ -6228,6 +8275,7 @@ router.post('/set-cover', async (req, res) => {
                 httpStatus: result.httpStatus,
                 status: result.status,
                 message: result.message,
+                payload: buildResultErrorPayload(result),
             });
         }
 
@@ -6341,6 +8389,7 @@ export async function sortFolderByDate({
             ok: false,
             httpStatus: 404,
             status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
             message: 'Альбом не найден',
         };
     }
@@ -6351,6 +8400,7 @@ export async function sortFolderByDate({
             ok: false,
             httpStatus: 409,
             status: 'warning',
+            code: 'FOLDER_BUSY',
             message:
                 'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
         };
@@ -6433,6 +8483,7 @@ router.post('/sort-by-date', async (req, res) => {
                 httpStatus: result.httpStatus,
                 status: result.status,
                 message: result.message,
+                payload: buildResultErrorPayload(result),
             });
         }
 
@@ -6596,6 +8647,7 @@ export async function enqueueBatchSoftDelete({
             ok: false,
             httpStatus: 404,
             status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
             message: 'Альбом не найден',
         };
     }
@@ -6606,17 +8658,18 @@ export async function enqueueBatchSoftDelete({
             ok: false,
             httpStatus: 409,
             status: 'warning',
+            code: 'FOLDER_BUSY',
             message:
                 'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
         };
     }
 
     const prefixes = [
-        `${PREVIEW_ROOT}${folderPath}/`,
-        ...SCREEN_DIRS.map((dir) => `${dir}/${folderPath}/`),
         `${ORIGINAL_ROOT}${folderPath}/`,
         `${ORIGINAL_VIDEO_ROOT}${folderPath}/`,
         ...VIDEO_DIRS.map((dir) => `${dir}/${folderPath}/`),
+        ...SCREEN_DIRS.map((dir) => `${dir}/${folderPath}/`),
+        `${PREVIEW_ROOT}${folderPath}/`,
     ];
 
     const listed = await Promise.all(
@@ -6821,6 +8874,7 @@ export async function enqueueBatchSoftDelete({
             ok: false,
             httpStatus: 409,
             status: 'warning',
+            code: 'FOLDER_BUSY',
             message:
                 'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
         };
@@ -6855,6 +8909,7 @@ router.post('/batch-soft-delete', async (req, res) => {
                 httpStatus: result.httpStatus,
                 status: result.status,
                 message: result.message,
+                payload: buildResultErrorPayload(result),
             });
         }
 
@@ -6916,96 +8971,157 @@ router.get('/shares', async (req, res) => {
     }
 });
 
+export async function createShareLinkRequest({
+    body = {},
+    user = null,
+    deps = {},
+}) {
+    const getCard = deps.getCardByPath || getCardByPath;
+    const createLink = deps.createShareLink || createShareLink;
+
+    const parsedFolder = parseCardPath(body.path);
+    if (!parsedFolder) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный path. Используйте формат "year/category"',
+        };
+    }
+
+    const rawTtl = body.ttlHours;
+    const ttlHours =
+        typeof rawTtl === 'number'
+            ? rawTtl
+            : typeof rawTtl === 'string' && /^\d+$/.test(rawTtl.trim())
+              ? Number(rawTtl.trim())
+              : NaN;
+    if (
+        !Number.isInteger(ttlHours) ||
+        ttlHours < SHARE_MIN_TTL_HOURS ||
+        ttlHours > SHARE_MAX_TTL_HOURS
+    ) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: `ttlHours должен быть целым числом от ${SHARE_MIN_TTL_HOURS} до ${SHARE_MAX_TTL_HOURS}`,
+        };
+    }
+
+    if (
+        body.allowDownload !== undefined &&
+        typeof body.allowDownload !== 'boolean'
+    ) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'allowDownload должен быть true или false',
+        };
+    }
+
+    if (
+        body.label !== undefined &&
+        body.label !== null &&
+        typeof body.label !== 'string'
+    ) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'label должен быть строкой',
+        };
+    }
+
+    const selectedResult = normalizeSelectedItems(
+        body.selectedItems,
+        parsedFolder.path,
+    );
+    if (!selectedResult.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: selectedResult.error,
+        };
+    }
+
+    const maxViewsResult = normalizeMaxViews(body.maxViews);
+    if (!maxViewsResult.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: maxViewsResult.error,
+        };
+    }
+
+    const card = await getCard(parsedFolder.path);
+    if (!card) {
+        return {
+            ok: false,
+            httpStatus: 404,
+            status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
+            message: 'Альбом не найден',
+        };
+    }
+
+    const createdBy = String(user?.username || user?.id || 'unknown');
+    const { share, token } = await createLink({
+        folderPath: parsedFolder.path,
+        createdBy,
+        createdByUserId: user?.id ?? null,
+        ttlHours,
+        label: body.label ?? null,
+        allowDownload: Boolean(body.allowDownload),
+        selectedItems: selectedResult.items,
+        maxViews: maxViewsResult.value,
+    });
+
+    return {
+        ok: true,
+        folderPath: parsedFolder.path,
+        ttlHours,
+        share,
+        token,
+    };
+}
+
 // POST /api/gallery/shares
 router.post('/shares', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-        const body = req.body || {};
-        const parsedFolder = parseCardPath(body.path);
-        if (!parsedFolder) {
-            return sendError(res, {
-                httpStatus: 400,
-                status: 'warning',
-                message:
-                    'Некорректный path. Используйте формат "year/category"',
-            });
-        }
-
-        const rawTtl = body.ttlHours;
-        const ttlHours =
-            typeof rawTtl === 'number'
-                ? rawTtl
-                : typeof rawTtl === 'string' && /^\d+$/.test(rawTtl.trim())
-                  ? Number(rawTtl.trim())
-                  : NaN;
-        if (
-            !Number.isInteger(ttlHours) ||
-            ttlHours < SHARE_MIN_TTL_HOURS ||
-            ttlHours > SHARE_MAX_TTL_HOURS
-        ) {
-            return sendError(res, {
-                httpStatus: 400,
-                status: 'warning',
-                message: `ttlHours должен быть целым числом от ${SHARE_MIN_TTL_HOURS} до ${SHARE_MAX_TTL_HOURS}`,
-            });
-        }
-
-        if (
-            body.allowDownload !== undefined &&
-            typeof body.allowDownload !== 'boolean'
-        ) {
-            return sendError(res, {
-                httpStatus: 400,
-                status: 'warning',
-                message: 'allowDownload должен быть true или false',
-            });
-        }
-
-        if (
-            body.label !== undefined &&
-            body.label !== null &&
-            typeof body.label !== 'string'
-        ) {
-            return sendError(res, {
-                httpStatus: 400,
-                status: 'warning',
-                message: 'label должен быть строкой',
-            });
-        }
-
-        const card = await getCardByPath(parsedFolder.path);
-        if (!card) {
-            return sendError(res, {
-                httpStatus: 404,
-                status: 'warning',
-                message: 'Альбом не найден',
-            });
-        }
-
-        const createdBy = String(
-            req.session?.user?.username || req.session?.user?.id || 'unknown',
-        );
-        const { share, token } = await createShareLink({
-            folderPath: parsedFolder.path,
-            createdBy,
-            createdByUserId: req.session?.user?.id ?? null,
-            ttlHours,
-            label: body.label ?? null,
-            allowDownload: Boolean(body.allowDownload),
+        const result = await createShareLinkRequest({
+            body: req.body || {},
+            user: req.session?.user || null,
         });
+        if (!result.ok) {
+            return sendError(res, {
+                httpStatus: result.httpStatus,
+                status: result.status,
+                message: result.message,
+                payload: buildResultErrorPayload(result),
+            });
+        }
+
+        const { share, token, folderPath, ttlHours } = result;
 
         // Токен НИКОГДА не пишется в журнал или Telegram!
         logAction(
             req,
             'Создана гостевая ссылка',
-            `${parsedFolder.path} (${ttlHours}ч, download=${share.allowDownload})`,
+            `${folderPath} (${ttlHours}ч, download=${share.allowDownload})`,
             {
                 category: 'admin',
                 meta: {
-                    folder: parsedFolder.path,
+                    folder: folderPath,
                     shareId: share.id,
                     ttlHours,
                     allowDownload: share.allowDownload,
+                    selectedCount: share.selectedCount,
+                    maxViews: share.maxViews,
                 },
             },
         );
@@ -7017,11 +9133,17 @@ router.post('/shares', async (req, res) => {
             payload: {
                 share: {
                     id: share.id,
+                    folderPath: share.folderPath,
                     label: share.label,
                     allowDownload: share.allowDownload,
                     expiresAt: share.expiresAt,
-                    createdAt: share.createdAt,
                     viewsCount: share.viewsCount,
+                    maxViews: share.maxViews,
+                    selectedCount: share.selectedCount,
+                    selectedItems: share.selectedItems,
+                    createdBy: share.createdBy,
+                    createdByUserId: share.createdByUserId ?? null,
+                    createdAt: share.createdAt,
                 },
                 token,
                 sharePath: `/share/${token}`,
@@ -7089,24 +9211,50 @@ router.delete('/shares/:id', async (req, res) => {
     }
 });
 
-// POST /api/gallery/reconcile — ставит задачу gallery-reconcile в очередь public.jobs
-// (выполняется последовательно в photo-worker, без гонок с reorder/soft-delete и риска OOM в backend).
-// Строго только для администратора (requireAdmin).
-router.post('/reconcile', requireAdmin, async (req, res) => {
-    try {
-        const result = await enqueueReconcileJob({
-            rawPrefix: req.body?.prefix || req.query.prefix || '',
-            rawLimit: req.body?.limit ?? req.query.limit ?? 0,
-        });
+export function serializeDropLink(drop) {
+    return {
+        id: drop.id,
+        folderPath: drop.folderPath,
+        label: drop.label,
+        maxFiles: drop.maxFiles,
+        uploadedCount: drop.uploadedCount,
+        remainingFiles: drop.remainingFiles,
+        expiresAt: drop.expiresAt,
+        createdBy: drop.createdBy,
+        createdByUserId: drop.createdByUserId ?? null,
+        createdAt: drop.createdAt,
+    };
+}
 
+export async function listDropLinksRequest({ rawPath, deps = {} }) {
+    const listDrops = deps.listDropLinksByFolder || listDropLinksByFolder;
+    const parsedFolder = parseCardPath(rawPath);
+    if (!parsedFolder) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный path. Используйте формат "year/category"',
+        };
+    }
+
+    const rawDrops = await listDrops(parsedFolder.path);
+    const drops = (rawDrops || []).map(serializeDropLink);
+    return {
+        ok: true,
+        folderPath: parsedFolder.path,
+        drops,
+    };
+}
+
+// GET /api/gallery/drops?path=year/category
+router.get('/drops', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const result = await listDropLinksRequest({
+            rawPath: req.query.path,
+        });
         if (!result.ok) {
-            if (result.invalidPrefix) {
-                logAction(
-                    req,
-                    'Prefix required',
-                    '#galleryEdit.js #reconcile #error',
-                );
-            }
             return sendError(res, {
                 httpStatus: result.httpStatus,
                 status: result.status,
@@ -7114,26 +9262,614 @@ router.post('/reconcile', requireAdmin, async (req, res) => {
             });
         }
 
-        sendSuccess(res, {
-            httpStatus: result.httpStatus,
-            status: result.status,
-            message: result.message,
-            payload: result.payload,
+        return sendSuccess(res, {
+            message: 'Ссылки для загрузки получены',
+            payload: { drops: result.drops },
         });
-        logAction(
-            req,
-            'accepted',
-            `${result.payload.statusKey}
-            #galleryEdit.js #reconcile`,
-        );
     } catch (err) {
-        logRedactedError('reconcile route error:', err);
-        if (!res.headersSent) {
-            sendError(res, {
-                httpStatus: 500,
-                message: 'Внутренняя ошибка',
+        logRedactedError('list drops error:', err);
+        return sendError(res, {
+            httpStatus: 500,
+            message: 'Не удалось загрузить ссылки для загрузки',
+        });
+    }
+});
+
+export async function createDropLinkRequest({
+    body = {},
+    user = null,
+    deps = {},
+}) {
+    const getCard = deps.getCardByPath || getCardByPath;
+    const createLink = deps.createDropLink || createDropLink;
+
+    const parsedFolder = parseCardPath(body.path);
+    if (!parsedFolder) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный path. Используйте формат "year/category"',
+        };
+    }
+
+    const rawTtl = body.ttlHours;
+    const ttlHours =
+        typeof rawTtl === 'number'
+            ? rawTtl
+            : typeof rawTtl === 'string' && /^\d+$/.test(rawTtl.trim())
+              ? Number(rawTtl.trim())
+              : NaN;
+    if (
+        !Number.isInteger(ttlHours) ||
+        ttlHours < DROP_MIN_TTL_HOURS ||
+        ttlHours > DROP_MAX_TTL_HOURS
+    ) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: `ttlHours должен быть целым числом от ${DROP_MIN_TTL_HOURS} до ${DROP_MAX_TTL_HOURS}`,
+        };
+    }
+
+    const maxFilesResult = normalizeDropMaxFiles(
+        body.maxFiles ?? DROP_DEFAULT_MAX_FILES,
+    );
+    if (!maxFilesResult.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: maxFilesResult.error,
+        };
+    }
+
+    if (
+        body.label !== undefined &&
+        body.label !== null &&
+        typeof body.label !== 'string'
+    ) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'label должен быть строкой',
+        };
+    }
+
+    const card = await getCard(parsedFolder.path);
+    if (!card) {
+        return {
+            ok: false,
+            httpStatus: 404,
+            status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
+            message: 'Альбом не найден',
+        };
+    }
+
+    const createdBy = String(user?.username || user?.id || 'unknown');
+    const { drop, token } = await createLink({
+        folderPath: parsedFolder.path,
+        createdBy,
+        createdByUserId: user?.id ?? null,
+        ttlHours,
+        maxFiles: maxFilesResult.value,
+        label: body.label ?? null,
+    });
+
+    return {
+        ok: true,
+        folderPath: parsedFolder.path,
+        ttlHours,
+        drop,
+        token,
+    };
+}
+
+// POST /api/gallery/drops
+router.post('/drops', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const result = await createDropLinkRequest({
+            body: req.body || {},
+            user: req.session?.user || null,
+        });
+        if (!result.ok) {
+            return sendError(res, {
+                httpStatus: result.httpStatus,
+                status: result.status,
+                message: result.message,
+                payload: buildResultErrorPayload(result),
             });
         }
+
+        const { drop, token, folderPath, ttlHours } = result;
+
+        // Сырой токен НИКОГДА не пишется в журнал или Telegram!
+        logAction(
+            req,
+            'Создана ссылка для загрузки фото',
+            `${folderPath} (${ttlHours}ч, maxFiles=${drop.maxFiles})`,
+            {
+                category: 'admin',
+                meta: {
+                    folder: folderPath,
+                    dropId: drop.id,
+                    ttlHours,
+                    maxFiles: drop.maxFiles,
+                },
+            },
+        );
+
+        return sendSuccess(res, {
+            httpStatus: 201,
+            status: 'success',
+            message: 'Ссылка для загрузки фото создана',
+            payload: {
+                drop: serializeDropLink(drop),
+                token,
+                dropPath: `/drop/${token}`,
+            },
+        });
+    } catch (err) {
+        logRedactedError('create drop error:', err);
+        return sendError(res, {
+            httpStatus: 500,
+            message: 'Не удалось создать ссылку для загрузки',
+        });
+    }
+});
+
+// DELETE /api/gallery/drops/:id
+router.delete('/drops/:id', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!isValidDropId(id)) {
+            return sendError(res, {
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный id ссылки',
+            });
+        }
+
+        const isAdmin =
+            String(req.session?.user?.role || '')
+                .trim()
+                .toLowerCase() === 'admin';
+        const revoked = await revokeDropLink(
+            id,
+            {},
+            {
+                requesterUserId: req.session?.user?.id ?? null,
+                isAdmin,
+            },
+        );
+        if (!revoked) {
+            return sendError(res, {
+                httpStatus: 404,
+                status: 'warning',
+                message: 'Ссылка для загрузки не найдена',
+            });
+        }
+
+        logAction(
+            req,
+            'Отозвана ссылка для загрузки фото',
+            `${revoked.folderPath} (${revoked.id})`,
+            { category: 'admin', meta: { folder: revoked.folderPath } },
+        );
+
+        return sendSuccess(res, {
+            message: 'Ссылка для загрузки отозвана',
+            payload: { id: revoked.id },
+        });
+    } catch (err) {
+        logRedactedError('revoke drop error:', err);
+        return sendError(res, {
+            httpStatus: 500,
+            message: 'Не удалось отозвать ссылку для загрузки',
+        });
+    }
+});
+
+const ALLOWED_RECONCILE_JOB_FIELDS = [
+    'status',
+    'stage',
+    'phase',
+    'reason',
+    'total',
+    'processed',
+    'created',
+    'succeeded',
+    'failed',
+    'skipped',
+    'errorCount',
+    'scannedOriginals',
+    'videosScanned',
+    'metadataScanned',
+    'metadataUpdated',
+    'gpsBackfilled',
+    'dimensionsBackfilled',
+    'forceMetadataScan',
+    'attempt',
+    'maxAttempts',
+    'queuedAt',
+    'startedAt',
+    'finishedAt',
+    'updatedAt',
+    'at',
+    'message',
+];
+
+const RECONCILE_STATUS_RANK = {
+    queued: 0,
+    running: 1,
+    done: 2,
+    error: 2,
+};
+const RECONCILE_REDIS_RUNNING_FRESH_MS = 15_000;
+
+function parseForceMetadataScanParam(raw) {
+    if (raw === undefined || raw === null || raw === '') {
+        return { ok: true, value: false };
+    }
+    if (typeof raw === 'boolean') {
+        return { ok: true, value: raw };
+    }
+    if (typeof raw === 'string') {
+        const normalized = raw.trim().toLowerCase();
+        if (normalized === 'true' || normalized === '1') {
+            return { ok: true, value: true };
+        }
+        if (normalized === 'false' || normalized === '0') {
+            return { ok: true, value: false };
+        }
+    }
+    return { ok: false, value: false };
+}
+
+export function sanitizeReconcileJobStatus(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return {};
+    }
+    const clean = {};
+    for (const field of ALLOWED_RECONCILE_JOB_FIELDS) {
+        if (raw[field] !== undefined) {
+            const val = raw[field];
+            if (
+                val === null ||
+                typeof val === 'string' ||
+                typeof val === 'number' ||
+                typeof val === 'boolean'
+            ) {
+                clean[field] = val;
+            }
+        }
+    }
+    if (typeof clean.message === 'string') {
+        clean.message = redactSecrets(clean.message)
+            .replace(/[\r\n]/g, ' ')
+            .slice(0, 256);
+    }
+    if (Array.isArray(raw.failedKeys)) {
+        clean.failedKeys = raw.failedKeys
+            .filter((k) => typeof k === 'string' && k.trim())
+            .slice(0, 50)
+            .map((k) =>
+                redactSecrets(k.trim())
+                    .replace(/[\r\n]/g, ' ')
+                    .slice(0, 256),
+            );
+    }
+    const totalNum = Number(clean.total);
+    const processedNum = Number(clean.processed);
+    if (
+        Number.isFinite(totalNum) &&
+        totalNum > 0 &&
+        Number.isFinite(processedNum) &&
+        processedNum >= 0
+    ) {
+        clean.progress = Math.max(
+            0,
+            Math.min(100, Math.round((processedNum / totalNum) * 100)),
+        );
+    } else if (clean.status === 'done') {
+        clean.progress = 100;
+    } else {
+        clean.progress = 0;
+    }
+    if (raw.error) {
+        clean.error = 'Ошибка восстановления превью';
+    }
+    return clean;
+}
+
+export async function fetchReconcileStatus({
+    rawStatusKey,
+    rawFolder,
+    rawJobId,
+    deps = {},
+}) {
+    const getBuffer = deps.getObjectBufferFromS3 || getObjectBufferFromS3;
+    const getProgress =
+        deps.getJobProgress ||
+        (deps.getObjectBufferFromS3 ? async () => null : getJobProgress);
+
+    let candidateKey = String(rawStatusKey || '').trim();
+    if (!candidateKey && rawFolder !== undefined && rawJobId !== undefined) {
+        const parsedFolder = parseCardPath(String(rawFolder || '').trim());
+        const cleanJobId = String(rawJobId || '').trim();
+        if (parsedFolder && /^[A-Za-z0-9_-]+$/.test(cleanJobId)) {
+            candidateKey = `processing/reconcile/${parsedFolder.path}/${cleanJobId}.json`;
+        }
+    }
+
+    if (!isValidReconcileStatusKey(candidateKey)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный statusKey',
+        };
+    }
+    const statusKey = sanitizeS3Key(candidateKey);
+
+    let redisPayload = null;
+    try {
+        const live = await getProgress(statusKey);
+        if (live && typeof live === 'object' && !Array.isArray(live)) {
+            redisPayload = live;
+        }
+    } catch {
+        redisPayload = null;
+    }
+
+    const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
+    const redisStatus = String(redisPayload?.status || '').toLowerCase();
+    const redisRank = RECONCILE_STATUS_RANK[redisStatus] ?? -1;
+    const isRedisTerminal = redisStatus === 'done' || redisStatus === 'error';
+    const redisUpdatedMs = Date.parse(
+        redisPayload?.updatedAt || redisPayload?.at || '',
+    );
+    const isRedisRunningFresh =
+        redisStatus === 'running' &&
+        Number.isFinite(redisUpdatedMs) &&
+        nowMs - redisUpdatedMs < RECONCILE_REDIS_RUNNING_FRESH_MS;
+    if (redisPayload && (isRedisTerminal || isRedisRunningFresh)) {
+        return {
+            ok: true,
+            statusKey,
+            job: sanitizeReconcileJobStatus(redisPayload),
+        };
+    }
+
+    try {
+        const raw = await getBuffer(statusKey, {
+            maxBytes: MAX_STATUS_JSON_BYTES,
+        });
+        const s3Payload =
+            raw && raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+        if (redisPayload) {
+            const s3Status = String(s3Payload?.status || '').toLowerCase();
+            const s3Rank = RECONCILE_STATUS_RANK[s3Status] ?? -1;
+            let preferS3;
+            if (s3Rank !== redisRank) {
+                preferS3 = s3Rank > redisRank;
+            } else {
+                const s3UpdatedMs = Date.parse(
+                    s3Payload?.updatedAt || s3Payload?.at || '',
+                );
+                const s3Processed = Number(s3Payload?.processed);
+                const redisProcessed = Number(redisPayload?.processed);
+                if (
+                    Number.isFinite(s3UpdatedMs) &&
+                    Number.isFinite(redisUpdatedMs) &&
+                    s3UpdatedMs !== redisUpdatedMs
+                ) {
+                    preferS3 = s3UpdatedMs > redisUpdatedMs;
+                } else if (
+                    Number.isFinite(s3Processed) &&
+                    Number.isFinite(redisProcessed) &&
+                    s3Processed !== redisProcessed
+                ) {
+                    preferS3 = s3Processed > redisProcessed;
+                } else if (
+                    Number.isFinite(s3UpdatedMs) &&
+                    !Number.isFinite(redisUpdatedMs)
+                ) {
+                    preferS3 = true;
+                } else if (
+                    !Number.isFinite(s3UpdatedMs) &&
+                    Number.isFinite(redisUpdatedMs)
+                ) {
+                    preferS3 = false;
+                } else {
+                    preferS3 = true;
+                }
+            }
+            const merged = preferS3
+                ? { ...redisPayload, ...s3Payload }
+                : { ...s3Payload, ...redisPayload };
+            return {
+                ok: true,
+                statusKey,
+                job: sanitizeReconcileJobStatus(merged),
+            };
+        }
+        return {
+            ok: true,
+            statusKey,
+            job: sanitizeReconcileJobStatus(s3Payload),
+        };
+    } catch (err) {
+        if (
+            err?.code === 'NoSuchKey' ||
+            err?.name === 'NoSuchKey' ||
+            err?.$metadata?.httpStatusCode === 404
+        ) {
+            if (redisPayload) {
+                return {
+                    ok: true,
+                    statusKey,
+                    job: sanitizeReconcileJobStatus(redisPayload),
+                };
+            }
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                message: 'Статус задачи не найден',
+            };
+        }
+        throw err;
+    }
+}
+
+function registerReconcileRoutes(targetRouter, deps = {}) {
+    const recordAction = deps.logAction || logAction;
+
+    // GET /api/gallery/reconcile-status?statusKey=... (или ?folder=...&jobId=...) — статус восстановления S3 (только admin)
+    targetRouter.get('/reconcile-status', requireAdmin, async (req, res) => {
+        try {
+            res.set('Cache-Control', 'no-store');
+            const result = await fetchReconcileStatus({
+                rawStatusKey: req.query.statusKey,
+                rawFolder: req.query.folder,
+                rawJobId: req.query.jobId,
+                deps,
+            });
+            if (!result.ok) {
+                return sendError(res, {
+                    httpStatus: result.httpStatus,
+                    status: result.status,
+                    message: result.message,
+                });
+            }
+            return sendSuccess(res, {
+                message: 'Статус восстановления загружен',
+                payload: {
+                    statusKey: result.statusKey,
+                    job: result.job,
+                },
+            });
+        } catch (err) {
+            logRedactedError('reconcile-status route error:', err);
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось получить статус восстановления',
+            });
+        }
+    });
+
+    // POST /api/gallery/reconcile — ставит задачу gallery-reconcile в очередь public.jobs
+    // (выполняется последовательно в photo-worker, без гонок с reorder/soft-delete и риска OOM в backend).
+    // Строго только для администратора (requireAdmin).
+    targetRouter.post('/reconcile', requireAdmin, async (req, res) => {
+        try {
+            const forceMetaParsed = parseForceMetadataScanParam(
+                req.body?.forceMetadataScan ?? req.query.forceMetadataScan,
+            );
+            if (!forceMetaParsed.ok) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message:
+                        'Некорректный параметр forceMetadataScan (ожидается boolean)',
+                });
+            }
+
+            const result = await enqueueReconcileJob({
+                rawPrefix:
+                    req.body?.folderPath ||
+                    req.body?.prefix ||
+                    req.query.folderPath ||
+                    req.query.prefix ||
+                    '',
+                rawLimit: req.body?.limit ?? req.query.limit ?? 0,
+                forceMetadataScan: forceMetaParsed.value,
+                deps,
+            });
+
+            if (!result.ok) {
+                if (result.invalidPrefix) {
+                    recordAction(
+                        req,
+                        'Prefix required',
+                        '#galleryEdit.js #reconcile #error',
+                    );
+                }
+                return sendError(res, {
+                    httpStatus: result.httpStatus,
+                    status: result.status,
+                    message: result.message,
+                    payload: buildResultErrorPayload(result),
+                });
+            }
+
+            sendSuccess(res, {
+                httpStatus: result.httpStatus,
+                status: result.status,
+                message: result.message,
+                payload: result.payload,
+            });
+            recordAction(
+                req,
+                'accepted',
+                `${result.payload.statusKey}
+            #galleryEdit.js #reconcile`,
+            );
+        } catch (err) {
+            logRedactedError('reconcile route error:', err);
+            if (!res.headersSent) {
+                sendError(res, {
+                    httpStatus: 500,
+                    message: 'Внутренняя ошибка',
+                });
+            }
+        }
+    });
+}
+
+export function createV4GalleryEditRouter(deps = {}) {
+    const v4Router = express.Router();
+    registerPlacesAndLocationRoutes(v4Router, deps);
+    registerReconcileRoutes(v4Router, deps);
+    return v4Router;
+}
+
+registerReconcileRoutes(router);
+
+// GET /api/gallery/reconcile-active — активная задача восстановления S3 (только admin)
+router.get('/reconcile-active', requireAdmin, async (req, res) => {
+    void req;
+    try {
+        res.set('Cache-Control', 'no-store');
+        const active = await getActiveReconcileJob();
+        return sendSuccess(res, {
+            message: 'Статус активного восстановления получен',
+            payload: {
+                active: Boolean(active),
+                job: active
+                    ? {
+                          id: Number(active.id),
+                          prefix: active.folder_path || null,
+                          statusKey: active.status_key || null,
+                          createdAt: active.created_at
+                              ? new Date(active.created_at).toISOString()
+                              : null,
+                      }
+                    : null,
+            },
+        });
+    } catch (err) {
+        logRedactedError('reconcile-active route error:', err);
+        return sendError(res, {
+            httpStatus: 500,
+            message: 'Не удалось проверить активную задачу восстановления',
+        });
     }
 });
 
@@ -7155,8 +9891,10 @@ router.get('/upload-tokens', async (req, res) => {
     }
 });
 
-// POST /api/gallery/upload-tokens — создать персональный upload-токен для iPhone / Apple Shortcuts
-router.post('/upload-tokens', async (req, res) => {
+export async function handleCreateUploadToken(req, res, deps = {}) {
+    const createToken = deps.createUploadToken || createUploadToken;
+    const recordAction = deps.logAction || logAction;
+
     res.set('Cache-Control', 'no-store');
     try {
         const body = req.body || {};
@@ -7199,17 +9937,22 @@ router.post('/upload-tokens', async (req, res) => {
             expiresInDays = rawDays;
         }
 
-        const { token, item } = await createUploadToken({
+        const { token, item } = await createToken({
             userId: req.session.user.id,
             label: body.label,
             expiresInDays,
         });
 
         // Сырой токен НИКОГДА не пишется в журнал или Telegram!
-        logAction(req, 'Создан токен загрузки', `${item.label} (${item.id})`, {
-            category: 'admin',
-            meta: { tokenId: item.id },
-        });
+        recordAction(
+            req,
+            'Создан токен загрузки',
+            `${item.label} (${item.id})`,
+            {
+                category: 'admin',
+                meta: { tokenId: item.id },
+            },
+        );
 
         return sendSuccess(res, {
             httpStatus: 201,
@@ -7223,6 +9966,7 @@ router.post('/upload-tokens', async (req, res) => {
                 httpStatus: err.httpStatus || 409,
                 status: 'warning',
                 message: err.message,
+                payload: { code: 'TOKENS_LIMIT_REACHED' },
             });
         }
         logRedactedError('create upload token error:', err);
@@ -7231,7 +9975,10 @@ router.post('/upload-tokens', async (req, res) => {
             message: 'Не удалось создать токен загрузки',
         });
     }
-});
+}
+
+// POST /api/gallery/upload-tokens — создать персональный upload-токен для iPhone / Apple Shortcuts
+router.post('/upload-tokens', (req, res) => handleCreateUploadToken(req, res));
 
 // DELETE /api/gallery/upload-tokens/:id — отозвать токен (свой или любой для admin)
 router.delete('/upload-tokens/:id', async (req, res) => {
@@ -7307,13 +10054,18 @@ export function handleUploadError(err, req, res, next) {
             httpStatus: 507,
             status: 'error',
             message: err.message,
+            payload: { code: 'LOW_DISK_SPACE' },
         });
     }
     if (err instanceof VideoConcurrencyLimitError) {
+        if (typeof res?.set === 'function') {
+            res.set('Retry-After', '60');
+        }
         return sendError(res, {
             httpStatus: 429,
             status: 'warning',
             message: err.message,
+            payload: { code: 'VIDEO_SLOTS_FULL' },
         });
     }
     if (err instanceof MagicBytesValidationError) {
@@ -7328,6 +10080,25 @@ export function handleUploadError(err, req, res, next) {
             httpStatus: 400,
             status: 'warning',
             message: 'Неподдерживаемый или повреждённый файл обложки',
+        });
+    }
+    if (err?.message === 'Unsupported drop file type') {
+        return sendError(res, {
+            httpStatus: 400,
+            status: 'warning',
+            message:
+                'Разрешена загрузка только фотографий (JPEG, PNG, WEBP, AVIF, GIF, TIFF, HEIC/HEIF, RAW)',
+        });
+    }
+    if (
+        /^(?:Multipart: Boundary not found|Unexpected end of form|Unexpected end of file|Malformed part header|Malformed content type|Unexpected end of multipart data)/i.test(
+            String(err?.message || ''),
+        )
+    ) {
+        return sendError(res, {
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный формат multipart-запроса',
         });
     }
     if (
@@ -7371,6 +10142,7 @@ export function handleUploadError(err, req, res, next) {
 }
 
 router.use(handleUploadError);
+router.releaseVideoUploadSlot = releaseVideoUploadSlot;
 
 export {
     MagicBytesValidationError,

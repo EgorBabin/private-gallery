@@ -226,6 +226,35 @@ function normalizeMove(move, index, action, folderPath) {
     };
 }
 
+function isPreviewMove(move) {
+    return (
+        String(move?.sourceKey || '').startsWith('preview/') ||
+        String(move?.targetKey || '').startsWith('preview/')
+    );
+}
+
+/**
+ * Упорядочивает операции переноса так, чтобы ключи preview/ ВСЕГДА переносились
+ * последними (как при soft-delete, так и при restore): при сбое переноса
+ * original_video/ / original_photo/ / video_* / screen-* маркер preview/ остаётся
+ * на прежнем месте, предотвращая многогигабайтных сирот и «воскрешения» фото.
+ */
+export function sortSoftDeleteMovesPreviewLast(moves) {
+    if (!Array.isArray(moves) || moves.length <= 1) {
+        return Array.isArray(moves) ? [...moves] : [];
+    }
+    const nonPreview = [];
+    const preview = [];
+    for (const move of moves) {
+        if (isPreviewMove(move)) {
+            preview.push(move);
+        } else {
+            nonPreview.push(move);
+        }
+    }
+    return [...nonPreview, ...preview];
+}
+
 function normalizeJob(rawPayload) {
     const payload =
         rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
@@ -261,8 +290,10 @@ function normalizeJob(rawPayload) {
     return {
         action,
         folderPath,
-        moves: moves.map((move, index) =>
-            normalizeMove(move, index, action, folderPath),
+        moves: sortSoftDeleteMovesPreviewLast(
+            moves.map((move, index) =>
+                normalizeMove(move, index, action, folderPath),
+            ),
         ),
     };
 }
@@ -325,7 +356,7 @@ export async function processGallerySoftDeleteJob(rawPayload, context = {}) {
                     `Source hash mismatch for key ${move.sourceKey} when source and target are equal`,
                 );
             }
-            return;
+            return { movedNow: false, needsMetadataSync: false };
         }
 
         const sourceMeta = await readMetaSafe(move.sourceKey);
@@ -335,8 +366,16 @@ export async function processGallerySoftDeleteJob(rawPayload, context = {}) {
             if (sourceMeta && matchesSourceMeta(sourceMeta, move)) {
                 throwIfAborted();
                 await s3Delete(move.sourceKey);
+                return { movedNow: true, needsMetadataSync: true };
             }
-            return;
+            if (!sourceMeta) {
+                // No object occupies sourceKey in S3: keep move eligible for metadata sync
+                // so a crash or lock loss after S3 move and before DB migration still recovers
+                // stranded media_metadata rows (non-destructive 0-row no-op if DB already migrated).
+                return { movedNow: false, needsMetadataSync: true };
+            }
+            // A different object now occupies sourceKey: never touch S3 or migrate its DB row.
+            return { movedNow: false, needsMetadataSync: false };
         }
 
         if (!matchesSourceMeta(sourceMeta, move)) {
@@ -380,7 +419,14 @@ export async function processGallerySoftDeleteJob(rawPayload, context = {}) {
 
         throwIfAborted();
         await s3Delete(move.sourceKey);
+        return { movedNow: true, needsMetadataSync: true };
     };
+
+    const metadataRetryDelayMs =
+        Number.isFinite(Number(deps.metadataRetryDelayMs)) &&
+        Number(deps.metadataRetryDelayMs) >= 0
+            ? Math.floor(Number(deps.metadataRetryDelayMs))
+            : 150;
 
     const renameMetadataWithRetry = async (moves) => {
         if (!Array.isArray(moves) || moves.length === 0) {
@@ -391,6 +437,7 @@ export async function processGallerySoftDeleteJob(rawPayload, context = {}) {
             attempt <= METADATA_RENAME_MAX_ATTEMPTS;
             attempt += 1
         ) {
+            throwIfAborted();
             try {
                 await renameMetadata(moves);
                 return;
@@ -400,23 +447,29 @@ export async function processGallerySoftDeleteJob(rawPayload, context = {}) {
                         'Failed to rename media_metadata keys after soft-delete action',
                         formatSafeLogError(metaErr),
                     );
-                    return;
+                    throw metaErr;
                 }
                 await new Promise((resolve) =>
-                    setTimeout(resolve, 150 * attempt),
+                    setTimeout(resolve, metadataRetryDelayMs * attempt),
                 );
             }
         }
     };
 
     const completedMoves = [];
+    let processedMoves = 0;
+    let metadataPhaseStarted = false;
     try {
         for (const move of job.moves) {
-            await applyMove(move);
-            completedMoves.push(move);
+            const { movedNow, needsMetadataSync } = await applyMove(move);
+            processedMoves += 1;
+            if (movedNow || needsMetadataSync) {
+                completedMoves.push(move);
+            }
         }
 
         throwIfAborted();
+        metadataPhaseStarted = true;
         await renameMetadataWithRetry(completedMoves);
 
         throwIfAborted();
@@ -432,11 +485,20 @@ export async function processGallerySoftDeleteJob(rawPayload, context = {}) {
         return {
             action: job.action,
             folderPath: job.folderPath,
-            totalMoves: completedMoves.length,
+            totalMoves: processedMoves,
         };
     } catch (err) {
-        if (!lockGuard.isLockLost() && completedMoves.length > 0) {
-            await renameMetadataWithRetry(completedMoves);
+        if (
+            !metadataPhaseStarted &&
+            !lockGuard.isLockLost() &&
+            completedMoves.length > 0
+        ) {
+            await renameMetadataWithRetry(completedMoves).catch((metaErr) => {
+                console.error(
+                    'Failed to rename partial media_metadata keys after soft-delete error',
+                    formatSafeLogError(metaErr),
+                );
+            });
             await syncCard(job.folderPath).catch((syncErr) => {
                 console.error(
                     'Failed to sync card after partial soft-delete action',

@@ -478,6 +478,158 @@ const LOCATION_VALUE_RE =
 const ISO6709_VALUE_RE =
     /(?:^|[^0-9T:])(?:[+-](?:[0-8]?\d\.\d+|90\.0+)[+-](?:1[0-7]\d|0?\d{1,2}|180)\.\d+|[+-]\d{1,2}[+-]\d{1,3}\/|[+-]\d{4,6}(?:\.\d+)?[+-]\d{4,7}(?:\.\d+)?)/;
 
+const ISO6709_DECIMAL_RE =
+    /^([+-])(\d{1,2}(?:\.\d+)?)([+-])(\d{1,3}(?:\.\d+)?)(?:[+-]\d+(?:\.\d+)?)?(?:CRS[^/]*)?\/?$/i;
+const ISO6709_DM_RE =
+    /^([+-])(\d{2})(\d{2}(?:\.\d+)?)([+-])(\d{3})(\d{2}(?:\.\d+)?)(?:[+-]\d+(?:\.\d+)?)?(?:CRS[^/]*)?\/?$/i;
+const ISO6709_DMS_RE =
+    /^([+-])(\d{2})(\d{2})(\d{2}(?:\.\d+)?)([+-])(\d{3})(\d{2})(\d{2}(?:\.\d+)?)(?:[+-]\d+(?:\.\d+)?)?(?:CRS[^/]*)?\/?$/i;
+
+function normalizeVideoCoordinates(rawLat, rawLon) {
+    const lat = Number(rawLat);
+    const lon = Number(rawLon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return null;
+    }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        return null;
+    }
+    if (Math.abs(lat) < 1e-6 && Math.abs(lon) < 1e-6) {
+        return null;
+    }
+    const roundedLat = Math.round(lat * 1e6) / 1e6;
+    const roundedLon = Math.round(lon * 1e6) / 1e6;
+    return {
+        latitude: Object.is(roundedLat, -0) ? 0 : roundedLat,
+        longitude: Object.is(roundedLon, -0) ? 0 : roundedLon,
+    };
+}
+
+/**
+ * Разбирает строку ISO 6709 (decimal degrees, DDMM, DDMMSS, с опциональной высотой и /).
+ * Отбрасывает невалидные координаты и Null Island (0, 0).
+ */
+export function parseIso6709Location(raw) {
+    if (raw === undefined || raw === null) {
+        return null;
+    }
+    const text = String(raw).trim();
+    if (!text || text.length < 5 || text.length > 128) {
+        return null;
+    }
+
+    let match = text.match(ISO6709_DMS_RE);
+    if (match) {
+        const latSign = match[1] === '-' ? -1 : 1;
+        const latDeg = Number(match[2]);
+        const latMin = Number(match[3]);
+        const latSec = Number(match[4]);
+        const lonSign = match[5] === '-' ? -1 : 1;
+        const lonDeg = Number(match[6]);
+        const lonMin = Number(match[7]);
+        const lonSec = Number(match[8]);
+        if (latMin >= 60 || latSec >= 60 || lonMin >= 60 || lonSec >= 60) {
+            return null;
+        }
+        return normalizeVideoCoordinates(
+            latSign * (latDeg + latMin / 60 + latSec / 3600),
+            lonSign * (lonDeg + lonMin / 60 + lonSec / 3600),
+        );
+    }
+
+    match = text.match(ISO6709_DM_RE);
+    if (match) {
+        const latSign = match[1] === '-' ? -1 : 1;
+        const latDeg = Number(match[2]);
+        const latMin = Number(match[3]);
+        const lonSign = match[4] === '-' ? -1 : 1;
+        const lonDeg = Number(match[5]);
+        const lonMin = Number(match[6]);
+        if (latMin >= 60 || lonMin >= 60) {
+            return null;
+        }
+        return normalizeVideoCoordinates(
+            latSign * (latDeg + latMin / 60),
+            lonSign * (lonDeg + lonMin / 60),
+        );
+    }
+
+    match = text.match(ISO6709_DECIMAL_RE);
+    if (match) {
+        const latSign = match[1] === '-' ? -1 : 1;
+        const latDeg = Number(match[2]);
+        const lonSign = match[3] === '-' ? -1 : 1;
+        const lonDeg = Number(match[4]);
+        return normalizeVideoCoordinates(latSign * latDeg, lonSign * lonDeg);
+    }
+
+    return null;
+}
+
+const VIDEO_LOCATION_PRIORITY_KEYS = [
+    'com.apple.quicktime.location.iso6709',
+    'location',
+    'location-eng',
+    '©xyz',
+    '\xa9xyz',
+    'xyz',
+];
+
+/**
+ * Извлекает GPS-координаты видео из результата ffprobe (format.tags и streams[].tags).
+ * Возвращает `{ latitude, longitude }` или `null`.
+ */
+export function extractVideoLocation(probeData) {
+    if (!probeData || typeof probeData !== 'object') {
+        return null;
+    }
+
+    const extractFromTags = (tags) => {
+        if (!tags || typeof tags !== 'object') {
+            return null;
+        }
+        const entries = Object.entries(tags);
+        for (const wanted of VIDEO_LOCATION_PRIORITY_KEYS) {
+            const hit = entries.find(([k]) => k.toLowerCase() === wanted);
+            if (hit) {
+                const parsed = parseIso6709Location(hit[1]);
+                if (parsed) {
+                    return parsed;
+                }
+            }
+        }
+        for (const [k, v] of entries) {
+            const lower = k.toLowerCase();
+            if (
+                /^location(?:-[a-z]{2,3})?$/.test(lower) ||
+                lower.includes('iso6709') ||
+                lower.includes('xyz')
+            ) {
+                const parsed = parseIso6709Location(v);
+                if (parsed) {
+                    return parsed;
+                }
+            }
+        }
+        return null;
+    };
+
+    const fromFormat = extractFromTags(probeData?.format?.tags);
+    if (fromFormat) {
+        return fromFormat;
+    }
+
+    const streams = Array.isArray(probeData?.streams) ? probeData.streams : [];
+    for (const stream of streams) {
+        const fromStream = extractFromTags(stream?.tags);
+        if (fromStream) {
+            return fromStream;
+        }
+    }
+
+    return null;
+}
+
 /**
  * Ищет любые GPS/гео-теги (по ключу и ISO 6709 значениям) в format.tags и
  * streams[].tags, а также любые не-видео/не-аудио потоки (data, attachment,
@@ -1919,6 +2071,7 @@ export function validateProbeResult(probeData, limits = {}) {
         ? parsePositiveNumber(audioStream.sample_rate)
         : null;
     const takenAt = extractVideoCreationTime(probeData, videoStream);
+    const coordinates = extractVideoLocation(probeData);
 
     return {
         demuxer: demuxerInfo.demuxer,
@@ -1926,6 +2079,7 @@ export function validateProbeResult(probeData, limits = {}) {
         formatName,
         duration: rawDuration,
         takenAt,
+        location: coordinates,
         width,
         height,
         sar: sar ? `${sar.num}:${sar.den}` : '1:1',
@@ -2160,6 +2314,511 @@ export async function ffprobeJson(filePath, opts = {}) {
             new Error(`ffprobe returned invalid JSON: ${parseErr.message}`),
         );
     }
+}
+
+const SAFE_S3_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/i;
+
+export function redactSignedUrlSecrets(text) {
+    return String(text || '')
+        .replace(/(X-Amz-[A-Za-z0-9-]+=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+        .replace(
+            /((?:AWSAccessKeyId|Signature|Expires|Security-Token)=)[^&\s"'<>]+/gi,
+            '$1[REDACTED]',
+        );
+}
+
+function normalizeUrlPort(urlObj) {
+    if (urlObj.port) {
+        return urlObj.port;
+    }
+    return urlObj.protocol === 'https:' ? '443' : '80';
+}
+
+export function verifyPresignedS3UrlOrigin(signedUrl, opts = {}) {
+    const rawEndpoint = String(
+        opts.s3Endpoint !== undefined
+            ? opts.s3Endpoint
+            : process.env.S3_ENDPOINT || '',
+    ).trim();
+    if (!rawEndpoint) {
+        const err = new Error(
+            'S3_ENDPOINT is not configured for remote ffprobe',
+        );
+        err.code = 'SSRF_BLOCKED';
+        throw err;
+    }
+
+    let endpointUrl;
+    try {
+        endpointUrl = new URL(rawEndpoint);
+    } catch {
+        const err = new Error('Configured S3_ENDPOINT is invalid');
+        err.code = 'SSRF_BLOCKED';
+        throw err;
+    }
+    if (endpointUrl.protocol !== 'http:' && endpointUrl.protocol !== 'https:') {
+        const err = new Error('Configured S3_ENDPOINT protocol is invalid');
+        err.code = 'SSRF_BLOCKED';
+        throw err;
+    }
+
+    let targetUrl;
+    try {
+        targetUrl = new URL(String(signedUrl || '').trim());
+    } catch {
+        const err = new Error('Invalid presigned S3 URL');
+        err.code = 'SSRF_BLOCKED';
+        throw err;
+    }
+
+    if (
+        (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') ||
+        targetUrl.username ||
+        targetUrl.password
+    ) {
+        const err = new Error('Disallowed presigned S3 URL scheme or auth');
+        err.code = 'SSRF_BLOCKED';
+        throw err;
+    }
+
+    const sameProtocolAndPort =
+        targetUrl.protocol === endpointUrl.protocol &&
+        normalizeUrlPort(targetUrl) === normalizeUrlPort(endpointUrl);
+    const targetHost = targetUrl.hostname.toLowerCase();
+    const endpointHost = endpointUrl.hostname.toLowerCase();
+    const forcePathStyle =
+        opts.s3ForcePathStyle !== undefined
+            ? Boolean(opts.s3ForcePathStyle)
+            : process.env.S3_FORCE_PATH_STYLE === 'true';
+    const bucket = String(
+        opts.s3Bucket !== undefined
+            ? opts.s3Bucket
+            : process.env.S3_BUCKET || '',
+    )
+        .trim()
+        .toLowerCase();
+
+    let hostAllowed = targetHost === endpointHost;
+    if (hostAllowed) {
+        if (forcePathStyle && bucket) {
+            if (
+                !SAFE_S3_BUCKET_RE.test(bucket) ||
+                bucket.includes('..') ||
+                !targetUrl.pathname.startsWith(`/${bucket}/`)
+            ) {
+                const err = new Error(
+                    'Presigned URL path does not match configured S3 bucket',
+                );
+                err.code = 'SSRF_BLOCKED';
+                throw err;
+            }
+        }
+    } else if (
+        !forcePathStyle &&
+        bucket &&
+        SAFE_S3_BUCKET_RE.test(bucket) &&
+        !bucket.includes('..') &&
+        targetHost === `${bucket}.${endpointHost}`
+    ) {
+        hostAllowed = true;
+    }
+
+    if (!sameProtocolAndPort || !hostAllowed) {
+        const err = new Error(
+            'Presigned URL origin does not match configured S3 endpoint',
+        );
+        err.code = 'SSRF_BLOCKED';
+        throw err;
+    }
+
+    return targetUrl;
+}
+
+let cachedMaxRedirectsSupportPromise = null;
+
+function detectFfprobeMaxRedirectsSupport() {
+    if (!cachedMaxRedirectsSupportPromise) {
+        cachedMaxRedirectsSupportPromise = new Promise((resolve) => {
+            let output = '';
+            let settled = false;
+            const finish = (val) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                resolve(val);
+            };
+            let child;
+            try {
+                child = spawn('ffprobe', ['-h', 'protocol=http'], {
+                    shell: false,
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                });
+            } catch {
+                finish(false);
+                return;
+            }
+            const timer = setTimeout(() => {
+                try {
+                    child.kill('SIGKILL');
+                } catch {
+                    // ignore
+                }
+                finish(false);
+            }, 3000);
+            if (typeof timer.unref === 'function') {
+                timer.unref();
+            }
+            const onChunk = (chunk) => {
+                if (output.length < 32 * 1024) {
+                    output += chunk.toString('utf8');
+                }
+            };
+            child.stdout?.on('data', onChunk);
+            child.stderr?.on('data', onChunk);
+            child.on('error', () => {
+                clearTimeout(timer);
+                finish(false);
+            });
+            child.on('close', () => {
+                clearTimeout(timer);
+                finish(/-max_redirects\b/.test(output));
+            });
+        });
+    }
+    return cachedMaxRedirectsSupportPromise;
+}
+
+/**
+ * Потоковый ffprobe по подписанному S3 URL без скачивания видеофайла целиком:
+ * FFmpeg сам выполняет HTTP Range-запросы для чтения ftyp/moov.
+ * Проверяет совпадение origin с настроенным S3_ENDPOINT (защита от SSRF),
+ * запрещает HTTP-редиректы (`-max_redirects 0`) и вырезает X-Amz-* параметры
+ * из stderr/ошибок.
+ */
+export async function ffprobePresignedS3Url(signedUrl, opts = {}) {
+    const targetUrl = verifyPresignedS3UrlOrigin(signedUrl, opts);
+    const timeout =
+        Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+            ? Math.floor(Number(opts.timeoutMs))
+            : FFPROBE_TIMEOUT_MS;
+    const signal = opts.signal || null;
+    const demuxer = opts.demuxer || null;
+    const killGraceMs = opts.killGraceMs ?? KILL_GRACE_MS;
+    const rwTimeoutUs = Math.max(1_000_000, timeout * 1000);
+    const supportsMaxRedirects =
+        opts.maxRedirectsSupported !== undefined
+            ? Boolean(opts.maxRedirectsSupported)
+            : opts.spawnFn
+              ? true
+              : await detectFfprobeMaxRedirectsSupport();
+
+    if (signal?.aborted) {
+        const abortErr = new Error('ffprobe aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+
+    if (!supportsMaxRedirects) {
+        // Fail-closed preflight для старых сборок ffprobe без -max_redirects:
+        // отклоняем любой 3xx/Location до запуска ffprobe.
+        const fetchFn = opts.fetchFn || globalThis.fetch;
+        if (typeof fetchFn !== 'function') {
+            const err = new Error(
+                'ffprobe lacks -max_redirects and fetch preflight is unavailable',
+            );
+            err.code = 'SSRF_BLOCKED';
+            throw err;
+        }
+        const preflightRes = await fetchFn(targetUrl.toString(), {
+            method: 'HEAD',
+            redirect: 'manual',
+            signal: signal || undefined,
+        });
+        const status = Number(preflightRes?.status);
+        const locationHeader = preflightRes?.headers?.get?.('location') || '';
+        if ((status >= 300 && status < 400) || Boolean(locationHeader)) {
+            const err = new Error(
+                'HTTP redirect blocked for remote ffprobe presigned S3 URL',
+            );
+            err.code = 'SSRF_BLOCKED';
+            throw err;
+        }
+    }
+
+    const spawnFn =
+        opts.spawnFn ||
+        ((cmdArgs) =>
+            spawn('ffprobe', cmdArgs, {
+                shell: false,
+                detached: process.platform !== 'win32',
+                stdio: ['ignore', 'pipe', 'pipe'],
+            }));
+
+    const args = [
+        '-v',
+        'error',
+        '-protocol_whitelist',
+        'http,https,tls,tcp',
+        '-format_whitelist',
+        FFPROBE_FORMAT_WHITELIST,
+        '-rw_timeout',
+        String(rwTimeoutUs),
+    ];
+    if (supportsMaxRedirects) {
+        args.push('-max_redirects', '0');
+    }
+    if (demuxer === 'mov') {
+        args.push('-f', 'mov', '-enable_drefs', '0');
+    } else if (demuxer === 'matroska') {
+        args.push('-f', 'matroska');
+    } else {
+        args.push('-enable_drefs', '0');
+    }
+    args.push(
+        '-show_format',
+        '-show_streams',
+        '-print_format',
+        'json',
+        '--',
+        targetUrl.toString(),
+    );
+
+    if (signal?.aborted) {
+        const abortErr = new Error('ffprobe aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+
+    const stdout = await new Promise((resolve, reject) => {
+        const child = spawnFn(args);
+        const stdoutChunks = [];
+        let stdoutBytes = 0;
+        let stderr = '';
+        let settled = false;
+        let terminating = false;
+        let pendingError = null;
+        let timeoutTimer = null;
+        let killTimer = null;
+        let finalFallbackTimer = null;
+
+        const clearAllTimers = () => {
+            if (timeoutTimer) {
+                clearTimeout(timeoutTimer);
+                timeoutTimer = null;
+            }
+            if (killTimer) {
+                clearTimeout(killTimer);
+                killTimer = null;
+            }
+            if (finalFallbackTimer) {
+                clearTimeout(finalFallbackTimer);
+                finalFallbackTimer = null;
+            }
+            if (signal) {
+                signal.removeEventListener('abort', onAbort);
+            }
+        };
+
+        const finish = (err, out = '') => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            clearAllTimers();
+            if (err) {
+                reject(err);
+            } else {
+                resolve(out);
+            }
+        };
+
+        const terminateChild = (reasonErr) => {
+            if (!pendingError) {
+                pendingError = reasonErr;
+            }
+            if (terminating || child.exitCode !== null) {
+                return;
+            }
+            terminating = true;
+            if (timeoutTimer) {
+                clearTimeout(timeoutTimer);
+                timeoutTimer = null;
+            }
+            signalFfmpegProcessGroup(child, 'SIGTERM');
+            killTimer = setTimeout(() => {
+                signalFfmpegProcessGroup(child, 'SIGKILL');
+            }, killGraceMs);
+            finalFallbackTimer = setTimeout(() => {
+                finish(pendingError);
+            }, killGraceMs + 2000);
+            if (typeof finalFallbackTimer.unref === 'function') {
+                finalFallbackTimer.unref();
+            }
+        };
+
+        const onAbort = () => {
+            const abortErr = new Error('ffprobe aborted');
+            abortErr.name = 'AbortError';
+            terminateChild(abortErr);
+        };
+
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        if (timeout > 0) {
+            timeoutTimer = setTimeout(() => {
+                const err = new Error(`ffprobe timed out after ${timeout}ms`);
+                err.killed = true;
+                terminateChild(err);
+            }, timeout);
+            if (typeof timeoutTimer.unref === 'function') {
+                timeoutTimer.unref();
+            }
+        }
+
+        if (child.stdout) {
+            child.stdout.on('data', (chunk) => {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                stdoutBytes += buf.length;
+                if (stdoutBytes > FFPROBE_MAX_STDOUT_BYTES) {
+                    const err = new Error('ffprobe stdout exceeded limit');
+                    err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+                    terminateChild(err);
+                    return;
+                }
+                stdoutChunks.push(buf);
+            });
+        }
+
+        if (child.stderr) {
+            child.stderr.on('data', (chunk) => {
+                if (stderr.length < 16 * 1024) {
+                    stderr += chunk.toString('utf8');
+                }
+            });
+        }
+
+        child.on('error', (err) => {
+            if (err.code === 'ENOENT') {
+                finish(
+                    new Error(
+                        'ffprobe не установлен: пересоберите образ backend',
+                    ),
+                );
+                return;
+            }
+            const safeErr =
+                pendingError ||
+                Object.assign(
+                    new Error(redactSignedUrlSecrets(err?.message || err)),
+                    { code: err?.code },
+                );
+            finish(safeErr);
+        });
+
+        child.on('close', (code, exitSignal) => {
+            if (pendingError) {
+                finish(pendingError);
+                return;
+            }
+            if (code === 0) {
+                finish(null, Buffer.concat(stdoutChunks).toString('utf8'));
+                return;
+            }
+            const details = redactSignedUrlSecrets(
+                String(stderr || '').trim(),
+            ).slice(0, 500);
+            const wrapped = new Error(
+                `ffprobe failed: ${details || `exit code ${code ?? 'null'}${exitSignal ? ` (${exitSignal})` : ''}`}`,
+            );
+            if (exitSignal) {
+                wrapped.killed = true;
+                wrapped.signal = exitSignal;
+            } else if (
+                TRANSIENT_SYSTEM_CODES.has(String(code || '')) ||
+                /timed out|enomem|enospc|cannot allocate|http|tls|connection/i.test(
+                    details,
+                )
+            ) {
+                wrapped.code = String(code || 'FFPROBE_REMOTE_ERROR');
+            } else {
+                markPermanentInvalidMedia(wrapped);
+            }
+            finish(wrapped);
+        });
+    });
+
+    let probeData;
+    try {
+        probeData = JSON.parse(stdout || '{}');
+    } catch (parseErr) {
+        throw markPermanentInvalidMedia(
+            new Error(
+                `ffprobe returned invalid JSON: ${redactSignedUrlSecrets(parseErr.message)}`,
+            ),
+        );
+    }
+
+    const formatName = String(probeData?.format?.format_name || '')
+        .trim()
+        .toLowerCase();
+    const demuxerInfo = FORMAT_TO_DEMUXER.get(formatName);
+    if (!demuxerInfo) {
+        throw markPermanentInvalidMedia(
+            new Error(`Unsupported video container format: ${formatName}`),
+        );
+    }
+
+    const streams = Array.isArray(probeData?.streams) ? probeData.streams : [];
+    const videoStream =
+        streams.find(
+            (s) =>
+                String(s?.codec_type || '').toLowerCase() === 'video' &&
+                Number(s?.disposition?.attached_pic || 0) !== 1,
+        ) || null;
+
+    let width = null;
+    let height = null;
+    if (videoStream) {
+        const rawW = Number(videoStream.width);
+        const rawH = Number(videoStream.height);
+        if (
+            Number.isInteger(rawW) &&
+            Number.isInteger(rawH) &&
+            rawW > 0 &&
+            rawH > 0
+        ) {
+            const sar = parseAspectRatio(videoStream.sample_aspect_ratio);
+            const sarW =
+                sar && sar.num !== sar.den
+                    ? Math.max(2, Math.round((rawW * sar.num) / sar.den))
+                    : rawW;
+            const { rotation } = extractVideoRotation(videoStream);
+            const swapped = rotation === 90 || rotation === 270;
+            width = swapped ? rawH : sarW;
+            height = swapped ? sarW : rawH;
+        }
+    }
+
+    const rawDuration = Number(
+        probeData?.format?.duration ?? videoStream?.duration,
+    );
+    const durationSec =
+        Number.isFinite(rawDuration) && rawDuration > 0
+            ? Math.round(rawDuration)
+            : null;
+    const takenAt = extractVideoCreationTime(probeData, videoStream);
+    const location = extractVideoLocation(probeData);
+
+    return {
+        width,
+        height,
+        durationSec,
+        takenAt,
+        location,
+    };
 }
 
 /** Полная проверка видеофайла на диске: magic bytes + ffprobe + лимиты. */
@@ -3010,7 +3669,7 @@ export async function remuxNormalizedContainer(
 
 /**
  * Аргументы Smart Fast-Path: быстрый ремукс веб-совместимого H.264 в MP4
- * с +faststart и полной очисткой GPS/SEI/метаданных.
+ * с +faststart и полной очисткой GPS/SEI/метаданных (либо сохранением метаданных при stripMetadata=false).
  */
 export function buildFastPathRemuxArgs(
     inputPath,
@@ -3019,11 +3678,14 @@ export function buildFastPathRemuxArgs(
     {
         forceDisplayRotation = false,
         fileSizeBytes = 0,
+        stripMetadata = true,
         stripSei = true,
         maxOutputBytes = 0,
     } = {},
 ) {
     const audioCopied = canFastPathAudio(meta);
+    const shouldStripMetadata = stripMetadata !== false;
+    const shouldStripSei = shouldStripMetadata && stripSei !== false;
     const args = [
         '-nostdin',
         '-hide_banner',
@@ -3057,6 +3719,28 @@ export function buildFastPathRemuxArgs(
             meta?.hasAudio && !audioCopied ? durationSec : 0,
     });
 
+    const metadataArgs = shouldStripMetadata
+        ? [
+              '-map_metadata',
+              '-1',
+              '-map_metadata:s',
+              '-1',
+              '-map_chapters',
+              '-1',
+              '-fflags',
+              '+bitexact',
+              '-movflags',
+              '+faststart',
+          ]
+        : [
+              '-map_metadata',
+              '0',
+              '-map_metadata:s',
+              '0',
+              '-movflags',
+              '+use_metadata_tags+faststart',
+          ];
+
     args.push(
         '-i',
         inputPath,
@@ -3067,22 +3751,13 @@ export function buildFastPathRemuxArgs(
         '-sn',
         '-c:v',
         'copy',
-        ...buildSeiStripBsfArgs(meta, { stripSei }),
+        ...buildSeiStripBsfArgs(meta, { stripSei: shouldStripSei }),
         ...(meta.hasAudio
             ? audioCopied
                 ? ['-c:a', 'copy']
                 : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000']
             : []),
-        '-map_metadata',
-        '-1',
-        '-map_metadata:s',
-        '-1',
-        '-map_chapters',
-        '-1',
-        '-fflags',
-        '+bitexact',
-        '-movflags',
-        '+faststart',
+        ...metadataArgs,
         ...(remuxByteCap > 0 ? ['-fs', String(remuxByteCap)] : []),
         '-threads',
         String(VIDEO_FFMPEG_THREADS),
@@ -3097,7 +3772,7 @@ export function buildFastPathRemuxArgs(
 
 /**
  * Smart Fast-Path для веб-версии видео: копирует H.264 видеопоток без перекодирования,
- * гарантируя удаление GPS/SEI/метаданных и сохранение поворота (ffprobe + MP4 box-walker).
+ * гарантируя удаление GPS/SEI/метаданных (при stripMetadata !== false) и сохранение поворота.
  */
 export async function remuxWebVideoRendition(
     inputPath,
@@ -3112,13 +3787,14 @@ export async function remuxWebVideoRendition(
     }
     const maxOutputBytes = opts.maxOutputBytes || 0;
     const timeoutMs = opts.timeoutMs ?? computeRemuxTimeoutMs(fileSizeBytes);
-    const stripSei = opts.stripSei !== false;
+    const stripMetadata = opts.stripMetadata !== false;
+    const stripSei = stripMetadata && opts.stripSei !== false;
 
     const { args, audioCopied, fsCapBytes } = buildFastPathRemuxArgs(
         inputPath,
         outputPath,
         meta,
-        { fileSizeBytes, stripSei, maxOutputBytes },
+        { fileSizeBytes, stripMetadata, stripSei, maxOutputBytes },
     );
     await runFfmpegProcess(args, {
         timeoutMs,
@@ -3138,6 +3814,9 @@ export async function remuxWebVideoRendition(
         );
 
     const assertClean = async (probe, phase) => {
+        if (!stripMetadata) {
+            return;
+        }
         const loc = findLocationMetadata(probe);
         if (loc.hasLocation) {
             await fs.unlink(outputPath).catch(() => {});
@@ -3171,6 +3850,7 @@ export async function remuxWebVideoRendition(
         const retry = buildFastPathRemuxArgs(inputPath, outputPath, meta, {
             forceDisplayRotation: true,
             fileSizeBytes,
+            stripMetadata,
             stripSei,
             maxOutputBytes,
         });
@@ -3306,7 +3986,9 @@ export function buildTranscodeArgs(
     meta,
     rendition,
     progressFilePath,
+    { stripMetadata = true } = {},
 ) {
+    const shouldStripMetadata = stripMetadata !== false;
     const maxOutputBytes = computeOutputByteCap(
         meta.duration,
         rendition.maxrateBps,
@@ -3331,6 +4013,29 @@ export function buildTranscodeArgs(
     if (meta.demuxer === 'mov') {
         args.push('-enable_drefs', '0');
     }
+
+    const metadataArgs = shouldStripMetadata
+        ? [
+              '-map_metadata',
+              '-1',
+              '-map_metadata:s',
+              '-1',
+              '-map_chapters',
+              '-1',
+              '-fflags',
+              '+bitexact',
+              '-movflags',
+              '+faststart',
+          ]
+        : [
+              '-map_metadata',
+              '0',
+              '-map_metadata:s',
+              '0',
+              '-movflags',
+              '+use_metadata_tags+faststart',
+          ];
+
     args.push(
         '-i',
         inputPath,
@@ -3374,16 +4079,7 @@ export function buildTranscodeArgs(
         ...(meta.hasAudio
             ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000']
             : []),
-        '-map_metadata',
-        '-1',
-        '-map_metadata:s',
-        '-1',
-        '-map_chapters',
-        '-1',
-        '-fflags',
-        '+bitexact',
-        '-movflags',
-        '+faststart',
+        ...metadataArgs,
         ...buildThreadArgs(),
         '-max_muxing_queue_size',
         '256',
@@ -3402,7 +4098,7 @@ export function buildTranscodeArgs(
 }
 
 /**
- * Перекодирование в веб-вариант MP4 (H.264 + AAC, faststart, без метаданных).
+ * Перекодирование в веб-вариант MP4 (H.264 + AAC, faststart, без метаданных по умолчанию).
  * Прогресс пишется в локальный временный файл внутри jobDir (без pipe-протокола).
  */
 export async function transcodeVideoRendition(
@@ -3420,12 +4116,14 @@ export async function transcodeVideoRendition(
         meta.duration,
         rendition.maxrateBps,
     );
+    const stripMetadata = opts.stripMetadata !== false;
     const args = buildTranscodeArgs(
         inputPath,
         outputPath,
         meta,
         rendition,
         progressFilePath,
+        { stripMetadata },
     );
 
     try {
@@ -3508,8 +4206,9 @@ export async function checkTmpDiskSpace(
 }
 
 export const WORKER_ORPHAN_TMP_RE = /^(?:gallery-video-|gallery-decode-)/;
-export const UPLOAD_ORPHAN_TMP_RE = /^gallery-upload-/;
-const ORPHAN_TMP_RE = /^(?:gallery-video-|gallery-decode-|gallery-upload-)/;
+export const UPLOAD_ORPHAN_TMP_RE = /^gallery-(?:upload|drop)-/;
+const ORPHAN_TMP_RE =
+    /^(?:gallery-video-|gallery-decode-|gallery-upload-|gallery-drop-)/;
 
 const activeTempDirs = new Set();
 

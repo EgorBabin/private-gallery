@@ -2,6 +2,7 @@ import pool from '../db.js';
 import {
     abortMultipartUpload,
     deleteFromS3,
+    getObjectBufferFromS3,
     headObjectMeta,
 } from '../utils/s3Client.js';
 
@@ -17,6 +18,7 @@ const SWEEP_INTERVAL_MS =
 const TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const ACTIVE_EXPIRED_IDLE_MS = 10 * 60 * 1000; // 10 min idle buffer before aborting expired active upload
 const STALE_COMPLETING_TIMEOUT_MS = 30 * 60 * 1000; // 30 min
+const MAX_STATUS_JSON_BYTES = 256 * 1024;
 const SWEEP_BATCH_LIMIT = 50;
 
 /**
@@ -39,6 +41,12 @@ export async function sweepExpiredMultipartUploads(
             : deps.query
               ? null
               : headObjectMeta;
+    const getBuffer =
+        deps.getObjectBufferFromS3 !== undefined
+            ? deps.getObjectBufferFromS3
+            : deps.query
+              ? null
+              : getObjectBufferFromS3;
 
     const activeIdleBefore = new Date(
         now.getTime() - ACTIVE_EXPIRED_IDLE_MS,
@@ -139,21 +147,16 @@ export async function sweepExpiredMultipartUploads(
             // Если сессия зависла в 'completing'/'expiring' ПОСЛЕ S3 CompleteMultipartUpload,
             // но ДО публикации задачи в public.jobs, abortMultipartUpload вернёт NoSuchUpload,
             // а собранный 5–10 ГБ объект останется сиротой в S3 (в т.ч. с неочищенным GPS).
-            // Удаляем его только убедившись, что ни status_key, ни preview/ не существуют.
+            // Выше мы уже проверили public.jobs и убедились, что активной/ожидающей задачи
+            // video-upload нет. Удаляем source_key, если preview/ отсутствует и status_key либо
+            // отсутствует, либо застрял в 'queued' (а для временного processing/source/
+            // — также при 'error' и любом статусе, отличном от 'running'; постоянный
+            // original_video/ при status === 'error' НИКОГДА не удаляется).
             if (
                 (row.status === 'completing' || row.status === 'expiring') &&
                 row.source_key &&
                 typeof headMeta === 'function'
             ) {
-                const statusExists = row.status_key
-                    ? Boolean(
-                          (
-                              await headMeta(row.status_key, {
-                                  silentNotFound: true,
-                              })
-                          )?.exists,
-                      )
-                    : false;
                 const previewKey =
                     row.folder_path && row.base_name
                         ? `preview/${row.folder_path}/${row.base_name}.webp`
@@ -168,20 +171,75 @@ export async function sweepExpiredMultipartUploads(
                       )
                     : false;
 
-                if (!statusExists && !previewExists) {
-                    const sourceObj = await headMeta(row.source_key, {
-                        silentNotFound: true,
-                    });
-                    const uidMatches = Boolean(
-                        row.gallery_uid &&
-                            sourceObj?.uid &&
-                            sourceObj.uid === row.gallery_uid,
-                    );
+                if (!previewExists) {
                     const isTempProcessing = String(row.source_key).startsWith(
                         'processing/source/',
                     );
-                    if (sourceObj?.exists && (uidMatches || isTempProcessing)) {
-                        await deleteKey(row.source_key);
+                    const statusExists = row.status_key
+                        ? Boolean(
+                              (
+                                  await headMeta(row.status_key, {
+                                      silentNotFound: true,
+                                  })
+                              )?.exists,
+                          )
+                        : false;
+
+                    let canDeleteSource = !statusExists;
+                    if (statusExists) {
+                        let statusState = null;
+                        if (typeof getBuffer === 'function' && row.status_key) {
+                            try {
+                                const rawStatus = await getBuffer(
+                                    row.status_key,
+                                    { maxBytes: MAX_STATUS_JSON_BYTES },
+                                );
+                                if (rawStatus && rawStatus.length > 0) {
+                                    const parsed = JSON.parse(
+                                        rawStatus.toString('utf8'),
+                                    );
+                                    if (parsed && typeof parsed === 'object') {
+                                        statusState = String(
+                                            parsed.status || '',
+                                        )
+                                            .trim()
+                                            .toLowerCase();
+                                    }
+                                }
+                            } catch {
+                                statusState = null;
+                            }
+                        }
+                        if (statusState === 'queued') {
+                            canDeleteSource = true;
+                        } else if (
+                            statusState === 'error' &&
+                            isTempProcessing
+                        ) {
+                            canDeleteSource = true;
+                        } else if (
+                            isTempProcessing &&
+                            statusState !== 'running'
+                        ) {
+                            canDeleteSource = true;
+                        }
+                    }
+
+                    if (canDeleteSource) {
+                        const sourceObj = await headMeta(row.source_key, {
+                            silentNotFound: true,
+                        });
+                        const uidMatches = Boolean(
+                            row.gallery_uid &&
+                                sourceObj?.uid &&
+                                sourceObj.uid === row.gallery_uid,
+                        );
+                        if (
+                            sourceObj?.exists &&
+                            (uidMatches || isTempProcessing)
+                        ) {
+                            await deleteKey(row.source_key);
+                        }
                     }
                 }
             }
@@ -256,7 +314,21 @@ export async function sweepExpiredMultipartUploads(
     };
 }
 
-export function startMultipartSweeper() {
+export function startMultipartSweeper(options = {}) {
+    const initialDelayMs =
+        Number.isFinite(Number(options?.initialDelayMs)) &&
+        Number(options?.initialDelayMs) > 0
+            ? Math.floor(Number(options.initialDelayMs))
+            : 0;
+    const intervalMs =
+        Number.isFinite(Number(options?.intervalMs)) &&
+        Number(options?.intervalMs) > 0
+            ? Math.floor(Number(options.intervalMs))
+            : SWEEP_INTERVAL_MS;
+    const sweepFn =
+        options?.sweepExpiredMultipartUploads || sweepExpiredMultipartUploads;
+
+    let startTimer = null;
     let timer = null;
     let activeRun = null;
     let stopped = false;
@@ -268,7 +340,7 @@ export function startMultipartSweeper() {
 
         activeRun = (async () => {
             try {
-                const result = await sweepExpiredMultipartUploads(new Date());
+                const result = await sweepFn(new Date());
                 if (
                     result.scanned > 0 ||
                     result.pruned > 0 ||
@@ -277,10 +349,12 @@ export function startMultipartSweeper() {
                     console.log('[multipart-sweeper] scan result', result);
                 }
             } catch (err) {
-                console.error(
-                    '[multipart-sweeper] cleanup iteration failed',
-                    err,
-                );
+                if (!stopped) {
+                    console.error(
+                        '[multipart-sweeper] cleanup iteration failed',
+                        err,
+                    );
+                }
             } finally {
                 activeRun = null;
             }
@@ -289,17 +363,41 @@ export function startMultipartSweeper() {
         return activeRun;
     };
 
-    timer = setInterval(() => {
-        void runOnce();
-    }, SWEEP_INTERVAL_MS);
-    if (typeof timer.unref === 'function') {
-        timer.unref();
-    }
+    const schedulePeriodic = () => {
+        if (stopped) {
+            return;
+        }
+        timer = setInterval(() => {
+            void runOnce();
+        }, intervalMs);
+        if (typeof timer.unref === 'function') {
+            timer.unref();
+        }
+    };
 
-    void runOnce();
+    if (initialDelayMs > 0) {
+        startTimer = setTimeout(() => {
+            startTimer = null;
+            if (stopped) {
+                return;
+            }
+            void runOnce();
+            schedulePeriodic();
+        }, initialDelayMs);
+        if (typeof startTimer.unref === 'function') {
+            startTimer.unref();
+        }
+    } else {
+        void runOnce();
+        schedulePeriodic();
+    }
 
     return async function stopSweeper() {
         stopped = true;
+        if (startTimer) {
+            clearTimeout(startTimer);
+            startTimer = null;
+        }
         if (timer) {
             clearInterval(timer);
             timer = null;

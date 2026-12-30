@@ -925,10 +925,12 @@ test('Stage 2 server-health: returns only safe numeric telemetry with idle/busy/
         'activeVideoUploads',
         'freeDiskGb',
         'maxConcurrentVideoUploads',
+        'oldestQueuedSec',
         'queuedJobs',
         'status',
     ]);
     assert.equal(idle.status, 'idle');
+    assert.equal(idle.oldestQueuedSec, 0);
     assert.equal(idle.freeDiskGb, 20);
 
     const busy = await computeServerHealth({

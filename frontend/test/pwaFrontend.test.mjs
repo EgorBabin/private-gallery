@@ -650,10 +650,13 @@ describe('offlinePreviewCache — resolvePreviewSrc, pinning & validation', () =
 });
 
 describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservation, eviction & nav hygiene', () => {
-  it('install calls skipWaiting and activate prunes obsolete caches then claims clients', async () => {
+  it('install calls skipWaiting and activate prunes obsolete caches (including legacy pg-shell-v1) then claims clients', async () => {
     const cachesImpl = createMockCaches({
       'pg-previews-v1': {},
-      'pg-shell-v1': {},
+      'pg-shell-v2': {},
+      'pg-shell-v1': {
+        'https://gallery.example.com/icon-192.png': new Response('old-icon'),
+      },
       'pg-meta-v1': {},
       'pg-previews-v0': {
         'https://gallery.example.com/old': new Response('x'),
@@ -670,10 +673,11 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
     await sw.dispatchEvent('activate');
     assert.equal(sw.calls.clientsClaim, 1);
     const remaining = await cachesImpl.keys();
+    assert.equal(await cachesImpl.has('pg-shell-v1'), false);
     assert.deepEqual(remaining.sort(), [
       'pg-meta-v1',
       'pg-previews-v1',
-      'pg-shell-v1',
+      'pg-shell-v2',
     ]);
   });
 
@@ -843,7 +847,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
       'https://gallery.example.com/__pg_preview__?k=preview%2F2026%2Fa%2F1.webp&e=1',
       new Response('secret'),
     );
-    const sCache = await sw.cachesImpl.open('pg-shell-v1');
+    const sCache = await sw.cachesImpl.open('pg-shell-v2');
     await sCache.put(
       'https://gallery.example.com/index.html',
       new Response('<html></html>'),
@@ -857,7 +861,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
 
     // Private caches gone, pg-meta-v1 preserved (with offlineEnabled=false), allowedS3Origin cleared
     assert.equal(await sw.cachesImpl.has('pg-previews-v1'), false);
-    assert.equal(await sw.cachesImpl.has('pg-shell-v1'), false);
+    assert.equal(await sw.cachesImpl.has('pg-shell-v2'), false);
     assert.equal(await sw.cachesImpl.has('pg-meta-v1'), true);
 
     const k = 'preview/2026/adriatic/1.webp';
@@ -1090,7 +1094,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
       },
     });
 
-    // /auth, /login, /share/* must NOT populate pg-shell-v1
+    // /auth, /login, /share/* must NOT populate pg-shell-v2
     for (const pathName of [
       '/auth',
       '/auth/callback',
@@ -1106,7 +1110,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
       });
       assert.equal(r.status, 200);
     }
-    assert.equal(await sw.cachesImpl.has('pg-shell-v1'), false);
+    assert.equal(await sw.cachesImpl.has('pg-shell-v2'), false);
 
     // /assets/Lightbox-OLD.js returning Caddy SPA text/html fallback must NOT be cached
     const spaFallbackAsset = await sw.dispatchEvent('fetch', {
@@ -1115,7 +1119,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
       ),
     });
     assert.equal(spaFallbackAsset.status, 200);
-    const shellStore = sw.cachesImpl._stores.get('pg-shell-v1');
+    const shellStore = sw.cachesImpl._stores.get('pg-shell-v2');
     assert.equal(
       shellStore?.has('https://gallery.example.com/assets/Lightbox-OLD.js') ||
         false,
@@ -1309,7 +1313,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
 
     // None of the stale in-flight fetches may re-populate Cache Storage!
     assert.equal(await sw.cachesImpl.has('pg-previews-v1'), false);
-    assert.equal(await sw.cachesImpl.has('pg-shell-v1'), false);
+    assert.equal(await sw.cachesImpl.has('pg-shell-v2'), false);
 
     // Re-pin S3 origin for subsequent session tests (CLEAR_ALL_CACHES wiped pinned origin)
     await sw.dispatchEvent('message', {
@@ -1420,9 +1424,9 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
     assert.equal(stored[0].name, 'beach.jpg');
     assert.equal(stored[1].name, 'clip.mp4');
 
-    // Sending 18 files (> 15) saves 15 and redirects with ?received=1&dropped=3
+    // Sending 153 files (> 150) saves 150 and redirects with ?received=1&dropped=3
     const overflowForm = new FormData();
-    for (let i = 1; i <= 18; i += 1) {
+    for (let i = 1; i <= 153; i += 1) {
       overflowForm.append(
         'media',
         new File([`bytes-${i}`], `img-${i}.jpg`, { type: 'image/jpeg' }),
@@ -1442,7 +1446,7 @@ describe('public/sw.js — clientId isolation, fail-closed SSRF, meta preservati
       overflowRes.headers.get('location'),
       'https://gallery.example.com/share-target?received=1&dropped=3',
     );
-    assert.equal((sw.idbImpl._stores.get('shared_files') || []).length, 15);
+    assert.equal((sw.idbImpl._stores.get('shared_files') || []).length, 150);
 
     // Seed cached shell via '/' navigation online, then verify offline /share-target falls back to shell
     await sw.dispatchEvent('fetch', {
@@ -1536,7 +1540,7 @@ describe('clearAllOfflineCaches — instant security wipe preserving non-private
         'https://gallery.example.com/__pg_preview__?k=preview%2F2026%2Fa%2F1.webp&e=1':
           new Response('x'),
       },
-      [`${CACHE_PREFIX}shell-v1`]: {
+      [`${CACHE_PREFIX}shell-v2`]: {
         'https://gallery.example.com/index.html': new Response('html'),
       },
       [META_CACHE_NAME]: {

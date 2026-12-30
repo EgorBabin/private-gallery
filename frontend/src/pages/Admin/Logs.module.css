@@ -1,0 +1,16 @@
+/* Корневой шрифт проекта 2rem (32px) — все размеры строго в px */
+.checkboxLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkboxLabel input[type='checkbox'] {
+  flex: 0 0 auto;
+  margin: 0;
+}

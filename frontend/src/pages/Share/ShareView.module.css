@@ -28,6 +28,13 @@
   min-width: 0;
 }
 
+.titleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
 .title {
   margin: 0;
   font-size: 24px;
@@ -48,25 +55,49 @@
 .filterGroup {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
   border-radius: 999px;
   border: 1px solid var(--color-border);
   background: var(--color-background-elevated);
+  min-width: 0;
 }
 
 .filterChip {
-  height: 28px;
-  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 11px;
   border-radius: 999px;
   background: transparent;
   color: var(--color-text-secondary);
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px + var(--ui-text-boost, 0px));
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.filterIcon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  opacity: 0.85;
+}
+
+.filterLabelText {
+  line-height: 1;
+}
+
+.filterCount {
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.82;
 }
 
 .filterChip:hover {
@@ -76,6 +107,10 @@
 .filterChipActive {
   color: var(--color-text-primary);
   background: rgba(95, 142, 255, 0.2);
+}
+
+.filterChipActive .filterCount {
+  opacity: 1;
 }
 
 .gridWrap {
@@ -115,11 +150,17 @@
   cursor: pointer;
   content-visibility: auto;
   contain-intrinsic-size: auto 160px;
+  transition: transform 140ms ease;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .item:focus-visible {
   outline: 2px solid var(--accent-1);
   outline-offset: 2px;
+}
+
+.item:active {
+  transform: scale(0.985);
 }
 
 .img,
@@ -133,16 +174,28 @@
 
 .imgPending {
   opacity: 0;
+  transform: scale(0.985);
 }
 
 .imgLoaded {
   opacity: 1;
-  transition: opacity 180ms ease;
+  transform: scale(1);
+  transition:
+    opacity 220ms ease,
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .imgInstant {
   opacity: 1;
-  transition: none;
+  transform: scale(1);
+  transition: transform 240ms ease;
+}
+
+@media (any-hover: hover) {
+  .item:hover .imgLoaded,
+  .item:hover .imgInstant {
+    transform: scale(1.02);
+  }
 }
 
 .videoPill {
@@ -154,13 +207,13 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  min-height: 22px;
   padding: 0 7px;
   border-radius: 999px;
   background: rgba(6, 10, 16, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #f4f7fc;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
@@ -276,11 +329,13 @@
 /* --- Scroll to top button --- */
 .scrollTopFab {
   position: fixed;
-  right: calc(20px + env(safe-area-inset-right, 0px));
-  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  right: max(16px, env(safe-area-inset-right, 0px));
+  bottom: max(18px, env(safe-area-inset-bottom, 0px));
   z-index: 50;
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: 999px;
   border: 1px solid var(--color-border-strong);
   background: var(--color-header-bg-solid);
@@ -306,13 +361,24 @@
   height: 18px;
 }
 
+@media (max-width: 640px) {
+  :global(html[data-offline-banner='true']) .scrollTopFab {
+    bottom: calc(max(18px, env(safe-area-inset-bottom, 0px)) + 72px);
+  }
+}
+
 @media (max-width: 600px) {
   .header {
     padding: 14px 12px 12px;
   }
 
   .title {
-    font-size: 20px;
+    font-size: calc(20px + var(--ui-text-boost, 0px));
+  }
+
+  .filterChip {
+    padding: 6px 9px;
+    gap: 4px;
   }
 
   .gridWrap {
@@ -320,8 +386,20 @@
   }
 }
 
+@media (max-width: 420px) {
+  .filterIcon {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skeleton::after {
     animation: none;
+  }
+
+  .item,
+  .imgLoaded,
+  .imgInstant {
+    transition: none;
   }
 }

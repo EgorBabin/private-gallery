@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import pool from '../db.js';
 import { ensureSchema } from './schema.js';
+import { stripControlAndBidi, truncateCodePoints } from './textSanitize.js';
 
 export const UPLOAD_TOKEN_PREFIX = 'pg_up_';
 export const UPLOAD_TOKEN_RE = /^pg_up_[A-Za-z0-9_-]{32,64}$/;
@@ -58,21 +59,11 @@ export function sanitizeUploadTokenLabel(raw) {
     if (raw === undefined || raw === null) {
         return UPLOAD_TOKEN_DEFAULT_LABEL;
     }
-    const str = String(raw);
-    let cleaned = '';
-    for (let i = 0; i < str.length; i += 1) {
-        const code = str.charCodeAt(i);
-        if (code >= 0x20 && code !== 0x7f) {
-            cleaned += str[i];
-        } else {
-            cleaned += ' ';
-        }
-    }
-    const trimmed = cleaned
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, UPLOAD_TOKEN_MAX_LABEL_LEN)
-        .trim();
+    const cleaned = stripControlAndBidi(raw).replace(/\s+/g, ' ').trim();
+    const trimmed = truncateCodePoints(
+        cleaned,
+        UPLOAD_TOKEN_MAX_LABEL_LEN,
+    ).trim();
     return trimmed || UPLOAD_TOKEN_DEFAULT_LABEL;
 }
 
@@ -188,7 +179,9 @@ export async function createUploadToken(
         return runCreate(deps.query);
     }
 
-    const client = await pool.connect();
+    const dbPool = deps.pool || pool;
+    const client = await dbPool.connect();
+    let rollbackFailed = false;
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock($1, $2)', [
@@ -201,10 +194,14 @@ export async function createUploadToken(
         await client.query('COMMIT');
         return result;
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+            await client.query('ROLLBACK');
+        } catch {
+            rollbackFailed = true;
+        }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackFailed);
     }
 }
 

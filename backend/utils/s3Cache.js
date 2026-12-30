@@ -43,8 +43,43 @@ return 1
 // (worker) не может его сбросить, поэтому TTL маленький.
 const MEMORY_TTL_MS = 60 * 1000;
 const MEMORY_MAX_ENTRIES = 500;
+export const LOCAL_GENERATIONS_MAX_ENTRIES = 2000;
 const memoryCache = new Map();
 const localGenerations = new Map();
+
+function localGenGet(genKey) {
+    if (!localGenerations.has(genKey)) {
+        return 0;
+    }
+    const value = localGenerations.get(genKey);
+    // Обновляем позицию для LRU
+    localGenerations.delete(genKey);
+    localGenerations.set(genKey, value);
+    return value;
+}
+
+function localGenSet(genKey, value) {
+    if (localGenerations.has(genKey)) {
+        localGenerations.delete(genKey);
+    } else {
+        while (localGenerations.size >= LOCAL_GENERATIONS_MAX_ENTRIES) {
+            const oldestKey = localGenerations.keys().next().value;
+            if (oldestKey === undefined) {
+                break;
+            }
+            localGenerations.delete(oldestKey);
+        }
+    }
+    localGenerations.set(genKey, value);
+}
+
+export function getLocalGenerationsSizeForTests() {
+    return localGenerations.size;
+}
+
+export function resetLocalGenerationsForTests() {
+    localGenerations.clear();
+}
 
 function getRawRedisClientSafe() {
     if (typeof redisModule.getRawRedisClient === 'function') {
@@ -136,19 +171,19 @@ function debug(...args) {
 async function getGenerationByKey(genKey) {
     const client = getRedisClient();
     if (!client) {
-        return localGenerations.get(genKey) || 0;
+        return localGenGet(genKey);
     }
     try {
         const raw = await client.get(genKey);
         return Number(raw) || 0;
     } catch {
-        return localGenerations.get(genKey) || 0;
+        return localGenGet(genKey);
     }
 }
 
 async function bumpGenerationByKey(genKey) {
-    const nextLocal = (localGenerations.get(genKey) || 0) + 1;
-    localGenerations.set(genKey, nextLocal);
+    const nextLocal = localGenGet(genKey) + 1;
+    localGenSet(genKey, nextLocal);
     const client = getRedisClient();
     if (!client) {
         return nextLocal;
@@ -157,7 +192,7 @@ async function bumpGenerationByKey(genKey) {
         const next = await client.incr(genKey);
         await client.expire(genKey, GEN_TTL_SEC).catch(() => {});
         const numeric = Number(next) || nextLocal;
-        localGenerations.set(genKey, numeric);
+        localGenSet(genKey, numeric);
         return numeric;
     } catch {
         return nextLocal;
@@ -216,7 +251,7 @@ export async function setPreviewCache(prefix, items, opts = {}) {
     if (!client) {
         if (
             expectedGeneration !== null &&
-            (localGenerations.get(genKey) || 0) !== expectedGeneration
+            localGenGet(genKey) !== expectedGeneration
         ) {
             return false;
         }
@@ -246,7 +281,7 @@ export async function setPreviewCache(prefix, items, opts = {}) {
         debug(`[Redis] Cache write failed for ${prefix}:`, err.message);
         if (
             expectedGeneration !== null &&
-            (localGenerations.get(genKey) || 0) !== expectedGeneration
+            localGenGet(genKey) !== expectedGeneration
         ) {
             return false;
         }
@@ -380,7 +415,7 @@ export async function setMediaIndex(prefix, entries, opts = {}) {
     if (!client) {
         if (
             expectedGeneration !== null &&
-            (localGenerations.get(genKey) || 0) !== expectedGeneration
+            localGenGet(genKey) !== expectedGeneration
         ) {
             return false;
         }
@@ -438,7 +473,7 @@ export async function setMediaIndex(prefix, entries, opts = {}) {
         debug(`[Redis] Media index write failed for ${prefix}:`, err.message);
         if (
             expectedGeneration !== null &&
-            (localGenerations.get(genKey) || 0) !== expectedGeneration
+            localGenGet(genKey) !== expectedGeneration
         ) {
             return false;
         }

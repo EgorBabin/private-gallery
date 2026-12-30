@@ -1,21 +1,154 @@
 import { t } from '../i18n/index.js';
-import { getCsrfToken } from './csrfToken.js';
+import {
+  normalizeServerErrorMessage,
+  parseRetryAfterSeconds,
+} from './apiResponse.js';
+import { getCsrfToken, isInvalidCsrfResponse } from './csrfToken.js';
 import { registerServiceWorker } from './offlinePreviewCache.js';
 
 const PUSH_CONFIG_API = '/api/push/config';
+const PUSH_PREFERENCES_API = '/api/push/preferences';
 const PUSH_SUBSCRIBE_API = '/api/push/subscribe';
 const PUSH_TEST_API = '/api/push/test';
 const BASE64URL_RE = /^[A-Za-z0-9\-_]+=*$/;
 
+export const DEFAULT_PUSH_PREFERENCES = Object.freeze({
+  newMedia: true,
+  guestDrops: true,
+  ownUploadsDone: true,
+  captions: false,
+});
+
+const PUSH_PREFERENCE_KEYS = Object.freeze([
+  'newMedia',
+  'guestDrops',
+  'ownUploadsDone',
+  'captions',
+]);
+
+let cachedPushState = {
+  loaded: false,
+  enabled: false,
+  publicKey: null,
+  subscribedEndpoints: null,
+  preferences: { ...DEFAULT_PUSH_PREFERENCES },
+};
+let preferencesMutationSeq = 0;
+let lastPrefWriteSeq = 0;
+let inflightPrefMutations = 0;
+
+export function normalizePushPreferences(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    newMedia:
+      typeof src.newMedia === 'boolean'
+        ? src.newMedia
+        : DEFAULT_PUSH_PREFERENCES.newMedia,
+    guestDrops:
+      typeof src.guestDrops === 'boolean'
+        ? src.guestDrops
+        : DEFAULT_PUSH_PREFERENCES.guestDrops,
+    ownUploadsDone:
+      typeof src.ownUploadsDone === 'boolean'
+        ? src.ownUploadsDone
+        : DEFAULT_PUSH_PREFERENCES.ownUploadsDone,
+    captions:
+      typeof src.captions === 'boolean'
+        ? src.captions
+        : DEFAULT_PUSH_PREFERENCES.captions,
+  };
+}
+
+export function getVisiblePushPreferenceKeys(canEdit = false) {
+  return canEdit
+    ? ['newMedia', 'guestDrops', 'ownUploadsDone', 'captions']
+    : ['newMedia', 'guestDrops', 'captions'];
+}
+
+export function areAllPushCategoriesMuted(preferences, canEdit = false) {
+  const normalized = normalizePushPreferences(preferences);
+  return getVisiblePushPreferenceKeys(canEdit).every(
+    (key) => normalized[key] === false,
+  );
+}
+
+export function getCachedPushState() {
+  return {
+    enabled: cachedPushState.enabled,
+    publicKey: cachedPushState.publicKey,
+    subscribedEndpoints: Array.isArray(cachedPushState.subscribedEndpoints)
+      ? [...cachedPushState.subscribedEndpoints]
+      : null,
+    preferences: normalizePushPreferences(cachedPushState.preferences),
+  };
+}
+
+function validatePreferencePatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return { ok: false, patch: null };
+  }
+  const entries = Object.entries(patch);
+  if (entries.length === 0) {
+    return { ok: false, patch: null };
+  }
+  const clean = {};
+  for (const [key, value] of entries) {
+    if (!PUSH_PREFERENCE_KEYS.includes(key) || typeof value !== 'boolean') {
+      return { ok: false, patch: null };
+    }
+    clean[key] = value;
+  }
+  return { ok: true, patch: clean };
+}
+
+function extractSubscribePreferences(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const clean = {};
+  for (const key of PUSH_PREFERENCE_KEYS) {
+    if (typeof raw[key] === 'boolean') {
+      clean[key] = raw[key];
+    }
+  }
+  if (Object.keys(clean).length === 0) {
+    return null;
+  }
+  return normalizePushPreferences(clean);
+}
+
 async function fallbackMutatingFetch(url, init = {}) {
+  const sendWithToken = (csrfToken) => {
+    const headers = new Headers(init.headers || undefined);
+    headers.set('X-CSRF-Token', csrfToken);
+    return fetch(url, {
+      credentials: 'include',
+      ...init,
+      headers,
+    });
+  };
+
   const token = await getCsrfToken();
-  const headers = new Headers(init.headers || undefined);
-  headers.set('X-CSRF-Token', token);
-  return fetch(url, {
-    credentials: 'include',
-    ...init,
-    headers,
-  });
+  const res = await sendWithToken(token);
+  if (res.status === 403) {
+    let data = null;
+    try {
+      const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+      if (ct.includes('application/json') && typeof res.clone === 'function') {
+        data = await res.clone().json();
+      }
+    } catch {
+      data = null;
+    }
+    if (isInvalidCsrfResponse(res.status, data)) {
+      const refreshedToken = await getCsrfToken({
+        forceRefresh: true,
+        failedToken: token,
+      });
+      return sendWithToken(refreshedToken);
+    }
+  }
+  return res;
 }
 
 export function urlBase64ToUint8Array(base64String) {
@@ -89,21 +222,30 @@ function keysEqual(a, b) {
   return true;
 }
 
-async function fetchPushConfig(fetchImpl = fetch) {
+export async function fetchPushConfig(fetchImpl = fetch) {
+  const startPrefSeq = preferencesMutationSeq;
   try {
     const res = await fetchImpl(PUSH_CONFIG_API, {
       credentials: 'include',
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
+      const status = Number(res.status) || 0;
+      const isTransientError = status === 0 || status >= 500 || status === 429;
       return {
         ok: false,
-        enabled: false,
-        publicKey: null,
-        subscribedEndpoints: null,
+        networkError: isTransientError,
+        status,
+        enabled: isTransientError ? cachedPushState.enabled : false,
+        publicKey: isTransientError ? cachedPushState.publicKey : null,
+        subscribedEndpoints:
+          isTransientError && Array.isArray(cachedPushState.subscribedEndpoints)
+            ? [...cachedPushState.subscribedEndpoints]
+            : null,
+        preferences: normalizePushPreferences(cachedPushState.preferences),
       };
     }
-    const data = await res.json();
+    const data = typeof res.json === 'function' ? await res.json() : {};
     const publicKey =
       typeof data?.publicKey === 'string' && data.publicKey.trim()
         ? data.publicKey.trim()
@@ -112,14 +254,135 @@ async function fetchPushConfig(fetchImpl = fetch) {
     const subscribedEndpoints = Array.isArray(data?.subscribedEndpoints)
       ? data.subscribedEndpoints.filter((item) => typeof item === 'string')
       : null;
-    return { ok: true, enabled, publicKey, subscribedEndpoints };
+    const serverPreferences = normalizePushPreferences(
+      data?.preferences ?? data?.payload?.preferences,
+    );
+    const stalePreferences =
+      inflightPrefMutations > 0 || preferencesMutationSeq !== startPrefSeq;
+    const effectivePreferences = stalePreferences
+      ? normalizePushPreferences(cachedPushState.preferences)
+      : serverPreferences;
+    cachedPushState = {
+      loaded: true,
+      enabled,
+      publicKey,
+      subscribedEndpoints,
+      preferences: effectivePreferences,
+    };
+    return {
+      ok: true,
+      networkError: false,
+      status: Number(res.status) || 200,
+      enabled,
+      publicKey,
+      subscribedEndpoints,
+      preferences: { ...effectivePreferences },
+    };
   } catch {
     return {
       ok: false,
-      enabled: false,
-      publicKey: null,
-      subscribedEndpoints: null,
+      networkError: true,
+      status: 0,
+      enabled: cachedPushState.enabled,
+      publicKey: cachedPushState.publicKey,
+      subscribedEndpoints: Array.isArray(cachedPushState.subscribedEndpoints)
+        ? [...cachedPushState.subscribedEndpoints]
+        : null,
+      preferences: normalizePushPreferences(cachedPushState.preferences),
     };
+  }
+}
+
+export async function updatePushPreferences(csrfFetch, patch) {
+  const checked = validatePreferencePatch(patch);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      preferences: normalizePushPreferences(cachedPushState.preferences),
+      error: t('push.prefSaveError'),
+    };
+  }
+
+  const doFetch =
+    typeof csrfFetch === 'function' ? csrfFetch : fallbackMutatingFetch;
+  const reqSeq = ++preferencesMutationSeq;
+  inflightPrefMutations += 1;
+
+  try {
+    const res = await doFetch(PUSH_PREFERENCES_API, {
+      method: 'PUT',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(checked.patch),
+    });
+
+    let data = null;
+    try {
+      data = typeof res.json === 'function' ? await res.json() : null;
+    } catch {
+      data = null;
+    }
+
+    const status = Number(res.status) || 0;
+    if (!res.ok) {
+      const retryAfterSec = parseRetryAfterSeconds(res);
+      let error;
+      if (status === 401) {
+        error = t('errors.sessionExpired');
+      } else if (
+        status === 429 ||
+        status === 408 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        data?.code
+      ) {
+        error = normalizeServerErrorMessage('', status, {
+          code: data?.code,
+          retryAfterSec,
+          fallback: t('push.prefSaveError'),
+        });
+      } else {
+        error = t('push.prefSaveError');
+      }
+      return {
+        ok: false,
+        preferences: normalizePushPreferences(cachedPushState.preferences),
+        error,
+      };
+    }
+
+    const rawPreferences = data?.preferences ?? data?.payload?.preferences;
+    const nextPreferences =
+      rawPreferences && typeof rawPreferences === 'object'
+        ? normalizePushPreferences(rawPreferences)
+        : normalizePushPreferences({
+            ...cachedPushState.preferences,
+            ...checked.patch,
+          });
+    if (reqSeq >= lastPrefWriteSeq) {
+      lastPrefWriteSeq = reqSeq;
+      cachedPushState = {
+        ...cachedPushState,
+        preferences: nextPreferences,
+      };
+    }
+
+    return {
+      ok: true,
+      preferences: normalizePushPreferences(cachedPushState.preferences),
+      error: null,
+    };
+  } catch {
+    return {
+      ok: false,
+      preferences: normalizePushPreferences(cachedPushState.preferences),
+      error: t('errors.noServerConnection'),
+    };
+  } finally {
+    inflightPrefMutations = Math.max(0, inflightPrefMutations - 1);
   }
 }
 
@@ -153,11 +416,13 @@ export async function getPushState({ fetchImpl = fetch } = {}) {
     return {
       supported: false,
       serverEnabled: false,
+      networkError: false,
       requiresIosInstall: false,
       permission: 'unsupported',
       subscribed: false,
       endpoint: null,
       publicKey: null,
+      preferences: normalizePushPreferences(cachedPushState.preferences),
     };
   }
 
@@ -167,9 +432,15 @@ export async function getPushState({ fetchImpl = fetch } = {}) {
 
   if (requiresIosInstall) {
     const cfg = await fetchPushConfig(fetchImpl);
+    const serverEnabled = cfg.networkError
+      ? cachedPushState.loaded
+        ? cachedPushState.enabled
+        : true
+      : cfg.enabled;
     return {
       supported: false,
-      serverEnabled: cfg.enabled,
+      serverEnabled,
+      networkError: Boolean(cfg.networkError),
       requiresIosInstall: true,
       permission:
         typeof Notification !== 'undefined'
@@ -178,6 +449,7 @@ export async function getPushState({ fetchImpl = fetch } = {}) {
       subscribed: false,
       endpoint: null,
       publicKey: cfg.publicKey,
+      preferences: cfg.preferences,
     };
   }
 
@@ -186,11 +458,13 @@ export async function getPushState({ fetchImpl = fetch } = {}) {
     return {
       supported: false,
       serverEnabled: false,
+      networkError: false,
       requiresIosInstall: false,
       permission: 'unsupported',
       subscribed: false,
       endpoint: null,
       publicKey: null,
+      preferences: normalizePushPreferences(cachedPushState.preferences),
     };
   }
 
@@ -208,25 +482,36 @@ export async function getPushState({ fetchImpl = fetch } = {}) {
     endpoint = null;
   }
 
+  const serverEnabled = cfg.networkError
+    ? cachedPushState.loaded
+      ? cachedPushState.enabled
+      : true
+    : cfg.enabled;
+
   const subscribed =
     Boolean(endpoint) &&
     permission === 'granted' &&
-    cfg.enabled &&
+    serverEnabled &&
     (cfg.subscribedEndpoints === null ||
       cfg.subscribedEndpoints.includes(endpoint));
 
   return {
-    supported: browserSupported && cfg.enabled,
-    serverEnabled: cfg.enabled,
+    supported: browserSupported && serverEnabled,
+    serverEnabled,
+    networkError: Boolean(cfg.networkError),
     requiresIosInstall: false,
     permission,
     subscribed,
     endpoint,
     publicKey: cfg.publicKey,
+    preferences: cfg.preferences,
   };
 }
 
-export async function subscribeToPush(csrfFetch) {
+export async function subscribeToPush(
+  csrfFetch,
+  { preferences, fetchImpl = fetch } = {},
+) {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
     return {
       ok: false,
@@ -265,6 +550,7 @@ export async function subscribeToPush(csrfFetch) {
     };
   }
 
+  // Strictly synchronous user-gesture call path (iOS Safari 16.4+ & Firefox)
   let permission = Notification.permission;
   if (permission === 'default') {
     try {
@@ -288,9 +574,20 @@ export async function subscribeToPush(csrfFetch) {
     };
   }
 
+  const validatedPreferences = extractSubscribePreferences(preferences);
   const doFetch =
     typeof csrfFetch === 'function' ? csrfFetch : fallbackMutatingFetch;
-  const cfg = await fetchPushConfig(fetch);
+  const cfg = await fetchPushConfig(fetchImpl);
+  if (!cfg.ok && cfg.networkError) {
+    return {
+      ok: false,
+      subscribed: false,
+      requiresIosInstall: false,
+      permission,
+      reason: 'network_error',
+      message: t('errors.noServerConnection'),
+    };
+  }
   if (!cfg.enabled || !cfg.publicKey) {
     return {
       ok: false,
@@ -394,6 +691,15 @@ export async function subscribeToPush(csrfFetch) {
     };
   }
 
+  const bodyPayload = {
+    endpoint,
+    keys: { p256dh, auth },
+  };
+  if (validatedPreferences) {
+    bodyPayload.preferences = validatedPreferences;
+  }
+
+  let savedPreferences = validatedPreferences || cfg.preferences;
   try {
     const res = await doFetch(PUSH_SUBSCRIBE_API, {
       method: 'POST',
@@ -401,24 +707,26 @@ export async function subscribeToPush(csrfFetch) {
         Accept: 'application/json',
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        endpoint,
-        keys: { p256dh, auth },
-      }),
+      body: JSON.stringify(bodyPayload),
     });
     if (!res.ok) {
       await rollbackSubscription();
-      let serverMsg = t('errors.pushSaveFailed');
+      const retryAfterSec = parseRetryAfterSeconds(res);
+      let errData = null;
       try {
-        const errData = await res.json();
-        if (typeof errData?.message === 'string' && errData.message.trim()) {
-          serverMsg = errData.message.trim();
-        } else if (typeof errData?.error === 'string' && errData.error.trim()) {
-          serverMsg = errData.error.trim();
-        }
+        errData = typeof res.json === 'function' ? await res.json() : null;
       } catch {
-        // ignore JSON parse error
+        errData = null;
       }
+      const rawServerMsg =
+        (typeof errData?.message === 'string' && errData.message.trim()) ||
+        (typeof errData?.error === 'string' && errData.error.trim()) ||
+        '';
+      const serverMsg = normalizeServerErrorMessage(rawServerMsg, res.status, {
+        code: errData?.code,
+        retryAfterSec,
+        fallback: t('errors.pushSaveFailed'),
+      });
       return {
         ok: false,
         subscribed: false,
@@ -427,6 +735,16 @@ export async function subscribeToPush(csrfFetch) {
         reason: 'server_error',
         message: serverMsg,
       };
+    }
+
+    try {
+      const okData = typeof res.json === 'function' ? await res.json() : null;
+      const rawOkPrefs = okData?.preferences ?? okData?.payload?.preferences;
+      if (rawOkPrefs && typeof rawOkPrefs === 'object') {
+        savedPreferences = normalizePushPreferences(rawOkPrefs);
+      }
+    } catch {
+      // ignore optional JSON parse error
     }
   } catch {
     await rollbackSubscription();
@@ -440,12 +758,21 @@ export async function subscribeToPush(csrfFetch) {
     };
   }
 
+  const normalizedSaved = normalizePushPreferences(savedPreferences);
+  preferencesMutationSeq += 1;
+  lastPrefWriteSeq = preferencesMutationSeq;
+  cachedPushState = {
+    ...cachedPushState,
+    preferences: normalizedSaved,
+  };
+
   return {
     ok: true,
     subscribed: true,
     requiresIosInstall: false,
     permission,
     endpoint,
+    preferences: { ...normalizedSaved },
   };
 }
 
@@ -477,6 +804,15 @@ export async function unsubscribeFromPush(
     typeof csrfFetch === 'function' ? csrfFetch : fallbackMutatingFetch;
 
   if (silent) {
+    preferencesMutationSeq += 1;
+    lastPrefWriteSeq = preferencesMutationSeq;
+    cachedPushState = {
+      loaded: false,
+      enabled: false,
+      publicKey: null,
+      subscribedEndpoints: null,
+      preferences: { ...DEFAULT_PUSH_PREFERENCES },
+    };
     if (sub) {
       try {
         await sub.unsubscribe();
@@ -590,7 +926,7 @@ export async function sendTestPush(csrfFetch, { getSubscription } = {}) {
 
     let data = null;
     try {
-      data = await res.json();
+      data = typeof res.json === 'function' ? await res.json() : null;
     } catch {
       data = null;
     }
@@ -601,15 +937,30 @@ export async function sendTestPush(csrfFetch, { getSubscription } = {}) {
     const status = Number(res.status) || 0;
 
     if (!res.ok) {
+      const retryAfterSec = parseRetryAfterSeconds(res);
       let message;
       if (status === 429) {
-        message = t('errors.http429');
+        message = normalizeServerErrorMessage('', 429, {
+          code: data?.code,
+          retryAfterSec,
+          fallback: t('errors.http429'),
+        });
       } else if (status === 404) {
         message = t('account.testPushNotFound');
       } else if (status === 503) {
         message = t('errors.pushServerDisabled');
       } else if (status === 401) {
         message = t('errors.sessionExpired');
+      } else if (
+        status === 408 ||
+        status === 502 ||
+        status === 504 ||
+        data?.code
+      ) {
+        message = normalizeServerErrorMessage('', status, {
+          code: data?.code,
+          fallback: t('account.testPushFailed'),
+        });
       } else {
         message = t('account.testPushFailed');
       }

@@ -93,3 +93,13 @@
   height: 16px;
   flex: 0 0 auto;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .backButton {
+    transition: none;
+  }
+
+  .backButton:active {
+    transform: none;
+  }
+}

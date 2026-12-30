@@ -2,19 +2,72 @@ import { useCallback, useSyncExternalStore } from 'react';
 import {
   isIosDevice,
   isStandaloneDisplayMode,
-} from '@/utils/pushNotifications';
+} from '../utils/pushNotifications.js';
 
 export const INSTALL_DISMISSED_STORAGE_KEY = 'pg_install_dismissed';
 
 const listeners = new Set();
 
-function readDismissedFlag() {
+function readDismissedFlag(storage) {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return false;
-    return window.localStorage.getItem(INSTALL_DISMISSED_STORAGE_KEY) === '1';
+    const store =
+      storage ??
+      (typeof window !== 'undefined' && window.localStorage
+        ? window.localStorage
+        : null);
+    if (!store) return false;
+    return store.getItem(INSTALL_DISMISSED_STORAGE_KEY) === '1';
   } catch {
     return false;
   }
+}
+
+export function detectInstallPlatform({
+  navImpl,
+  winImpl,
+  canPromptNative = false,
+} = {}) {
+  const nav = navImpl ?? (typeof navigator !== 'undefined' ? navigator : null);
+  const ua = String(nav?.userAgent || '');
+  const isIos = isIosDevice(nav);
+  const isFirefox = /Firefox/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const isFirefoxAndroid = !isIos && isFirefox && isAndroid;
+  const isFirefoxDesktop =
+    !isIos && isFirefox && !isAndroid && !/Mobile|Tablet/i.test(ua);
+  const isSafariMac =
+    !isIos &&
+    /Macintosh|Mac OS X/i.test(ua) &&
+    /Safari/i.test(ua) &&
+    !/Chrome|Chromium|CriOS|Edg|OPR|Opera|Firefox|FxiOS|Vivaldi|Brave/i.test(
+      ua,
+    );
+
+  const isStandalone = isStandaloneDisplayMode(winImpl, nav);
+  const nativeReady = Boolean(canPromptNative) && !isStandalone;
+
+  let installPlatform = 'manual';
+  if (nativeReady) {
+    installPlatform = 'native';
+  } else if (isIos) {
+    installPlatform = 'ios';
+  } else if (isFirefoxAndroid) {
+    installPlatform = 'firefox-android';
+  } else if (isFirefoxDesktop) {
+    installPlatform = 'firefox-desktop';
+  } else if (isSafariMac) {
+    installPlatform = 'safari-mac';
+  }
+
+  return {
+    isStandalone,
+    isIos,
+    isFirefoxAndroid,
+    isFirefoxDesktop,
+    isSafariMac,
+    canPromptNative: nativeReady,
+    installPlatform,
+  };
 }
 
 let deferredPromptEvent = null;
@@ -23,16 +76,32 @@ let initialized = false;
 let snapshot = buildSnapshot();
 
 function buildSnapshot() {
-  const isStandalone = installedInSession || isStandaloneDisplayMode();
-  const isIos = isIosDevice();
+  const detected = detectInstallPlatform({
+    canPromptNative: Boolean(deferredPromptEvent) && !installedInSession,
+  });
+  const isStandalone = installedInSession || detected.isStandalone;
   const dismissed = readDismissedFlag();
-  const canPromptNative = Boolean(deferredPromptEvent) && !isStandalone;
+  const canPromptNative = detected.canPromptNative && !isStandalone;
   const shouldShowBanner =
-    !isStandalone && !dismissed && (canPromptNative || isIos);
-  const canShowMenuItem = !isStandalone && (canPromptNative || isIos);
+    !isStandalone &&
+    !dismissed &&
+    (canPromptNative ||
+      detected.isIos ||
+      detected.isFirefoxAndroid ||
+      detected.isSafariMac);
+  const canShowMenuItem = !isStandalone;
+
   return {
     isStandalone,
-    isIos,
+    isIos: detected.isIos,
+    isFirefoxAndroid: detected.isFirefoxAndroid,
+    isFirefoxDesktop: detected.isFirefoxDesktop,
+    isSafariMac: detected.isSafariMac,
+    installPlatform: canPromptNative
+      ? 'native'
+      : detected.installPlatform === 'native'
+        ? 'manual'
+        : detected.installPlatform,
     canPromptNative,
     shouldShowBanner,
     canShowMenuItem,
@@ -45,6 +114,10 @@ function updateSnapshot() {
   if (
     next.isStandalone === snapshot.isStandalone &&
     next.isIos === snapshot.isIos &&
+    next.isFirefoxAndroid === snapshot.isFirefoxAndroid &&
+    next.isFirefoxDesktop === snapshot.isFirefoxDesktop &&
+    next.isSafariMac === snapshot.isSafariMac &&
+    next.installPlatform === snapshot.installPlatform &&
     next.canPromptNative === snapshot.canPromptNative &&
     next.shouldShowBanner === snapshot.shouldShowBanner &&
     next.canShowMenuItem === snapshot.canShowMenuItem &&
@@ -150,6 +223,10 @@ export function useInstallPrompt() {
   return {
     isStandalone: state.isStandalone,
     isIos: state.isIos,
+    isFirefoxAndroid: state.isFirefoxAndroid,
+    isFirefoxDesktop: state.isFirefoxDesktop,
+    isSafariMac: state.isSafariMac,
+    installPlatform: state.installPlatform,
     canPromptNative: state.canPromptNative,
     shouldShowBanner: state.shouldShowBanner,
     canShowMenuItem: state.canShowMenuItem,

@@ -19,12 +19,13 @@
   --color-background-overlay-hover: rgba(10, 15, 23, 0.18);
 
   /* Borders and dividers */
-  --color-border: rgba(231, 237, 246, 0.1);
-  --color-border-strong: rgba(231, 237, 246, 0.16);
+  --color-border: rgba(231, 237, 246, 0.14);
+  --color-border-strong: rgba(231, 237, 246, 0.28);
+  --color-control-border: rgba(231, 237, 246, 0.44);
   --color-divider: rgba(170, 182, 200, 0.42);
 
   /* Accent */
-  --accent-1: #5f8eff;
+  --accent-1: #709bff;
   --accent-1-strong: #2f59c8;
   --accent-2: #5eb2ae;
   --muted: var(--color-text-muted);
@@ -87,44 +88,49 @@
   --color-scroll-progress-bar-box-shadow: rgba(74, 120, 230, 0.33);
 
   /* Login buttons */
-  --color-login-btn-telegram: #3f7983;
+  --color-login-btn-telegram: #336871;
   --color-login-btn-yandex: #8a473f;
-  --color-button-shadow-telegram: rgba(63, 121, 131, 0.24);
+  --color-button-shadow-telegram: rgba(51, 104, 113, 0.26);
   --color-button-shadow-yandex: rgba(138, 71, 63, 0.24);
   --color-button-border-dark: rgba(0, 0, 0, 0.18);
 
   /* Users/Admin */
-  --color-users-border: rgba(231, 237, 246, 0.2);
+  --color-users-border: rgba(231, 237, 246, 0.34);
   --color-users-bg-field: var(--color-background-input);
   --color-users-border-focus: var(--accent-1);
-  --color-users-box-shadow-focus: rgba(95, 142, 255, 0.22);
+  --color-users-box-shadow-focus: rgba(112, 155, 255, 0.26);
   --color-users-danger: var(--color-danger);
   --color-users-danger-hover: var(--color-danger-hover);
 
   /* Upload */
-  --color-upload-dropzone-border: rgba(231, 237, 246, 0.14);
+  --color-upload-dropzone-border: rgba(231, 237, 246, 0.26);
 }
 
 /* Более высокая специфичность (html:root), чтобы runtime __insertCSS из Sileo
    не перезаписывал токены состояний при подключении модуля */
 html:root {
-  /* Sileo notifications */
-  --sileo-state-success: var(--color-success);
-  --sileo-state-loading: var(--color-text-secondary);
-  --sileo-state-error: var(--color-text-danger);
-  --sileo-state-warning: var(--color-warning);
-  --sileo-state-info: var(--accent-1);
-  --sileo-state-action: var(--accent-1-strong);
-  --color-sileo-progress-strong: rgba(16, 23, 34, 0.92);
-  --color-sileo-progress-text: rgba(16, 23, 34, 0.76);
-  --color-sileo-progress-track: rgba(16, 23, 34, 0.14);
-  --color-sileo-progress-retry: #8f5900;
-  --color-sileo-progress-hint: rgba(16, 23, 34, 0.72);
-  --color-sileo-safe-bg: rgba(16, 185, 129, 0.12);
-  --color-sileo-safe-border: rgba(16, 185, 129, 0.3);
-  --color-sileo-safe-text: #0b5d44;
-  --color-sileo-safe-icon: #059669;
-  --color-sileo-safe-title: #065f46;
-  --color-sileo-safe-fill-start: #059669;
-  --color-sileo-safe-fill-end: #34d399;
+  /* Sileo notifications (elevated surface #24344d, >= 7.4:1 WCAG AAA contrast) */
+  --sileo-state-success: #5eead4;
+  --sileo-state-loading: #e2ecf8;
+  --sileo-state-error: #ffb4b4;
+  --sileo-state-warning: #fcd34d;
+  --sileo-state-info: #a8d1ff;
+  --sileo-state-action: #a8d1ff;
+  --color-sileo-surface: #24344d;
+  --color-sileo-rim: rgba(206, 226, 255, 0.68);
+  --color-sileo-shadow: rgba(0, 0, 0, 0.74);
+  --color-sileo-title: #ffffff;
+  --color-sileo-description: #e2ecf8;
+  --color-sileo-progress-strong: #ffffff;
+  --color-sileo-progress-text: #e2ecf8;
+  --color-sileo-progress-track: rgba(255, 255, 255, 0.18);
+  --color-sileo-progress-retry: #fcd34d;
+  --color-sileo-progress-hint: #d4e2f4;
+  --color-sileo-safe-bg: rgba(45, 212, 191, 0.16);
+  --color-sileo-safe-border: rgba(94, 234, 212, 0.42);
+  --color-sileo-safe-text: #e6fff9;
+  --color-sileo-safe-icon: #5eead4;
+  --color-sileo-safe-title: #5eead4;
+  --color-sileo-safe-fill-start: #2dd4bf;
+  --color-sileo-safe-fill-end: #5eead4;
 }

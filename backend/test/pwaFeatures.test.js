@@ -2088,7 +2088,7 @@ test('Schema, Caddyfile, server.js, worker.js, users.js, and .env.example enforc
     assert.match(caddyfile, /handle \/manifest\.webmanifest\s*\{/);
     assert.match(
         caddyfile,
-        /handle \/manifest\.webmanifest\s*\{[\s\S]*?Cache-Control "no-cache, no-store, must-revalidate"[\s\S]*?X-Robots-Tag "noindex, nofollow, noarchive"[\s\S]*?reverse_proxy backend:3000/,
+        /handle \/manifest\.webmanifest\s*\{[\s\S]*?Cache-Control "no-cache"[\s\S]*?X-Robots-Tag "noindex, nofollow, noarchive"[\s\S]*?reverse_proxy backend:3000/,
     );
     assert.match(caddyfile, /worker-src 'self'/);
     assert.doesNotMatch(caddyfile, /@mobileUpload\b/);
@@ -2426,10 +2426,7 @@ test('Public GET /api/app-config and dynamic GET /manifest.webmanifest serve liv
             ruManifestRes.headers.get('content-type'),
             'application/manifest+json; charset=utf-8',
         );
-        assert.equal(
-            ruManifestRes.headers.get('cache-control'),
-            'no-cache, no-store, must-revalidate',
-        );
+        assert.equal(ruManifestRes.headers.get('cache-control'), 'no-cache');
         assert.equal(
             ruManifestRes.headers.get('x-robots-tag'),
             'noindex, nofollow, noarchive',

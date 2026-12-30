@@ -53,7 +53,83 @@ const UPLOAD_STATUS_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const UPLOAD_STATUS_MAX_TOTAL_MS = 6 * 60 * 60 * 1000;
 const UPLOAD_STATUS_REQUEST_TIMEOUT_MS = 15_000;
 const UPLOAD_STATUS_BATCH_LIMIT = 20;
+const PENDING_EDITOR_FILES_TTL_MS = 60_000;
 const TERMINAL_JOB_STATUSES = new Set(['done', 'success', 'error', 'failed']);
+const BATCH_RETRY_DELAYS_MS = [1500, 3500];
+const RETRYABLE_BATCH_STATUSES = new Set([429, 503]);
+
+function isRetryableBatchError(err) {
+  if (!err || err.name === 'AbortError') {
+    return false;
+  }
+  if (typeof err.httpStatus === 'number') {
+    if (RETRYABLE_BATCH_STATUSES.has(err.httpStatus)) {
+      return true;
+    }
+    return err.httpStatus === 0 && !err.uploadFinished;
+  }
+  return err instanceof TypeError && !err.uploadFinished;
+}
+
+function createBatchAbortError() {
+  const err = new Error(t('upload.cancelledMessage'));
+  err.name = 'AbortError';
+  err.status = 'warning';
+  return err;
+}
+
+function sleepWithAbortSignal(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(createBatchAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(createBatchAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitForOnlineWithSignal(signal) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    return Promise.resolve();
+  }
+  if (signal?.aborted) {
+    return Promise.reject(createBatchAbortError());
+  }
+  if (
+    typeof window === 'undefined' ||
+    typeof window.addEventListener !== 'function'
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      window.removeEventListener('online', onOnline);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(createBatchAbortError());
+    };
+    window.addEventListener('online', onOnline, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function getCalmTransferGuidance() {
   return t('upload.calmTransferGuidance');
@@ -73,6 +149,8 @@ function createNotifyBatchId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+export const MAX_QUEUE_FILES = 150;
+
 const MAX_UPLOAD_IMAGES = Number(
   import.meta.env.VITE_MAX_UPLOAD_IMAGES ??
     import.meta.env.MAX_UPLOAD_IMAGES ??
@@ -90,7 +168,9 @@ const DEFAULT_UPLOAD_CONFIG = {
     Number.isFinite(MAX_UPLOAD_IMAGES) && MAX_UPLOAD_IMAGES > 0
       ? MAX_UPLOAD_IMAGES
       : 15,
+  maxQueueFiles: MAX_QUEUE_FILES,
   maxVideoDurationSec: 3600,
+  stripGpsByDefault: false,
   imageExtensions: IMAGE_UPLOAD_EXTENSIONS,
   videoExtensions: VIDEO_UPLOAD_EXTENSIONS,
   accept: MEDIA_UPLOAD_ACCEPT,
@@ -213,6 +293,14 @@ function mergeConfig(config) {
   if (!config || typeof config !== 'object') {
     return DEFAULT_UPLOAD_CONFIG;
   }
+  const resolvedMaxFiles =
+    Number(config.maxFiles) > 0
+      ? Number(config.maxFiles)
+      : DEFAULT_UPLOAD_CONFIG.maxFiles;
+  const resolvedMaxQueueFiles =
+    Number(config.maxQueueFiles) > 0
+      ? Math.max(resolvedMaxFiles, Math.floor(Number(config.maxQueueFiles)))
+      : Math.max(MAX_QUEUE_FILES, resolvedMaxFiles);
   return {
     ...DEFAULT_UPLOAD_CONFIG,
     ...config,
@@ -237,14 +325,13 @@ function mergeConfig(config) {
         ? Number(config.largeChunkSizeMb)
         : DEFAULT_UPLOAD_CONFIG.largeChunkSizeMb,
     multipartEnabled: config.multipartEnabled !== false,
-    maxFiles:
-      Number(config.maxFiles) > 0
-        ? Number(config.maxFiles)
-        : DEFAULT_UPLOAD_CONFIG.maxFiles,
+    maxFiles: resolvedMaxFiles,
+    maxQueueFiles: resolvedMaxQueueFiles,
     maxVideoDurationSec:
       Number(config.maxVideoDurationSec) > 0
         ? Number(config.maxVideoDurationSec)
         : DEFAULT_UPLOAD_CONFIG.maxVideoDurationSec,
+    stripGpsByDefault: Boolean(config.stripGpsByDefault),
     imageExtensions:
       Array.isArray(config.imageExtensions) && config.imageExtensions.length > 0
         ? config.imageExtensions
@@ -256,6 +343,44 @@ function mergeConfig(config) {
   };
 }
 
+/* testable-helpers:start */
+function buildBatchUploadFormData({
+  folderPath,
+  shouldNotifyFamily,
+  notifyBatchId,
+  effectiveStripGps,
+  batch,
+  useLegacyVideoFlag,
+  hasVideos,
+}) {
+  const formData = new FormData();
+  formData.append('path', folderPath);
+  formData.append('notifyFamily', shouldNotifyFamily ? 'true' : 'false');
+  formData.append('notifyBatchId', notifyBatchId);
+  if (typeof effectiveStripGps === 'boolean') {
+    formData.append('stripGps', effectiveStripGps ? 'true' : 'false');
+  }
+
+  if (batch.kind === 'video') {
+    const item = batch.items[0];
+    formData.append('image', item.file);
+    if (item.coverFile) {
+      formData.append('cover', item.coverFile);
+      formData.append('coverMap', JSON.stringify({ 0: 0 }));
+    }
+  } else {
+    for (const item of batch.items) {
+      formData.append('image', item.file);
+    }
+    if (useLegacyVideoFlag && !hasVideos) {
+      formData.append('video', 'true');
+    }
+  }
+
+  return formData;
+}
+/* testable-helpers:end */
+
 const UploadContext = createContext(null);
 
 export function UploadProvider({ children }) {
@@ -265,10 +390,12 @@ export function UploadProvider({ children }) {
 
   const isUploadingRef = useRef(false);
   const isMountedRef = useRef(true);
+  const authEndedRef = useRef(false);
   const uploadAbortRef = useRef(null);
   const activePollControllersRef = useRef(new Set());
   const activeProgressToastsRef = useRef(new Set());
   const folderListenersRef = useRef(new Set());
+  const pendingEditorFilesRef = useRef(null);
 
   // Предупреждение при закрытии вкладки только во время передачи файлов на сервер;
   // после сохранения оригиналов вкладку можно спокойно закрыть.
@@ -277,6 +404,7 @@ export function UploadProvider({ children }) {
   const abortEverything = useCallback(() => {
     uploadAbortRef.current?.abort();
     uploadAbortRef.current = null;
+    pendingEditorFilesRef.current = null;
     for (const controller of activePollControllersRef.current) {
       controller.abort();
     }
@@ -294,13 +422,22 @@ export function UploadProvider({ children }) {
 
   const handleUnauthorized = useCallback(
     async (safeDest = '/login') => {
+      authEndedRef.current = true;
       abortEverything();
       invalidateSessionCache();
       invalidateCsrfToken();
       invalidateAllGalleryCaches();
-      await clearAllOfflineCachesBounded(800);
+      await clearAllOfflineCachesBounded(800, { preserveShell: true });
       if (isMountedRef.current) {
-        nav(safeDest, { replace: true });
+        const currentPath = String(
+          window.location?.pathname || '',
+        ).toLowerCase();
+        if (currentPath === '/login' || currentPath.startsWith('/login/')) {
+          return;
+        }
+        const finalDest =
+          safeDest === '/login' ? '/login?reason=expired' : safeDest;
+        nav(finalDest, { replace: true });
       }
     },
     [abortEverything, nav],
@@ -313,6 +450,7 @@ export function UploadProvider({ children }) {
   useEffect(() => {
     isMountedRef.current = true;
     const onAuthEnded = () => {
+      authEndedRef.current = true;
       abortEverything();
     };
     window.addEventListener('gallery:logout', onAuthEnded);
@@ -363,14 +501,8 @@ export function UploadProvider({ children }) {
 
   const cancelUpload = useCallback(() => {
     const activeController = uploadAbortRef.current;
-    if (activeController) {
-      uploadAbortRef.current = null;
+    if (activeController && !activeController.signal.aborted) {
       activeController.abort();
-    }
-    isUploadingRef.current = false;
-    if (isMountedRef.current) {
-      setIsUploading(false);
-      setActiveFolderPath(null);
     }
   }, []);
 
@@ -437,6 +569,7 @@ export function UploadProvider({ children }) {
 
         while (
           isMountedRef.current &&
+          !authEndedRef.current &&
           !pollController.signal.aborted &&
           Date.now() - lastActivityAt < UPLOAD_STATUS_IDLE_TIMEOUT_MS &&
           Date.now() - startedAt < UPLOAD_STATUS_MAX_TOTAL_MS
@@ -519,7 +652,11 @@ export function UploadProvider({ children }) {
             }
           }
 
-          if (!isMountedRef.current || pollController.signal.aborted) {
+          if (
+            !isMountedRef.current ||
+            authEndedRef.current ||
+            pollController.signal.aborted
+          ) {
             return;
           }
 
@@ -569,6 +706,9 @@ export function UploadProvider({ children }) {
           const avgPercent = clampPercent(sumProgress / totalJobs);
 
           if (finishedCount >= totalJobs) {
+            if (authEndedRef.current || pollController.signal.aborted) {
+              return;
+            }
             setLastUploadFolder(folderPath);
             invalidateGalleryFolderCache(folderPath);
             notifyFolderListeners(folderPath, {
@@ -658,6 +798,7 @@ export function UploadProvider({ children }) {
       items: rawItems,
       config: rawConfig,
       notifyFamily = true,
+      stripGps,
       legacyVideoFlag = false,
       legacyVideoCover = false,
       onItemSuccess,
@@ -666,6 +807,8 @@ export function UploadProvider({ children }) {
       const items = Array.isArray(rawItems) ? rawItems : [];
       const uploadConfig = mergeConfig(rawConfig);
       const shouldNotifyFamily = notifyFamily !== false;
+      const effectiveStripGps =
+        typeof stripGps === 'boolean' ? stripGps : undefined;
       const notifyBatchId = createNotifyBatchId();
       const useLegacyVideoFlag = Boolean(legacyVideoFlag || legacyVideoCover);
 
@@ -700,12 +843,16 @@ export function UploadProvider({ children }) {
         });
         return emptyResult;
       }
-      if (uploadConfig.maxFiles > 0 && items.length > uploadConfig.maxFiles) {
+      const queueLimit =
+        uploadConfig.maxQueueFiles > 0
+          ? uploadConfig.maxQueueFiles
+          : MAX_QUEUE_FILES;
+      if (queueLimit > 0 && items.length > queueLimit) {
         notify({
           status: 'warning',
           message: t('upload.warnTooManyFiles', {
-            max: uploadConfig.maxFiles,
-            extra: items.length - uploadConfig.maxFiles,
+            max: queueLimit,
+            extra: items.length - queueLimit,
           }),
         });
         return emptyResult;
@@ -808,6 +955,7 @@ export function UploadProvider({ children }) {
       const totalCount = snapshotItems.length;
 
       const abortController = new AbortController();
+      authEndedRef.current = false;
       uploadAbortRef.current = abortController;
       isUploadingRef.current = true;
       setIsUploading(true);
@@ -821,15 +969,9 @@ export function UploadProvider({ children }) {
         guidance: getCalmTransferGuidance(),
         total: totalCount,
         onCancel: () => {
-          if (uploadAbortRef.current === abortController) {
-            uploadAbortRef.current = null;
-            isUploadingRef.current = false;
-            if (isMountedRef.current) {
-              setIsUploading(false);
-              setActiveFolderPath(null);
-            }
+          if (!abortController.signal.aborted) {
+            abortController.abort();
           }
-          abortController.abort();
         },
       });
       activeProgressToastsRef.current.add(progressToast);
@@ -848,6 +990,7 @@ export function UploadProvider({ children }) {
       const chunkThresholdBytes =
         uploadConfig.chunkUploadThresholdMb * 1024 * 1024;
       let attemptedBytes = 0;
+      let highWaterBytes = 0;
       let completedItemsCount = 0;
       let failedCount = 0;
       let lastErrorMessage = '';
@@ -882,19 +1025,24 @@ export function UploadProvider({ children }) {
               ? batch.items[0].file?.name || ''
               : t('upload.batchPhotosLabel', { count: batch.items.length });
           const currentIndex = Math.min(totalCount, completedItemsCount + 1);
+          const batchTransferDetail =
+            batch.kind === 'video'
+              ? t('upload.detailVideo')
+              : t('upload.detailPhotos');
           const startAccounting = computeBatchProgressAccounting({
             attemptedBytes,
-            batchLoadedBytes: 0,
+            batchLoadedBytes: Math.max(0, highWaterBytes - attemptedBytes),
             batchTotalBytes: batch.totalBytes,
             totalBytes,
           });
+          highWaterBytes = Math.max(
+            highWaterBytes,
+            startAccounting.bytesLoaded,
+          );
 
           progressToast.update({
             titleText: t('upload.toastTitle'),
-            detail:
-              batch.kind === 'video'
-                ? t('upload.detailVideo')
-                : t('upload.detailPhotos'),
+            detail: batchTransferDetail,
             current: currentIndex,
             total: totalCount,
             fileName: displayName,
@@ -921,6 +1069,7 @@ export function UploadProvider({ children }) {
                 folderPath,
                 notifyFamily: shouldNotifyFamily,
                 notifyBatchId,
+                stripGps: effectiveStripGps,
                 chunkSizeBytes: uploadConfig.chunkSizeMb * 1024 * 1024,
                 largeChunkSizeBytes:
                   uploadConfig.largeChunkSizeMb * 1024 * 1024,
@@ -934,27 +1083,42 @@ export function UploadProvider({ children }) {
                   etaSec,
                   retryHint,
                   detail,
+                  confirmed,
                 }) => {
+                  const isFinalBatchConfirmed =
+                    Boolean(confirmed) && batchIdx === batches.length - 1;
+                  const monotonicPartLoaded = Math.max(
+                    partBytesLoaded,
+                    Math.max(0, highWaterBytes - attemptedBytes),
+                  );
                   const agg = computeBatchProgressAccounting({
                     attemptedBytes,
-                    batchLoadedBytes: partBytesLoaded,
+                    batchLoadedBytes: monotonicPartLoaded,
                     batchTotalBytes: batch.totalBytes,
                     totalBytes,
+                    serverConfirmed: isFinalBatchConfirmed,
                   });
+                  highWaterBytes = Math.max(highWaterBytes, agg.bytesLoaded);
                   const remainingAll = Math.max(
                     0,
                     totalBytes - agg.bytesLoaded,
                   );
+                  const effectiveSpeed =
+                    remainingAll > 0 && !isFinalBatchConfirmed
+                      ? speedBytesPerSec
+                      : 0;
                   const aggEta =
-                    speedBytesPerSec > 0 && remainingAll > 0
-                      ? remainingAll / speedBytesPerSec
-                      : etaSec;
+                    effectiveSpeed > 0 && remainingAll > 0
+                      ? remainingAll / effectiveSpeed
+                      : etaSec && remainingAll > 0 && !isFinalBatchConfirmed
+                        ? etaSec
+                        : null;
                   progressToast.update({
                     ...(detail ? { detail } : {}),
                     bytesLoaded: agg.bytesLoaded,
                     bytesTotal: agg.bytesTotal,
                     percent: agg.exactPercent,
-                    speedBytesPerSec,
+                    speedBytesPerSec: effectiveSpeed,
                     etaSec: aggEta,
                     retryHint: retryHint || '',
                   });
@@ -976,73 +1140,161 @@ export function UploadProvider({ children }) {
                   : t('upload.incompleteVideoResponse');
               }
             } else {
-              const formData = new FormData();
-              formData.append('path', folderPath);
-              formData.append(
-                'notifyFamily',
-                shouldNotifyFamily ? 'true' : 'false',
-              );
-              formData.append('notifyBatchId', notifyBatchId);
+              let batchResult = null;
+              let batchRetryAttempt = 0;
 
-              if (batch.kind === 'video') {
-                const item = batch.items[0];
-                formData.append('image', item.file);
-                if (item.coverFile) {
-                  formData.append('cover', item.coverFile);
-                  formData.append('coverMap', JSON.stringify({ 0: 0 }));
+              while (true) {
+                if (abortController.signal.aborted) {
+                  throw createBatchAbortError();
                 }
-              } else {
-                for (const item of batch.items) {
-                  formData.append('image', item.file);
+
+                if (
+                  typeof navigator !== 'undefined' &&
+                  navigator.onLine === false
+                ) {
+                  progressToast.update({
+                    detail: batchTransferDetail,
+                    speedBytesPerSec: 0,
+                    etaSec: null,
+                    retryHint: t('upload.retryOfflineWaiting'),
+                  });
+                  await waitForOnlineWithSignal(abortController.signal);
+                  progressToast.update({
+                    detail: batchTransferDetail,
+                    retryHint: t('upload.retryOnlineResuming'),
+                  });
+                } else if (batchRetryAttempt > 0) {
+                  progressToast.update({
+                    detail: batchTransferDetail,
+                  });
                 }
-                if (useLegacyVideoFlag && !hasVideos) {
-                  formData.append('video', 'true');
+
+                const formData = buildBatchUploadFormData({
+                  folderPath,
+                  shouldNotifyFamily,
+                  notifyBatchId,
+                  effectiveStripGps,
+                  batch,
+                  useLegacyVideoFlag,
+                  hasVideos,
+                });
+
+                const speedTracker = new UploadSpeedTracker();
+                speedTracker.record(0);
+
+                try {
+                  batchResult = await csrfUpload(UPLOAD_API, formData, {
+                    signal: abortController.signal,
+                    headers:
+                      batch.kind === 'video'
+                        ? { 'X-Upload-Contains-Video': '1' }
+                        : undefined,
+                    onProgress: ({ loaded, total, uploadFinished }) => {
+                      const batchLoaded = uploadFinished
+                        ? batch.totalBytes
+                        : total > 0
+                          ? Math.min(
+                              batch.totalBytes,
+                              Math.round((loaded / total) * batch.totalBytes),
+                            )
+                          : Math.min(batch.totalBytes, loaded);
+                      speedTracker.record(batchLoaded);
+                      const monotonicBatchLoaded = Math.max(
+                        batchLoaded,
+                        Math.max(0, highWaterBytes - attemptedBytes),
+                      );
+                      const agg = computeBatchProgressAccounting({
+                        attemptedBytes,
+                        batchLoadedBytes: monotonicBatchLoaded,
+                        batchTotalBytes: batch.totalBytes,
+                        totalBytes,
+                        uploadFinished,
+                        serverConfirmed: false,
+                      });
+                      highWaterBytes = Math.max(
+                        highWaterBytes,
+                        agg.bytesLoaded,
+                      );
+                      const remainingAll = Math.max(
+                        0,
+                        totalBytes - agg.bytesLoaded,
+                      );
+                      const { speedBytesPerSec, etaSec } =
+                        uploadFinished || remainingAll <= 0
+                          ? { speedBytesPerSec: 0, etaSec: null }
+                          : speedTracker.getStats(remainingAll);
+
+                      progressToast.update({
+                        detail: uploadFinished
+                          ? t('upload.detailVerifying')
+                          : batchTransferDetail,
+                        bytesLoaded: agg.bytesLoaded,
+                        bytesTotal: agg.bytesTotal,
+                        percent: agg.exactPercent,
+                        speedBytesPerSec,
+                        etaSec,
+                        retryHint: '',
+                      });
+                    },
+                  });
+                  break;
+                } catch (batchErr) {
+                  if (
+                    batchErr?.name === 'AbortError' ||
+                    abortController.signal.aborted ||
+                    batchErr?.httpStatus === 401 ||
+                    !isRetryableBatchError(batchErr)
+                  ) {
+                    throw batchErr;
+                  }
+
+                  if (
+                    typeof navigator !== 'undefined' &&
+                    navigator.onLine === false &&
+                    batchRetryAttempt < BATCH_RETRY_DELAYS_MS.length
+                  ) {
+                    batchRetryAttempt += 1;
+                    progressToast.update({
+                      detail: batchTransferDetail,
+                      speedBytesPerSec: 0,
+                      etaSec: null,
+                      retryHint: t('upload.retryOfflineWaiting'),
+                    });
+                    await waitForOnlineWithSignal(abortController.signal);
+                    progressToast.update({
+                      detail: batchTransferDetail,
+                      retryHint: t('upload.retryOnlineResuming'),
+                    });
+                    continue;
+                  }
+
+                  if (batchRetryAttempt >= BATCH_RETRY_DELAYS_MS.length) {
+                    throw batchErr;
+                  }
+
+                  const baseDelay = BATCH_RETRY_DELAYS_MS[batchRetryAttempt];
+                  const retryAfterMs =
+                    Number.isFinite(batchErr?.retryAfterSec) &&
+                    batchErr.retryAfterSec > 0
+                      ? Math.min(30_000, batchErr.retryAfterSec * 1000)
+                      : 0;
+                  const waitMs = Math.max(baseDelay, retryAfterMs);
+                  batchRetryAttempt += 1;
+
+                  progressToast.update({
+                    detail: batchTransferDetail,
+                    speedBytesPerSec: 0,
+                    etaSec: null,
+                    retryHint: t('upload.retryReconnectingAttempt', {
+                      attempt: batchRetryAttempt,
+                      total: BATCH_RETRY_DELAYS_MS.length,
+                    }),
+                  });
+                  await sleepWithAbortSignal(waitMs, abortController.signal);
                 }
               }
 
-              const speedTracker = new UploadSpeedTracker();
-              speedTracker.record(0);
-
-              const { data } = await csrfUpload(UPLOAD_API, formData, {
-                signal: abortController.signal,
-                headers:
-                  batch.kind === 'video'
-                    ? { 'X-Upload-Contains-Video': '1' }
-                    : undefined,
-                onProgress: ({ loaded, total, uploadFinished }) => {
-                  const batchLoaded = uploadFinished
-                    ? batch.totalBytes
-                    : total > 0
-                      ? Math.min(
-                          batch.totalBytes,
-                          Math.round((loaded / total) * batch.totalBytes),
-                        )
-                      : Math.min(batch.totalBytes, loaded);
-                  speedTracker.record(batchLoaded);
-                  const agg = computeBatchProgressAccounting({
-                    attemptedBytes,
-                    batchLoadedBytes: batchLoaded,
-                    batchTotalBytes: batch.totalBytes,
-                    totalBytes,
-                    uploadFinished,
-                  });
-                  const { speedBytesPerSec, etaSec } = speedTracker.getStats(
-                    Math.max(0, totalBytes - agg.bytesLoaded),
-                  );
-
-                  progressToast.update({
-                    ...(uploadFinished
-                      ? { detail: t('upload.detailVerifying') }
-                      : {}),
-                    bytesLoaded: agg.bytesLoaded,
-                    bytesTotal: agg.bytesTotal,
-                    percent: agg.exactPercent,
-                    speedBytesPerSec: uploadFinished ? 0 : speedBytesPerSec,
-                    etaSec: uploadFinished ? null : etaSec,
-                    retryHint: '',
-                  });
-                },
-              });
+              const { data } = batchResult;
 
               const responseFiles = Array.isArray(data?.files)
                 ? data.files
@@ -1068,7 +1320,31 @@ export function UploadProvider({ children }) {
             }
 
             attemptedBytes += batch.totalBytes;
+            highWaterBytes = Math.max(
+              highWaterBytes,
+              Math.min(totalBytes, attemptedBytes),
+            );
             completedItemsCount += batch.items.length;
+            if (
+              batchIdx === batches.length - 1 &&
+              collectedStatusKeys.length > 0
+            ) {
+              const confirmedAgg = computeBatchProgressAccounting({
+                attemptedBytes,
+                batchLoadedBytes: 0,
+                batchTotalBytes: 0,
+                totalBytes,
+                serverConfirmed: true,
+              });
+              progressToast.update({
+                bytesLoaded: confirmedAgg.bytesLoaded,
+                bytesTotal: confirmedAgg.bytesTotal,
+                percent: confirmedAgg.exactPercent,
+                speedBytesPerSec: 0,
+                etaSec: null,
+                retryHint: '',
+              });
+            }
           } catch (err) {
             if (err?.name === 'AbortError') {
               wasAborted = true;
@@ -1082,12 +1358,36 @@ export function UploadProvider({ children }) {
               sanitizeDisplayText(err?.message, 160) ||
               t('upload.genericError');
             attemptedBytes += batch.totalBytes;
+            highWaterBytes = Math.max(
+              highWaterBytes,
+              Math.min(totalBytes, attemptedBytes),
+            );
             completedItemsCount += batch.items.length;
+            if (
+              batchIdx === batches.length - 1 &&
+              collectedStatusKeys.length > 0
+            ) {
+              const confirmedAgg = computeBatchProgressAccounting({
+                attemptedBytes,
+                batchLoadedBytes: 0,
+                batchTotalBytes: 0,
+                totalBytes,
+                serverConfirmed: true,
+              });
+              progressToast.update({
+                bytesLoaded: confirmedAgg.bytesLoaded,
+                bytesTotal: confirmedAgg.bytesTotal,
+                percent: confirmedAgg.exactPercent,
+                speedBytesPerSec: 0,
+                etaSec: null,
+                retryHint: '',
+              });
+            }
 
             if (err?.httpStatus === 401) {
               invalidateSessionCache();
               invalidateAllGalleryCaches();
-              void clearAllOfflineCaches();
+              void clearAllOfflineCaches({ preserveShell: true });
               wasUnauthorized = true;
               break;
             }
@@ -1113,7 +1413,8 @@ export function UploadProvider({ children }) {
         }
       }
 
-      if (!isMountedRef.current || wasUnauthorized) {
+      const endedByAuth = wasUnauthorized || authEndedRef.current;
+      if (!isMountedRef.current || endedByAuth) {
         dismissUploadToast();
         return {
           started: true,
@@ -1121,7 +1422,7 @@ export function UploadProvider({ children }) {
           failedCount,
           aborted: wasAborted,
           completeUncertain: cancelCompleteUncertain,
-          unauthorized: wasUnauthorized,
+          unauthorized: endedByAuth,
           statusKeys: collectedStatusKeys,
           succeededIds: allSucceededIds,
         };
@@ -1235,6 +1536,37 @@ export function UploadProvider({ children }) {
     [csrfUpload, handleUnauthorized, notifyFolderListeners, pollUploadStatus],
   );
 
+  const stashPendingEditorFiles = useCallback((folderPath, files) => {
+    const normalized = normalizeFolderPath(folderPath);
+    const list = Array.from(files || []).filter(Boolean);
+    if (!normalized || list.length === 0) {
+      pendingEditorFilesRef.current = null;
+      return;
+    }
+    pendingEditorFilesRef.current = {
+      folderPath: normalized,
+      files: list,
+      ts: Date.now(),
+    };
+  }, []);
+
+  const consumePendingEditorFiles = useCallback((folderPath) => {
+    const normalized = normalizeFolderPath(folderPath);
+    const entry = pendingEditorFilesRef.current;
+    if (
+      entry &&
+      entry.folderPath === normalized &&
+      Date.now() - entry.ts < PENDING_EDITOR_FILES_TTL_MS
+    ) {
+      pendingEditorFilesRef.current = null;
+      return entry.files;
+    }
+    if (entry && Date.now() - entry.ts >= PENDING_EDITOR_FILES_TTL_MS) {
+      pendingEditorFilesRef.current = null;
+    }
+    return [];
+  }, []);
+
   const value = useMemo(
     () => ({
       isUploading,
@@ -1242,6 +1574,8 @@ export function UploadProvider({ children }) {
       startUpload,
       cancelUpload,
       subscribeFolderUpdates,
+      stashPendingEditorFiles,
+      consumePendingEditorFiles,
     }),
     [
       isUploading,
@@ -1249,6 +1583,8 @@ export function UploadProvider({ children }) {
       startUpload,
       cancelUpload,
       subscribeFolderUpdates,
+      stashPendingEditorFiles,
+      consumePendingEditorFiles,
     ],
   );
 

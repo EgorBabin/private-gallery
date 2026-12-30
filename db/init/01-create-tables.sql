@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS public.cards (
   preview_key text,
   preview_etag text,
   last_upload_at timestamptz,
+  map_enabled boolean NOT NULL DEFAULT true,
+  map_lat double precision CHECK (map_lat IS NULL OR (map_lat >= -90 AND map_lat <= 90)),
+  map_lon double precision CHECK (map_lon IS NULL OR (map_lon >= -180 AND map_lon <= 180)),
+  map_label text,
   created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT cards_path_format CHECK (path ~ '^[0-9]{1,4}/[A-Za-z]+$')
@@ -89,6 +93,14 @@ CREATE TABLE IF NOT EXISTS public.media_metadata (
   camera_model text,
   file_size bigint CHECK (file_size IS NULL OR file_size >= 0),
   content_hash text,
+  uploader_user_id integer,
+  latitude double precision CHECK (latitude IS NULL OR (latitude >= -90 AND latitude <= 90)),
+  longitude double precision CHECK (longitude IS NULL OR (longitude >= -180 AND longitude <= 180)),
+  views_count integer NOT NULL DEFAULT 0 CHECK (views_count >= 0),
+  caption text CHECK (caption IS NULL OR char_length(caption) <= 300),
+  caption_updated_by text,
+  metadata_scanned_etag text,
+  location_cleared boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT NOW()
 );
 
@@ -99,6 +111,35 @@ WHERE content_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_media_metadata_folder_created
 ON public.media_metadata (folder_path, created_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_media_metadata_uploader
+ON public.media_metadata (uploader_user_id)
+WHERE uploader_user_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_media_metadata_geo
+ON public.media_metadata (folder_path)
+WHERE latitude IS NOT NULL AND longitude IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_media_metadata_geo_coords
+ON public.media_metadata (latitude, longitude)
+WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+  AND preview_key NOT LIKE '%/delete\_%' ESCAPE '\';
+
+CREATE INDEX IF NOT EXISTS idx_media_metadata_taken_at
+ON public.media_metadata (taken_at DESC)
+WHERE taken_at IS NOT NULL AND preview_key NOT LIKE '%/delete\_%' ESCAPE '\';
+
+CREATE INDEX IF NOT EXISTS idx_media_metadata_on_this_day
+ON public.media_metadata (
+  (EXTRACT(MONTH FROM taken_at AT TIME ZONE 'UTC')::smallint),
+  (EXTRACT(DAY FROM taken_at AT TIME ZONE 'UTC')::smallint),
+  taken_at DESC
+)
+WHERE taken_at IS NOT NULL AND preview_key NOT LIKE '%/delete\_%' ESCAPE '\';
+
+CREATE INDEX IF NOT EXISTS idx_media_metadata_captioned
+ON public.media_metadata (taken_at DESC)
+WHERE caption IS NOT NULL AND preview_key NOT LIKE '%/delete\_%' ESCAPE '\';
+
 -- Temporary read-only guest album share links
 CREATE TABLE IF NOT EXISTS public.share_links (
   id uuid PRIMARY KEY,
@@ -108,6 +149,8 @@ CREATE TABLE IF NOT EXISTS public.share_links (
   created_by_user_id integer,
   label text,
   allow_download boolean NOT NULL DEFAULT false,
+  selected_items text[],
+  max_views integer CHECK (max_views IS NULL OR max_views >= 1),
   expires_at timestamptz NOT NULL,
   revoked_at timestamptz,
   views_count integer NOT NULL DEFAULT 0 CHECK (views_count >= 0),
@@ -116,6 +159,24 @@ CREATE TABLE IF NOT EXISTS public.share_links (
 
 CREATE INDEX IF NOT EXISTS idx_share_links_folder_active
 ON public.share_links (folder_path, revoked_at, expires_at);
+
+-- Temporary write-only guest upload drop-links
+CREATE TABLE IF NOT EXISTS public.drop_links (
+  id uuid PRIMARY KEY,
+  token_hash text UNIQUE NOT NULL,
+  folder_path text NOT NULL,
+  created_by text NOT NULL,
+  created_by_user_id integer,
+  label text,
+  max_files integer NOT NULL DEFAULT 50 CHECK (max_files BETWEEN 1 AND 500),
+  uploaded_count integer NOT NULL DEFAULT 0 CHECK (uploaded_count >= 0),
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_drop_links_folder_active
+ON public.drop_links (folder_path, revoked_at, expires_at);
 
 -- Resumable chunked (S3 multipart) upload sessions for large videos (2-10+ GiB)
 CREATE TABLE IF NOT EXISTS public.upload_sessions (
@@ -141,6 +202,9 @@ CREATE TABLE IF NOT EXISTS public.upload_sessions (
   status text NOT NULL DEFAULT 'active'
     CHECK (status IN ('active', 'completing', 'completed', 'expiring', 'aborted', 'expired', 'failed')),
   notify_family boolean NOT NULL DEFAULT true,
+  strip_gps boolean,
+  strip_gps_derived boolean,
+  save_map_coords boolean,
   created_at timestamptz NOT NULL DEFAULT NOW(),
   updated_at timestamptz NOT NULL DEFAULT NOW(),
   expires_at timestamptz NOT NULL
@@ -262,6 +326,20 @@ ON public.push_notifications_queue (ready_at);
 CREATE INDEX IF NOT EXISTS idx_push_notifications_queue_locked_ready
 ON public.push_notifications_queue (locked_until, ready_at);
 
+-- Per-user Web Push notification category preferences
+CREATE TABLE IF NOT EXISTS public.user_push_preferences (
+  user_id text PRIMARY KEY,
+  new_media boolean NOT NULL DEFAULT true,
+  guest_drops boolean NOT NULL DEFAULT true,
+  own_uploads_done boolean NOT NULL DEFAULT true,
+  captions boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_push_prefs_captions
+ON public.user_push_preferences (user_id)
+WHERE captions = true;
+
 -- Per-user album read timestamps for "+N new" and "Recently added" badges
 CREATE TABLE IF NOT EXISTS public.user_album_views (
   user_id text NOT NULL,
@@ -269,3 +347,29 @@ CREATE TABLE IF NOT EXISTS public.user_album_views (
   last_viewed_at timestamptz NOT NULL DEFAULT NOW(),
   PRIMARY KEY (user_id, folder_path)
 );
+
+-- Idempotency ledger for post-S3 DB rename mutations (reorder / sort-by-date)
+CREATE TABLE IF NOT EXISTS public.applied_rename_jobs (
+  job_id text PRIMARY KEY,
+  applied_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_applied_rename_jobs_applied_at
+ON public.applied_rename_jobs (applied_at);
+
+-- Reusable saved places for 1-tap geotagging & Place Gallery pages
+CREATE TABLE IF NOT EXISTS public.saved_places (
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  name text NOT NULL CHECK (char_length(trim(name)) BETWEEN 1 AND 80),
+  latitude double precision NOT NULL CHECK (latitude >= -90 AND latitude <= 90),
+  longitude double precision NOT NULL CHECK (longitude >= -180 AND longitude <= 180),
+  radius_m integer NOT NULL DEFAULT 500 CHECK (radius_m BETWEEN 50 AND 500000),
+  icon text CHECK (icon IS NULL OR char_length(icon) <= 16),
+  sort_order integer NOT NULL DEFAULT 0,
+  created_by integer,
+  created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_places_sort
+ON public.saved_places (sort_order DESC, name ASC, id ASC);

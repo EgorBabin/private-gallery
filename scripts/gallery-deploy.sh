@@ -8,13 +8,16 @@
 #   bash gallery-deploy.sh update             — optional backup, git pull, pull/build, up -d, prune
 #   bash gallery-deploy.sh backup             — PostgreSQL dump to ~/backups/ with gzip verification & rotation
 #   bash gallery-deploy.sh restore [file]     — restore PostgreSQL from a verified backup
+#   bash gallery-deploy.sh backup-s3          — trigger an immediate PostgreSQL backup to S3 via photo-worker
+#   bash gallery-deploy.sh restore-s3 [name]  — download/decrypt backup from S3 via photo-worker and restore safely
 #   bash gallery-deploy.sh status             — check containers, healthchecks, Caddy logs, .env perms, disk
 #
 # Notes:
 #   - Run as a regular sudo user (e.g. created by server-security.sh), NOT as root.
 #   - On first install it copies .env.example to .env (mode 600), auto-generates
-#     SESSION_SECRET, PG_PASSWORD, REDIS_PASSWORD, and VAPID_ENCRYPTION_KEY, and
-#     opens .env in your editor so you can fill in domain/S3/OAuth settings.
+#     SESSION_SECRET, PG_PASSWORD, REDIS_PASSWORD, VAPID_ENCRYPTION_KEY, and
+#     DB_BACKUP_ENCRYPTION_KEY, and opens .env in your editor so you can fill in
+#     domain/S3/OAuth settings.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -454,6 +457,11 @@ ensure_runtime_secrets_in_env() {
     ok "Generated and populated VAPID_ENCRYPTION_KEY in .env."
   fi
 
+  secret_val="$(openssl rand -hex 32)"
+  if ensure_env_secret "$env_file" "DB_BACKUP_ENCRYPTION_KEY" "$secret_val"; then
+    ok "Generated and populated DB_BACKUP_ENCRYPTION_KEY in .env."
+  fi
+
   unset secret_val
 }
 
@@ -485,7 +493,7 @@ step_prepare_env() {
   ok "Created ${env_file} from .env.example (mode 600)."
 
   local key=""
-  for key in SESSION_SECRET PG_PASSWORD REDIS_PASSWORD VAPID_ENCRYPTION_KEY; do
+  for key in SESSION_SECRET PG_PASSWORD REDIS_PASSWORD VAPID_ENCRYPTION_KEY DB_BACKUP_ENCRYPTION_KEY; do
     local current=""
     current="$(read_env_value "$env_file" "$key")"
     if [[ -z "$current" || "${current,,}" =~ ^(change|replace|your|example|secret|password|todo|xxx|<) ]]; then
@@ -756,7 +764,9 @@ cmd_install() {
     Caddy TLS logs: cd ${PROJECT_DIR} && docker compose logs -f caddy
     Update app:     bash ${PROJECT_DIR}/scripts/gallery-deploy.sh update
     Backup DB:      bash ${PROJECT_DIR}/scripts/gallery-deploy.sh backup
+    Backup DB (S3): bash ${PROJECT_DIR}/scripts/gallery-deploy.sh backup-s3
     Restore DB:     bash ${PROJECT_DIR}/scripts/gallery-deploy.sh restore
+    Restore (S3):   bash ${PROJECT_DIR}/scripts/gallery-deploy.sh restore-s3
     Check status:   bash ${PROJECT_DIR}/scripts/gallery-deploy.sh status
 EOF
   printf "${C_BOLD}======================================================================${C_RESET}\n"
@@ -1104,12 +1114,12 @@ if [ -z "$app_pass" ]; then
   exit 1
 fi
 
-psql -v ON_ERROR_STOP=1 \
+PG_APP_PASSWORD="$app_pass" psql -v ON_ERROR_STOP=1 \
   -U "$POSTGRES_USER" \
   -d "$STAGING_DB" \
   -v staging_db="$STAGING_DB" \
-  -v app_user="$app_user" \
-  -v app_password="$app_pass" <<'SQL'
+  -v app_user="$app_user" <<'SQL'
+\getenv app_password PG_APP_PASSWORD
 SELECT format(
   'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L',
   :'app_user',
@@ -1244,6 +1254,104 @@ EOS
   verify_compose_health
 }
 
+cmd_backup_s3() {
+  require_non_root
+  if [[ ! -d "$PROJECT_DIR" ]]; then
+    err "Project directory ${PROJECT_DIR} not found."
+    exit 1
+  fi
+
+  section "PostgreSQL backup to S3 (via photo-worker)"
+  if ! (cd "$PROJECT_DIR" && run_docker compose ps --status running --services 2>/dev/null | grep -qx 'postgres'); then
+    err "Container 'postgres' is not running — cannot create S3 backup."
+    exit 1
+  fi
+  if ! (cd "$PROJECT_DIR" && run_docker compose ps --status running --services 2>/dev/null | grep -qx 'photo-worker'); then
+    err "Container 'photo-worker' is not running — cannot create S3 backup."
+    exit 1
+  fi
+
+  info "Running pg_dump + gzip + optional AES-256-GCM encryption + S3 upload inside photo-worker..."
+  local result_json=""
+  if ! result_json="$(cd "$PROJECT_DIR" && run_docker compose exec -T -e DOTENV_CONFIG_QUIET=true -e LOG_LEVEL= photo-worker node scripts/backupS3Cli.js run)"; then
+    err "S3 database backup failed! Check photo-worker logs and S3/DB configuration."
+    exit 1
+  fi
+
+  ok "PostgreSQL S3 backup completed."
+  if [[ -n "$result_json" ]]; then
+    printf "  %s\n" "$result_json"
+  fi
+}
+
+cmd_restore_s3() {
+  require_non_root
+  if [[ ! -d "$PROJECT_DIR" ]]; then
+    err "Project directory ${PROJECT_DIR} not found."
+    exit 1
+  fi
+
+  section "PostgreSQL restore from S3"
+  if ! (cd "$PROJECT_DIR" && run_docker compose ps --status running --services 2>/dev/null | grep -qx 'postgres'); then
+    err "Container 'postgres' is not running. Start it with: cd ${PROJECT_DIR} && docker compose up -d postgres"
+    exit 1
+  fi
+  if ! (cd "$PROJECT_DIR" && run_docker compose ps --status running --services 2>/dev/null | grep -qx 'photo-worker'); then
+    err "Container 'photo-worker' is not running. Start it with: cd ${PROJECT_DIR} && docker compose up -d photo-worker"
+    exit 1
+  fi
+
+  local file_name="${1:-}"
+  if [[ -z "$file_name" ]]; then
+    local listing=""
+    if ! listing="$(cd "$PROJECT_DIR" && run_docker compose exec -T -e DOTENV_CONFIG_QUIET=true -e LOG_LEVEL= photo-worker node scripts/backupS3Cli.js list)"; then
+      err "Failed to list S3 database backups via photo-worker."
+      exit 1
+    fi
+    if [[ -z "$listing" ]]; then
+      err "No S3 database backups found."
+      exit 1
+    fi
+    info "Available S3 database backups (newest first):"
+    printf '%s\n' "$listing" | head -n 15 | sed 's/^/    /'
+    local latest=""
+    latest="$(printf '%s\n' "$listing" | head -n 1 | awk -F'\t' '{print $1}')"
+    prompt_read "Backup file name in S3 to restore" file_name "$latest"
+  fi
+
+  if [[ -z "$file_name" ]] || ! [[ "$file_name" =~ ^gallery-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}\.sql\.gz(\.enc)?$ ]]; then
+    err "Invalid S3 backup file name: '${file_name}' (expected gallery-YYYY-MM-DD_HHMMSS.sql.gz[.enc])."
+    exit 1
+  fi
+
+  local tmp_restore=""
+  tmp_restore="$(umask 077 && (mktemp --suffix=.sql.gz "${TMPDIR:-/tmp}/.gallery-s3-restore-XXXXXX" 2>/dev/null || mktemp "${TMPDIR:-/tmp}/.gallery-s3-restore-XXXXXX"))"
+  TMP_FILES+=("$tmp_restore")
+  chmod 600 -- "$tmp_restore"
+
+  info "Downloading and decrypting '${file_name}' from S3 via photo-worker..."
+  if ! (
+    umask 077
+    cd "$PROJECT_DIR"
+    run_docker compose exec -T -e DOTENV_CONFIG_QUIET=true -e LOG_LEVEL= photo-worker node scripts/backupS3Cli.js download "$file_name" - > "$tmp_restore"
+  ); then
+    rm -f -- "$tmp_restore"
+    err "Failed to download or decrypt S3 backup '${file_name}'."
+    exit 1
+  fi
+  chmod 600 -- "$tmp_restore"
+
+  if ! gzip -t -- "$tmp_restore" 2>/dev/null || [[ ! -s "$tmp_restore" ]]; then
+    rm -f -- "$tmp_restore"
+    err "Downloaded S3 archive failed gzip integrity check."
+    exit 1
+  fi
+
+  ok "Downloaded and verified '${file_name}' into temporary file."
+  cmd_restore "$tmp_restore"
+  rm -f -- "$tmp_restore"
+}
+
 cmd_status() {
   require_non_root
   if [[ ! -d "$PROJECT_DIR" ]]; then
@@ -1276,6 +1384,8 @@ Commands:
   update           Optional DB backup, git pull, pull/rebuild images, up -d --remove-orphans, and prune
   backup           Dump PostgreSQL database to ${BACKUP_DIR}/ with gzip verification and rotation (keep ${BACKUP_KEEP})
   restore [file]   Stop app containers, restore PostgreSQL from a verified .sql.gz backup, and restart
+  backup-s3        Trigger an immediate PostgreSQL backup to S3 via photo-worker
+  restore-s3 [fn]  Download/decrypt an S3 backup via photo-worker and restore via safe staging-DB atomic swap
   status           Check containers, healthchecks, Caddy logs, .env permissions, disk usage, and backups
   help             Show this help message
 
@@ -1292,22 +1402,26 @@ interactive_menu() {
   section "Private Gallery — deployment manager"
   printf "  1) install — First-time setup (Docker + repo + .env + launch)\n" >/dev/tty
   printf "  2) update  — Update app and prune old Docker images/cache\n" >/dev/tty
-  printf "  3) backup  — Back up PostgreSQL database\n" >/dev/tty
-  printf "  4) restore — Restore PostgreSQL database from backup\n" >/dev/tty
-  printf "  5) status  — Health & status check\n" >/dev/tty
+  printf "  3) backup     — Back up PostgreSQL database locally\n" >/dev/tty
+  printf "  4) restore    — Restore PostgreSQL database from local backup\n" >/dev/tty
+  printf "  5) backup-s3  — Back up PostgreSQL database to S3\n" >/dev/tty
+  printf "  6) restore-s3 — Restore PostgreSQL database from S3 backup\n" >/dev/tty
+  printf "  7) status     — Health & status check\n" >/dev/tty
   printf "  0) Exit\n\n" >/dev/tty
 
   local choice=""
   while true; do
-    prompt_read "Choose an action (1-5, 0)" choice "1"
+    prompt_read "Choose an action (1-7, 0)" choice "1"
     case "$choice" in
       1) cmd_install; break ;;
       2) cmd_update; break ;;
       3) cmd_backup; break ;;
       4) cmd_restore; break ;;
-      5) cmd_status; break ;;
+      5) cmd_backup_s3; break ;;
+      6) cmd_restore_s3; break ;;
+      7) cmd_status; break ;;
       0) exit 0 ;;
-      *) warn "Enter a number from 0 to 5." ;;
+      *) warn "Enter a number from 0 to 7." ;;
     esac
   done
 }
@@ -1321,6 +1435,8 @@ main() {
     update)         cmd_update ;;
     backup)         cmd_backup ;;
     restore)        cmd_restore "${1:-}" ;;
+    backup-s3)      cmd_backup_s3 ;;
+    restore-s3)     cmd_restore_s3 "${1:-}" ;;
     status)         cmd_status ;;
     -h|--help|help) print_usage ;;
     *)

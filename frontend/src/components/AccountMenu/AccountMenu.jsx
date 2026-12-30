@@ -1,23 +1,39 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
+  Activity,
+  BarChart3,
   Bell,
+  CalendarHeart,
+  ChevronDown,
   Download,
   FolderCog,
   HardDrive,
+  LayoutGrid,
   LogOut,
+  Map as MapIcon,
+  Pencil,
+  ScrollText,
+  Shield,
+  Shuffle,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Users,
+  X,
 } from 'lucide-react';
 import PushConsentModal from '@/components/PushConsentModal/PushConsentModal';
 import ShortcutSetupModal from '@/components/ShortcutSetupModal/ShortcutSetupModal';
+import { useDialogA11y } from '@/components/useDialogA11y';
 import { useUpload } from '@/context/UploadContext';
 import {
   invalidateSessionCache,
@@ -30,6 +46,11 @@ import { useVibration } from '@/hooks/useVibration';
 import { useI18n } from '@/i18n';
 import { invalidateCsrfToken } from '@/utils/csrfToken';
 import { invalidateAllGalleryCaches } from '@/utils/galleryCache';
+import {
+  GALLERY_SCALES,
+  GALLERY_SCALE_STORAGE_KEY,
+  useGalleryScale,
+} from '@/utils/galleryScale';
 import { notify, notifyError } from '@/utils/notifications';
 import {
   PENDING_CACHE_WIPE_KEY,
@@ -41,12 +62,29 @@ import {
   subscribeOfflineCacheStatus,
 } from '@/utils/offlinePreviewCache';
 import {
+  areAllPushCategoriesMuted,
   getPushState,
+  normalizePushPreferences,
   sendTestPush,
   subscribeToPush,
   unsubscribeFromPush,
+  updatePushPreferences,
 } from '@/utils/pushNotifications';
+import { useOnThisDayEnabled } from '../../utils/memoriesPrefs';
 import styles from './AccountMenu.module.css';
+
+const RandomMemoryModal = lazy(
+  () => import('@/components/Memories/RandomMemoryModal'),
+);
+
+const ALBUM_VIEW_RE = /^\/(\d{1,4}\/[A-Za-z]+)\/?$/;
+
+const ADMIN_MENU_LINKS = [
+  { to: '/admin', labelKey: 'admin.tabUsers', icon: Users },
+  { to: '/admin/control', labelKey: 'adminControl.navLabel', icon: Shield },
+  { to: '/admin/stats', labelKey: 'admin.tabStats', icon: Activity },
+  { to: '/admin/logs', labelKey: 'admin.tabLogs', icon: ScrollText },
+];
 
 const ROLE_META = {
   admin: { labelKey: 'roles.admin', tone: 'admin' },
@@ -83,6 +121,8 @@ const PRESERVED_LOGOUT_STORAGE_KEYS = new Set([
   'pg_offline_previews_enabled',
   'pg_install_dismissed',
   'pg_ui_lang',
+  'pg_memories_on_this_day',
+  GALLERY_SCALE_STORAGE_KEY,
   PENDING_CACHE_WIPE_KEY,
 ]);
 
@@ -210,6 +250,113 @@ async function performLogout({ csrfFetch, cancelUpload }) {
   return { ok: false, serverLoggedOut: false, cleanupOk: cleanup.ok };
 }
 
+function InstallGuideModal({ open, installPlatform, canEdit, onClose }) {
+  const { t } = useI18n();
+  const modalRef = useRef(null);
+
+  useDialogA11y({
+    open,
+    containerRef: modalRef,
+    onClose,
+  });
+
+  if (!open || typeof document === 'undefined') {
+    return null;
+  }
+
+  let guideContent;
+  if (installPlatform === 'ios') {
+    guideContent = (
+      <p className={styles.guideParagraph}>{t('account.iosInstallGuide')}</p>
+    );
+  } else if (installPlatform === 'firefox-android') {
+    guideContent = (
+      <>
+        <p className={styles.guideLead}>{t('install.firefoxAndroidHint')}</p>
+        <ol className={styles.guideSteps}>
+          <li>{t('install.firefoxAndroidStep1')}</li>
+          <li>{t('install.firefoxAndroidStep2')}</li>
+        </ol>
+        {canEdit && (
+          <div className={styles.guideCallout}>
+            <p className={styles.guideCalloutTitle}>
+              {t('install.androidShareTitle')}
+            </p>
+            <p className={styles.guideParagraph}>
+              {t('install.firefoxAndroidShareNote')}
+            </p>
+            <ul className={styles.guideBullets}>
+              <li>{t('install.androidChromeTip')}</li>
+              <li>{t('install.androidFirefoxShortcutsTip')}</li>
+            </ul>
+          </div>
+        )}
+      </>
+    );
+  } else if (installPlatform === 'firefox-desktop') {
+    guideContent = (
+      <p className={styles.guideParagraph}>{t('install.firefoxDesktopHint')}</p>
+    );
+  } else if (installPlatform === 'safari-mac') {
+    guideContent = (
+      <p className={styles.guideParagraph}>{t('install.safariMacHint')}</p>
+    );
+  } else {
+    guideContent = (
+      <p className={styles.guideParagraph}>{t('install.manualBrowserHint')}</p>
+    );
+  }
+
+  return createPortal(
+    <div
+      className={styles.modalBackdrop}
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose?.();
+        }
+      }}
+    >
+      <div
+        ref={modalRef}
+        className={styles.modalCard}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="install-guide-title"
+        tabIndex={-1}
+      >
+        <div className={styles.modalHeader}>
+          <h2 id="install-guide-title" className={styles.modalTitle}>
+            <Download className={styles.modalTitleIcon} aria-hidden="true" />
+            <span>{t('install.manualGuideTitle')}</span>
+          </h2>
+          <button
+            type="button"
+            className={styles.modalCloseBtn}
+            onClick={onClose}
+            aria-label={t('common.close')}
+          >
+            <X className={styles.modalCloseIcon} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className={styles.modalBody}>{guideContent}</div>
+
+        <div className={styles.modalActions}>
+          <button
+            type="button"
+            className={styles.modalPrimaryBtn}
+            onClick={onClose}
+          >
+            {t('install.manualGuideClose')}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 export default function AccountMenu({
   placement = 'down',
   showName = false,
@@ -220,8 +367,18 @@ export default function AccountMenu({
   const { authenticated, user, remember, isAdmin, canEdit } = useCheckSession();
   const csrfFetch = useCsrfFetch();
   const { cancelUpload } = useUpload();
-  const { isIos, canPromptNative, canShowMenuItem, promptInstall } =
-    useInstallPrompt();
+  const {
+    isIos,
+    isFirefoxAndroid,
+    isFirefoxDesktop,
+    isSafariMac,
+    installPlatform,
+    canPromptNative,
+    canShowMenuItem,
+    promptInstall,
+  } = useInstallPrompt();
+  const [galleryScale, setGalleryScale] = useGalleryScale();
+  const [onThisDayEnabled, setOnThisDayEnabled] = useOnThisDayEnabled();
   const navigate = useNavigate();
   const location = useLocation();
   const vibrate = useVibration();
@@ -233,18 +390,22 @@ export default function AccountMenu({
   const [logoutCleanupWarning, setLogoutCleanupWarning] = useState(false);
   const [retryingCleanup, setRetryingCleanup] = useState(false);
   const [shortcutModalOpen, setShortcutModalOpen] = useState(false);
-  const [pushConsentOpen, setPushConsentOpen] = useState(false);
-  const [iosGuideOpen, setIosGuideOpen] = useState(false);
+  const [pushModalMode, setPushModalMode] = useState(null);
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
+  const [randomMemoryOpen, setRandomMemoryOpen] = useState(false);
 
-  const [pushState, setPushState] = useState({
+  const [pushState, setPushState] = useState(() => ({
     loading: true,
     supported: true,
     serverEnabled: true,
+    networkError: false,
     subscribed: false,
     permission: 'default',
     requiresIosInstall: false,
-  });
+    preferences: normalizePushPreferences(),
+  }));
   const [pushBusy, setPushBusy] = useState(false);
+  const [savingPushPrefKey, setSavingPushPrefKey] = useState(null);
   const [testingPush, setTestingPush] = useState(false);
 
   const [offlineEnabled, setOfflineEnabled] = useState(() =>
@@ -256,10 +417,17 @@ export default function AccountMenu({
   const [resolvedPlacement, setResolvedPlacement] = useState(placement);
   const [dropdownMaxHeight, setDropdownMaxHeight] = useState(null);
   const [dropdownShiftX, setDropdownShiftX] = useState(0);
+  const [canScrollDown, setCanScrollDown] = useState(false);
 
   const rootRef = useRef(null);
   const triggerRef = useRef(null);
+  const dropdownRef = useRef(null);
+  const logoutConfirmRef = useRef(null);
   const isMountedRef = useRef(true);
+  const savingPushPrefRef = useRef(false);
+  const pushPrefSeqRef = useRef(0);
+  const pushConfigSeqRef = useRef(0);
+  const pushPrefVersionRef = useRef(0);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -272,23 +440,37 @@ export default function AccountMenu({
     setOpen(false);
     setConfirmingLogout(false);
     setLogoutFailed(false);
-    setIosGuideOpen(false);
+    setInstallGuideOpen(false);
   }, [location.pathname]);
 
   const refreshPushState = useCallback(async () => {
+    const configSeq = ++pushConfigSeqRef.current;
+    const prefVersionAtStart = pushPrefVersionRef.current;
     try {
       const next = await getPushState();
-      if (!isMountedRef.current) return;
-      setPushState({
+      if (!isMountedRef.current || pushConfigSeqRef.current !== configSeq) {
+        return;
+      }
+      const prefMutatedSinceStart =
+        savingPushPrefRef.current ||
+        pushPrefVersionRef.current !== prefVersionAtStart;
+      setPushState((prev) => ({
         loading: false,
         supported: next?.supported !== false,
         serverEnabled: next?.enabled !== false && next?.serverEnabled !== false,
+        networkError: Boolean(next?.networkError),
         subscribed: Boolean(next?.subscribed),
         permission: String(next?.permission || 'default'),
         requiresIosInstall: Boolean(next?.requiresIosInstall),
-      });
+        preferences:
+          !prefMutatedSinceStart && next?.preferences
+            ? normalizePushPreferences(next.preferences)
+            : prev.preferences,
+      }));
     } catch {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || pushConfigSeqRef.current !== configSeq) {
+        return;
+      }
       setPushState((prev) => ({ ...prev, loading: false }));
     }
   }, []);
@@ -385,7 +567,6 @@ export default function AccountMenu({
         setOpen(false);
         setConfirmingLogout(false);
         setLogoutFailed(false);
-        setIosGuideOpen(false);
       }
     };
     const onKeyDown = (event) => {
@@ -397,7 +578,6 @@ export default function AccountMenu({
         setOpen(false);
         setConfirmingLogout(false);
         setLogoutFailed(false);
-        setIosGuideOpen(false);
         triggerRef.current?.focus({ preventScroll: true });
       }
     };
@@ -410,6 +590,58 @@ export default function AccountMenu({
     };
   }, [open, logoutCleanupWarning, refreshPushState, refreshOfflineState]);
 
+  const updateScrollCue = useCallback(() => {
+    const el = dropdownRef.current;
+    if (!el) {
+      setCanScrollDown(false);
+      return;
+    }
+    const moreBelow = el.scrollHeight - el.scrollTop - el.clientHeight > 6;
+    setCanScrollDown((prev) => (prev === moreBelow ? prev : moreBelow));
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setCanScrollDown(false);
+      return undefined;
+    }
+    const rafId = window.requestAnimationFrame(updateScrollCue);
+    const el = dropdownRef.current;
+    let observer = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateScrollCue);
+      observer.observe(el);
+    }
+    window.addEventListener('resize', updateScrollCue, { passive: true });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener('resize', updateScrollCue);
+    };
+  }, [
+    open,
+    dropdownMaxHeight,
+    confirmingLogout,
+    logoutCleanupWarning,
+    pushState.subscribed,
+    recentUpdates,
+    updateScrollCue,
+  ]);
+
+  useEffect(() => {
+    if (!open || (!confirmingLogout && !logoutCleanupWarning)) {
+      return undefined;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      logoutConfirmRef.current?.scrollIntoView?.({
+        block: 'nearest',
+        behavior: 'smooth',
+      });
+      updateScrollCue();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [open, confirmingLogout, logoutCleanupWarning, updateScrollCue]);
+
   if (!authenticated || !user) {
     return null;
   }
@@ -418,6 +650,10 @@ export default function AccountMenu({
   const roleInfo = ROLE_META[roleKey] || ROLE_META.user;
   const username = user.username || t('account.defaultUser');
   const initial = getInitial(username);
+  const currentAlbumMatch = ALBUM_VIEW_RE.exec(location.pathname || '');
+  const currentAlbumPath = currentAlbumMatch ? currentAlbumMatch[1] : '';
+  const normalizedPathname =
+    String(location.pathname || '/').replace(/\/+$/, '') || '/';
 
   const visibleUpdates = (Array.isArray(recentUpdates) ? recentUpdates : [])
     .filter((u) => u && u.path && Number(u.newCount) > 0)
@@ -428,7 +664,12 @@ export default function AccountMenu({
     pushState.requiresIosInstall ||
     pushDenied ||
     !pushState.supported ||
-    !pushState.serverEnabled;
+    !pushState.serverEnabled ||
+    pushState.networkError;
+  const allPushCategoriesMuted = areAllPushCategoriesMuted(
+    pushState.preferences,
+    canEdit,
+  );
 
   let pushSubtext = '';
   if (pushState.requiresIosInstall) {
@@ -437,17 +678,31 @@ export default function AccountMenu({
     pushSubtext = t('account.pushDenied');
   } else if (pushState.permission === 'unsupported') {
     pushSubtext = t('account.pushUnsupported');
+  } else if (pushState.networkError) {
+    pushSubtext = t('errors.noServerConnection');
   } else if (!pushState.serverEnabled) {
     pushSubtext = t('account.pushServerDisabled');
   } else if (!pushState.supported) {
     pushSubtext = t('account.pushUnsupported');
+  } else if (pushState.subscribed && allPushCategoriesMuted) {
+    pushSubtext = t('push.allMutedHint');
   }
 
   const installAppSubtext = canPromptNative
     ? canEdit
       ? t('account.installAppEditorSub')
       : t('account.installAppGuestSub')
-    : t('account.installAppIosSub');
+    : isIos
+      ? t('account.installAppIosSub')
+      : isFirefoxAndroid
+        ? canEdit
+          ? t('install.firefoxAndroidShareNote')
+          : t('install.firefoxAndroidHint')
+        : isFirefoxDesktop
+          ? t('install.manualGuideTitle')
+          : isSafariMac
+            ? t('install.safariMacHint')
+            : t('account.installAppGuestSub');
 
   const handleToggleMenu = () => {
     vibrate('click');
@@ -459,7 +714,6 @@ export default function AccountMenu({
       if (prev) {
         setConfirmingLogout(false);
         setLogoutFailed(false);
-        setIosGuideOpen(false);
       }
       return !prev;
     });
@@ -471,19 +725,26 @@ export default function AccountMenu({
     setOpen(false);
     setConfirmingLogout(false);
     setLogoutFailed(false);
-    setIosGuideOpen(false);
     navigate(to);
   };
 
   const handleTogglePush = async () => {
-    if (pushBusy || testingPush || pushState.loading || pushUnavailable) return;
+    if (
+      pushBusy ||
+      testingPush ||
+      savingPushPrefRef.current ||
+      Boolean(savingPushPrefKey) ||
+      pushState.loading ||
+      pushUnavailable
+    ) {
+      return;
+    }
     vibrate('click');
     if (!pushState.subscribed) {
       setOpen(false);
       setConfirmingLogout(false);
       setLogoutFailed(false);
-      setIosGuideOpen(false);
-      setPushConsentOpen(true);
+      setPushModalMode('consent');
       return;
     }
 
@@ -512,14 +773,38 @@ export default function AccountMenu({
     }
   };
 
-  const handleConfirmPushConsent = () => {
-    if (pushBusy) return;
+  const handleOpenPushSettings = () => {
+    if (
+      pushBusy ||
+      savingPushPrefRef.current ||
+      Boolean(savingPushPrefKey) ||
+      pushState.loading ||
+      pushUnavailable
+    ) {
+      return;
+    }
     vibrate('click');
-    setPushConsentOpen(false);
+    setOpen(false);
+    setConfirmingLogout(false);
+    setLogoutFailed(false);
+    setPushModalMode('settings');
+  };
+
+  const handleConfirmPushConsent = (draftPreferences) => {
+    if (pushBusy || savingPushPrefRef.current) return;
+    vibrate('click');
+    const normalizedDraft = draftPreferences
+      ? normalizePushPreferences(draftPreferences)
+      : undefined;
+    pushPrefVersionRef.current += 1;
+    setPushModalMode(null);
     setPushBusy(true);
     // Вызываем subscribeToPush синхронно в обработчике клика до любого await,
     // чтобы iOS Safari 16.4+ и Firefox сохранили user gesture для requestPermission().
-    const subscribePromise = subscribeToPush(csrfFetch);
+    const subscribePromise = subscribeToPush(
+      csrfFetch,
+      normalizedDraft ? { preferences: normalizedDraft } : undefined,
+    );
     void (async () => {
       try {
         const res = await subscribePromise;
@@ -531,6 +816,14 @@ export default function AccountMenu({
             });
           }
         } else {
+          pushPrefVersionRef.current += 1;
+          if (isMountedRef.current && res?.preferences) {
+            setPushState((prev) => ({
+              ...prev,
+              subscribed: true,
+              preferences: normalizePushPreferences(res.preferences),
+            }));
+          }
           notify({
             status: 'success',
             title: t('account.notificationsOnTitle'),
@@ -550,8 +843,85 @@ export default function AccountMenu({
     })();
   };
 
+  const handleTogglePushPreference = async (key, nextVal) => {
+    if (
+      pushBusy ||
+      savingPushPrefRef.current ||
+      savingPushPrefKey ||
+      typeof nextVal !== 'boolean'
+    ) {
+      return;
+    }
+    savingPushPrefRef.current = true;
+    const reqSeq = ++pushPrefSeqRef.current;
+    pushPrefVersionRef.current += 1;
+    vibrate('click');
+    const prevVal = Boolean(pushState.preferences?.[key]);
+    setSavingPushPrefKey(key);
+    setPushState((prev) => ({
+      ...prev,
+      preferences: normalizePushPreferences({
+        ...prev.preferences,
+        [key]: nextVal,
+      }),
+    }));
+    try {
+      const res = await updatePushPreferences(csrfFetch, { [key]: nextVal });
+      if (!isMountedRef.current || pushPrefSeqRef.current !== reqSeq) return;
+      pushPrefVersionRef.current += 1;
+      if (res?.ok) {
+        setPushState((prev) => ({
+          ...prev,
+          preferences: normalizePushPreferences(res.preferences),
+        }));
+      } else {
+        setPushState((prev) => ({
+          ...prev,
+          preferences: normalizePushPreferences({
+            ...prev.preferences,
+            [key]: prevVal,
+          }),
+        }));
+        notify({
+          status: 'error',
+          message: res?.error || t('push.prefSaveError'),
+        });
+      }
+    } catch {
+      if (!isMountedRef.current || pushPrefSeqRef.current !== reqSeq) return;
+      pushPrefVersionRef.current += 1;
+      setPushState((prev) => ({
+        ...prev,
+        preferences: normalizePushPreferences({
+          ...prev.preferences,
+          [key]: prevVal,
+        }),
+      }));
+      notify({
+        status: 'error',
+        message: t('push.prefSaveError'),
+      });
+    } finally {
+      if (pushPrefSeqRef.current === reqSeq) {
+        savingPushPrefRef.current = false;
+        if (isMountedRef.current) {
+          setSavingPushPrefKey(null);
+        }
+      }
+    }
+  };
+
   const handleTestPush = async () => {
-    if (testingPush || pushBusy || pushState.loading || pushUnavailable) return;
+    if (
+      testingPush ||
+      pushBusy ||
+      savingPushPrefRef.current ||
+      Boolean(savingPushPrefKey) ||
+      pushState.loading ||
+      pushUnavailable
+    ) {
+      return;
+    }
     vibrate('click');
     setTestingPush(true);
     try {
@@ -632,14 +1002,14 @@ export default function AccountMenu({
 
   const handleInstallAction = async () => {
     vibrate('click');
+    setOpen(false);
+    setConfirmingLogout(false);
+    setLogoutFailed(false);
     if (canPromptNative) {
-      setOpen(false);
       await promptInstall();
       return;
     }
-    if (isIos) {
-      setIosGuideOpen((prev) => !prev);
-    }
+    setInstallGuideOpen(true);
   };
 
   const handleConfirmLogout = async () => {
@@ -700,8 +1070,6 @@ export default function AccountMenu({
         ? styles.roleEditor
         : styles.roleUser;
 
-  const hasQuickActions = canEdit || canShowMenuItem;
-
   const dropdownStyle = {};
   if (dropdownMaxHeight) {
     dropdownStyle.maxHeight = `${dropdownMaxHeight}px`;
@@ -730,10 +1098,12 @@ export default function AccountMenu({
 
       {open && (
         <div
+          ref={dropdownRef}
           className={`${styles.dropdown} ${resolvedPlacement === 'up' ? styles.dropdownUp : styles.dropdownDown}`}
           style={
             Object.keys(dropdownStyle).length > 0 ? dropdownStyle : undefined
           }
+          onScroll={updateScrollCue}
           role="dialog"
           aria-label={t('account.menuAria')}
         >
@@ -806,11 +1176,32 @@ export default function AccountMenu({
                       type="button"
                       className={styles.inlineClearBtn}
                       onClick={handleTestPush}
-                      disabled={testingPush || pushBusy || pushState.loading}
+                      disabled={
+                        testingPush ||
+                        pushBusy ||
+                        Boolean(savingPushPrefKey) ||
+                        pushState.loading
+                      }
                     >
                       {testingPush
                         ? t('account.testingPush')
                         : t('account.testPush')}
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.inlineClearBtn}
+                      onClick={handleOpenPushSettings}
+                      disabled={
+                        pushBusy ||
+                        Boolean(savingPushPrefKey) ||
+                        pushState.loading
+                      }
+                    >
+                      <SlidersHorizontal
+                        className={styles.inlineBtnIcon}
+                        aria-hidden="true"
+                      />
+                      <span>{t('push.customizeBtn')}</span>
                     </button>
                   </div>
                 )}
@@ -824,6 +1215,7 @@ export default function AccountMenu({
                 disabled={
                   pushBusy ||
                   testingPush ||
+                  Boolean(savingPushPrefKey) ||
                   pushState.loading ||
                   pushUnavailable
                 }
@@ -873,86 +1265,191 @@ export default function AccountMenu({
                 </button>
               </div>
             )}
-          </div>
 
-          {hasQuickActions && (
-            <>
-              <div className={styles.divider} role="separator" />
-              <div className={styles.menuGroup}>
-                {canEdit && (
+            <div className={styles.toggleRow}>
+              <div className={styles.toggleInfo}>
+                <div className={styles.toggleHeader}>
+                  <CalendarHeart
+                    className={styles.itemIcon}
+                    aria-hidden="true"
+                  />
+                  <span className={styles.toggleLabel}>
+                    {t('memories.onThisDayToggleLabel')}
+                  </span>
+                </div>
+                <span className={styles.toggleSubtext}>
+                  {t('memories.onThisDayToggleHint')}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={onThisDayEnabled}
+                aria-label={t('memories.onThisDayToggleLabel')}
+                className={`${styles.switch} ${onThisDayEnabled ? styles.switchOn : ''}`}
+                onClick={() => {
+                  vibrate('click');
+                  setOnThisDayEnabled(!onThisDayEnabled);
+                }}
+              >
+                <span className={styles.switchThumb} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className={styles.scaleRow}>
+              <div className={styles.toggleHeader}>
+                <LayoutGrid className={styles.itemIcon} aria-hidden="true" />
+                <span className={styles.toggleLabel}>{t('scale.label')}</span>
+              </div>
+              <div
+                className={styles.scaleControl}
+                role="group"
+                aria-label={t('scale.label')}
+              >
+                {GALLERY_SCALES.map((value) => (
                   <button
+                    key={value}
                     type="button"
-                    className={styles.menuItem}
-                    onClick={() => handleNavigate('/edit')}
-                  >
-                    <FolderCog className={styles.itemIcon} aria-hidden="true" />
-                    <span>{t('account.albumEditor')}</span>
-                  </button>
-                )}
-                {isAdmin && (
-                  <button
-                    type="button"
-                    className={styles.menuItem}
-                    onClick={() => handleNavigate('/admin')}
-                  >
-                    <Users className={styles.itemIcon} aria-hidden="true" />
-                    <span>{t('account.adminPanel')}</span>
-                  </button>
-                )}
-                {canEdit && (
-                  <button
-                    type="button"
-                    className={`${styles.menuItem} ${styles.menuItemWithSub}`}
+                    className={`${styles.scaleOption} ${galleryScale === value ? styles.scaleOptionActive : ''}`}
+                    aria-pressed={galleryScale === value}
                     onClick={() => {
                       vibrate('click');
-                      setOpen(false);
-                      setConfirmingLogout(false);
-                      setLogoutFailed(false);
-                      setIosGuideOpen(false);
-                      setShortcutModalOpen(true);
+                      setGalleryScale(value);
                     }}
                   >
-                    <Smartphone
-                      className={`${styles.itemIcon} ${styles.itemIconTop}`}
-                      aria-hidden="true"
-                    />
-                    <span className={styles.menuItemText}>
-                      <span className={styles.menuItemTitle}>
-                        {t('account.iphoneQuickUpload')}
-                      </span>
-                      <span className={styles.menuItemSub}>
-                        {t('account.iphoneQuickUploadSub')}
-                      </span>
-                    </span>
+                    {t(`scale.${value}`)}
                   </button>
-                )}
-                {canShowMenuItem && (
-                  <>
-                    <button
-                      type="button"
-                      className={`${styles.menuItem} ${styles.menuItemWithSub}`}
-                      onClick={handleInstallAction}
-                    >
-                      <Download
-                        className={`${styles.itemIcon} ${styles.itemIconTop}`}
-                        aria-hidden="true"
-                      />
-                      <span className={styles.menuItemText}>
-                        <span className={styles.menuItemTitle}>
-                          {t('account.installApp')}
-                        </span>
-                        <span className={styles.menuItemSub}>
-                          {installAppSubtext}
-                        </span>
-                      </span>
-                    </button>
-                    {iosGuideOpen && isIos && !canPromptNative && (
-                      <div className={styles.iosGuide}>
-                        {t('account.iosInstallGuide')}
-                      </div>
-                    )}
-                  </>
-                )}
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className={styles.divider} role="separator" />
+          <div className={styles.menuGroup}>
+            <button
+              type="button"
+              className={styles.menuItem}
+              onClick={() => {
+                vibrate('click');
+                setOpen(false);
+                setConfirmingLogout(false);
+                setLogoutFailed(false);
+                setRandomMemoryOpen(true);
+              }}
+            >
+              <Shuffle className={styles.itemIcon} aria-hidden="true" />
+              <span>{t('memories.randomAction')}</span>
+            </button>
+            <button
+              type="button"
+              className={styles.menuItem}
+              onClick={() => handleNavigate('/map')}
+            >
+              <MapIcon className={styles.itemIcon} aria-hidden="true" />
+              <span>{t('map.title')}</span>
+            </button>
+            <button
+              type="button"
+              className={styles.menuItem}
+              onClick={() => handleNavigate('/stats')}
+            >
+              <BarChart3 className={styles.itemIcon} aria-hidden="true" />
+              <span>{t('familyStats.navLabel')}</span>
+            </button>
+            {canEdit && currentAlbumPath && (
+              <button
+                type="button"
+                className={styles.menuItem}
+                onClick={() => handleNavigate(`/edit/${currentAlbumPath}`)}
+              >
+                <Pencil className={styles.itemIcon} aria-hidden="true" />
+                <span>{t('nav.editCurrentAlbum')}</span>
+              </button>
+            )}
+            {canEdit && (
+              <button
+                type="button"
+                className={styles.menuItem}
+                onClick={() => handleNavigate('/edit')}
+              >
+                <FolderCog className={styles.itemIcon} aria-hidden="true" />
+                <span>{t('account.albumEditor')}</span>
+              </button>
+            )}
+            {canEdit && (
+              <button
+                type="button"
+                className={`${styles.menuItem} ${styles.menuItemWithSub}`}
+                onClick={() => {
+                  vibrate('click');
+                  setOpen(false);
+                  setConfirmingLogout(false);
+                  setLogoutFailed(false);
+                  setShortcutModalOpen(true);
+                }}
+              >
+                <Smartphone
+                  className={`${styles.itemIcon} ${styles.itemIconTop}`}
+                  aria-hidden="true"
+                />
+                <span className={styles.menuItemText}>
+                  <span className={styles.menuItemTitle}>
+                    {t('shortcuts.menuLabel')}
+                  </span>
+                  <span className={styles.menuItemSub}>
+                    {t('account.iphoneQuickUploadSub')}
+                  </span>
+                </span>
+              </button>
+            )}
+            {canShowMenuItem && (
+              <button
+                type="button"
+                className={`${styles.menuItem} ${styles.menuItemWithSub}`}
+                onClick={handleInstallAction}
+              >
+                <Download
+                  className={`${styles.itemIcon} ${styles.itemIconTop}`}
+                  aria-hidden="true"
+                />
+                <span className={styles.menuItemText}>
+                  <span className={styles.menuItemTitle}>
+                    {t('account.installApp')}
+                  </span>
+                  <span className={styles.menuItemSub}>
+                    {installAppSubtext}
+                  </span>
+                </span>
+              </button>
+            )}
+          </div>
+
+          {isAdmin && (
+            <>
+              <div className={styles.divider} role="separator" />
+              <div className={styles.section}>
+                <div className={styles.sectionLabel}>
+                  <Shield className={styles.sectionIcon} aria-hidden="true" />
+                  <span>{t('nav.adminSectionTitle')}</span>
+                </div>
+                <div className={styles.adminLinksGrid}>
+                  {ADMIN_MENU_LINKS.map((item) => {
+                    const Icon = item.icon;
+                    const isActive =
+                      normalizedPathname.toLowerCase() === item.to;
+                    return (
+                      <button
+                        key={item.to}
+                        type="button"
+                        className={`${styles.adminLinkBtn} ${isActive ? styles.adminLinkActive : ''}`}
+                        onClick={() => handleNavigate(item.to)}
+                      >
+                        <Icon className={styles.itemIcon} aria-hidden="true" />
+                        <span>{t(item.labelKey)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </>
           )}
@@ -960,7 +1457,11 @@ export default function AccountMenu({
           <div className={styles.divider} role="separator" />
 
           {logoutCleanupWarning ? (
-            <div className={styles.cleanupWarningBox} role="alert">
+            <div
+              ref={logoutConfirmRef}
+              className={styles.cleanupWarningBox}
+              role="alert"
+            >
               <div className={styles.cleanupWarningText}>
                 {t('account.logoutCleanupWarning')}
               </div>
@@ -986,7 +1487,7 @@ export default function AccountMenu({
               </div>
             </div>
           ) : confirmingLogout ? (
-            <div className={styles.confirmBox}>
+            <div ref={logoutConfirmRef} className={styles.confirmBox}>
               <div className={styles.confirmTitle}>
                 {logoutFailed
                   ? t('errors.noServerConnection')
@@ -1031,15 +1532,38 @@ export default function AccountMenu({
               <span>{t('account.logout')}</span>
             </button>
           )}
+
+          <div
+            className={`${styles.scrollCue} ${canScrollDown ? styles.scrollCueVisible : ''}`}
+            aria-hidden="true"
+          >
+            <ChevronDown className={styles.scrollCueIcon} />
+          </div>
         </div>
       )}
 
       <PushConsentModal
-        open={pushConsentOpen}
+        open={pushModalMode !== null}
+        mode={pushModalMode || 'consent'}
         canEdit={canEdit}
+        preferences={pushState.preferences}
         busy={pushBusy}
+        savingKey={savingPushPrefKey}
         onConfirm={handleConfirmPushConsent}
-        onClose={() => setPushConsentOpen(false)}
+        onTogglePreference={handleTogglePushPreference}
+        onClose={() => {
+          if (pushBusy || savingPushPrefRef.current || savingPushPrefKey) {
+            return;
+          }
+          setPushModalMode(null);
+        }}
+      />
+
+      <InstallGuideModal
+        open={installGuideOpen}
+        installPlatform={installPlatform}
+        canEdit={canEdit}
+        onClose={() => setInstallGuideOpen(false)}
       />
 
       {canEdit && (
@@ -1047,6 +1571,15 @@ export default function AccountMenu({
           open={shortcutModalOpen}
           onClose={() => setShortcutModalOpen(false)}
         />
+      )}
+
+      {randomMemoryOpen && (
+        <Suspense fallback={null}>
+          <RandomMemoryModal
+            open={randomMemoryOpen}
+            onClose={() => setRandomMemoryOpen(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

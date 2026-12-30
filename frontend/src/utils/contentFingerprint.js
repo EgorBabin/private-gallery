@@ -549,3 +549,144 @@ export async function extractClientTakenAtMs(file) {
 
   return fallbackLastModifiedMs(file);
 }
+
+function readLookupValue(collection, key) {
+  if (!collection || key === undefined || key === null) {
+    return undefined;
+  }
+  if (collection instanceof Map) {
+    return collection.get(key);
+  }
+  if (typeof collection === 'object') {
+    return Object.prototype.hasOwnProperty.call(collection, key)
+      ? collection[key]
+      : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Ограничивает параллелизм асинхронной обработки очереди (например, EXIF / хэш
+ * для 80–150 файлов на мобильных устройствах), сохраняя порядок результатов.
+ */
+export async function runWithConcurrency(items, concurrency, worker) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) {
+    return [];
+  }
+  const limit = Math.max(
+    1,
+    Math.min(list.length, Math.floor(Number(concurrency) || 1)),
+  );
+  const results = new Array(list.length);
+  let cursor = 0;
+
+  async function runWorker() {
+    while (cursor < list.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await worker(list[idx], idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
+/**
+ * Находит:
+ * 1) Точные дубли внутри самой очереди загрузки (одинаковый непустой отпечаток
+ *    fingerprintById[id] у 2+ файлов -> все копии после первой попадают в localDuplicateIds).
+ * 2) Серии быстрых кадров (burst) среди не-видео файлов с валидным takenAt > 0,
+ *    снятых подряд в пределах burstWindowMs (по умолчанию 4000 мс).
+ */
+export function detectBurstAndDuplicateGroups(
+  items,
+  takenAtById,
+  fingerprintById,
+  { burstWindowMs = 4000 } = {},
+) {
+  const localDuplicateIds = new Set();
+  const burstGroups = [];
+  const burstById = new Map();
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return {
+      localDuplicateIds,
+      burstGroups,
+      burstById,
+      burstPhotoCount: 0,
+    };
+  }
+
+  const parsedWindow = Number(burstWindowMs);
+  const windowMs =
+    Number.isFinite(parsedWindow) && parsedWindow >= 0 ? parsedWindow : 4000;
+
+  // 1. Внутриочередные точные дубли по отпечатку (первый экземпляр оставляем)
+  const seenFingerprints = new Set();
+  for (const item of items) {
+    if (!item || item.id === undefined || item.id === null) continue;
+    const rawFp = readLookupValue(fingerprintById, item.id);
+    const fp = typeof rawFp === 'string' ? rawFp.trim() : '';
+    if (!fp) continue;
+    if (seenFingerprints.has(fp)) {
+      localDuplicateIds.add(item.id);
+    } else {
+      seenFingerprints.add(fp);
+    }
+  }
+
+  // 2. Серии быстрых кадров (burst) среди уникальных фото с валидной датой съёмки
+  const photoEntries = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || item.id === undefined || item.id === null) continue;
+    if (item.kind === 'video') continue;
+    if (localDuplicateIds.has(item.id)) continue;
+    const rawMs = readLookupValue(takenAtById, item.id);
+    const takenAt = Number(rawMs);
+    if (!Number.isFinite(takenAt) || takenAt <= 0) continue;
+    photoEntries.push({
+      id: item.id,
+      takenAt,
+      originalIndex: i,
+    });
+  }
+
+  photoEntries.sort(
+    (a, b) => a.takenAt - b.takenAt || a.originalIndex - b.originalIndex,
+  );
+
+  const flushRun = (run) => {
+    if (run.length < 2) return;
+    const groupIndex = burstGroups.length + 1;
+    const itemIds = run.map((entry) => entry.id);
+    burstGroups.push({ groupIndex, itemIds });
+    for (const id of itemIds) {
+      burstById.set(id, { groupIndex, groupSize: itemIds.length });
+    }
+  };
+
+  if (photoEntries.length >= 2) {
+    let currentRun = [photoEntries[0]];
+    for (let i = 1; i < photoEntries.length; i += 1) {
+      const prev = photoEntries[i - 1];
+      const curr = photoEntries[i];
+      if (curr.takenAt - prev.takenAt <= windowMs) {
+        currentRun.push(curr);
+      } else {
+        flushRun(currentRun);
+        currentRun = [curr];
+      }
+    }
+    flushRun(currentRun);
+  }
+
+  return {
+    localDuplicateIds,
+    burstGroups,
+    burstById,
+    burstPhotoCount: burstById.size,
+  };
+}

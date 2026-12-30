@@ -4,7 +4,7 @@
   margin: 0 auto;
   padding: calc(12px + env(safe-area-inset-top, 0px))
     calc(12px + env(safe-area-inset-right, 0px))
-    calc(140px + env(safe-area-inset-bottom, 0px))
+    calc(84px + env(safe-area-inset-bottom, 0px))
     calc(12px + env(safe-area-inset-left, 0px));
   font-size: 15px;
   line-height: 1.45;
@@ -18,12 +18,61 @@
 }
 
 /* --- вкладки разделов --- */
+.tabsWrap {
+  position: relative;
+  margin-bottom: 14px;
+}
+
+.tabsWrap::before,
+.tabsWrap::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 28px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  z-index: 2;
+}
+
+.tabsWrap::before {
+  left: 0;
+  background: linear-gradient(
+    90deg,
+    var(--color-background-default),
+    transparent
+  );
+}
+
+.tabsWrap::after {
+  right: 0;
+  background: linear-gradient(
+    270deg,
+    var(--color-background-default),
+    transparent
+  );
+}
+
+.tabsWrapFadeLeft::before {
+  opacity: 1;
+}
+
+.tabsWrapFadeRight::after {
+  opacity: 1;
+}
+
 .tabs {
   display: flex;
   gap: 6px;
-  margin-bottom: 14px;
   overflow-x: auto;
+  scroll-padding-inline: 16px;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -35,6 +84,21 @@
   text-decoration: none;
   font-size: 15px;
   white-space: nowrap;
+  transition:
+    color 130ms ease,
+    border-color 130ms ease,
+    background-color 130ms ease,
+    transform 100ms ease;
+}
+
+.tab:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-border-strong);
+  background: var(--color-background-surface);
+}
+
+.tab:active {
+  transform: scale(0.97);
 }
 
 .tabActive {
@@ -116,6 +180,14 @@
   color: var(--color-text-secondary);
 }
 
+.settingsLabelWithHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
 .segmented {
   display: inline-flex;
   align-items: center;
@@ -127,14 +199,15 @@
 }
 
 .segmentBtn {
-  height: 30px;
-  padding: 0 13px;
+  min-height: 36px;
+  padding: 6px 14px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--color-text-secondary);
   font: inherit;
   font-size: 13px;
+  line-height: 1.25;
   font-weight: 500;
   cursor: pointer;
   transition:
@@ -180,6 +253,7 @@
   border: 1px solid var(--color-border);
   background: var(--color-background-surface);
   box-shadow: 0 8px 24px var(--color-panel-shadow);
+  transition: border-color 150ms ease;
 }
 
 .saveBarDirty {
@@ -204,6 +278,19 @@
   font: inherit;
   font-size: 15px;
   cursor: pointer;
+  transition:
+    opacity 130ms ease,
+    border-color 130ms ease,
+    background-color 130ms ease,
+    transform 100ms ease;
+}
+
+.button:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.button:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .button:disabled {
@@ -239,6 +326,18 @@
   border-radius: 10px;
   border: 1px solid rgba(240, 138, 138, 0.35);
   background: rgba(163, 74, 74, 0.14);
+  animation: admin-inline-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes admin-inline-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .inlineConfirmText {
@@ -272,6 +371,9 @@
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  transition:
+    border-color 150ms ease,
+    opacity 150ms ease;
 }
 
 .cardDirty {
@@ -283,14 +385,29 @@
 }
 
 .cardInactive {
-  opacity: 0.6;
+  border-style: dashed;
+  border-color: var(--color-border-strong);
+  background: var(--color-background-overlay-soft);
+}
+
+.cardInactive .cardName {
+  color: var(--color-text-secondary);
 }
 
 .cardHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.card .cardHead {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 54px;
 }
 
 .cardName {
@@ -324,13 +441,20 @@
 
 .input:focus,
 .select:focus {
-  outline: none;
   border-color: var(--accent-1);
+  box-shadow: 0 0 0 3px rgba(95, 142, 255, 0.28);
 }
 
 .fieldChanged .input,
 .fieldChanged .select {
   border-color: var(--color-warning);
+}
+
+.fieldHint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-muted);
 }
 
 .errorText {
@@ -552,4 +676,32 @@
 .loadMore {
   margin: 12px auto 0;
   display: block;
+}
+
+@media (max-width: 640px) {
+  .buttonSm {
+    min-height: 36px;
+    padding: 7px 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inlineConfirm {
+    animation: none;
+  }
+
+  .tabsWrap::before,
+  .tabsWrap::after,
+  .tab,
+  .segmentBtn,
+  .saveBar,
+  .button,
+  .card {
+    transition: none;
+  }
+
+  .tab:active,
+  .button:active:not(:disabled) {
+    transform: none;
+  }
 }

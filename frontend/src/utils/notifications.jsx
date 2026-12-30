@@ -69,10 +69,12 @@ function nextToastId(prefix = 'loading') {
 }
 
 export const sileoDefaultOptions = {
+  fill: '#24344d',
   roundness: 16,
   styles: {
     title: 'sileoToastTitle',
     description: 'sileoToastDescription',
+    button: 'sileoToastButton',
   },
 };
 
@@ -86,7 +88,7 @@ export function notify({
 } = {}) {
   const type = normalizeToastStatus(status, { ok: true });
   const defaultTitle = shortTitleByType(type);
-  const resolvedTitle = sanitizeDisplayText(title || defaultTitle, 28);
+  const resolvedTitle = sanitizeDisplayText(title || defaultTitle, 56);
   const resolvedDescription = sanitizeDisplayText(
     description ?? message ?? '',
     280,
@@ -304,7 +306,7 @@ export function createProgressToast({
       const type = normalizeToastStatus(status, { ok: status !== 'error' });
       const defaultTitle = shortTitleByType(type);
       const resolvedTitle =
-        sanitizeDisplayText(title || defaultTitle, 28) || defaultTitle;
+        sanitizeDisplayText(title || defaultTitle, 56) || defaultTitle;
       const resolvedDescription = sanitizeDisplayText(message, 280);
 
       sileo.show({

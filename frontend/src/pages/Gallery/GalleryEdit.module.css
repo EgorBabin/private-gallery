@@ -5,7 +5,7 @@
   width: min(100%, 1160px);
   padding: calc(16px + env(safe-area-inset-top, 0px))
     calc(16px + env(safe-area-inset-right, 0px))
-    calc(120px + env(safe-area-inset-bottom, 0px))
+    calc(40px + env(safe-area-inset-bottom, 0px))
     calc(16px + env(safe-area-inset-left, 0px));
   margin: 0 auto;
   display: block;
@@ -16,10 +16,12 @@
 
 .mainRoot {
   max-width: 1160px;
+  padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
 }
 
 .mainFolder {
   max-width: 960px;
+  padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
 }
 
 .managerSection,
@@ -42,8 +44,62 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   margin-bottom: 16px;
+}
+
+.sectionHeadLeft,
+.folderTopLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sectionHeadRight,
+.folderTopRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.brandHomeLink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  text-decoration: none;
+  flex: 0 0 auto;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 120ms ease;
+}
+
+.brandHomeLink:hover {
+  border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+}
+
+.brandHomeLink:focus-visible {
+  border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.brandHomeLink:active {
+  transform: scale(0.96);
 }
 
 .sectionHead h1,
@@ -54,15 +110,30 @@
   font-weight: 700;
 }
 
+.sectionHead h1 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backBtnLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* --- Форма создания альбома --- */
 .createForm {
+  max-width: 640px;
   display: grid;
   gap: 10px;
   padding: 14px;
   margin-bottom: 18px;
   border-radius: 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid rgba(95, 142, 255, 0.35);
   background: var(--color-background-overlay-soft);
+  animation: gallery-edit-expand-in 160ms ease both;
 }
 
 .createFormHead {
@@ -70,6 +141,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.createFormHeadActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .createForm h2 {
@@ -95,8 +172,8 @@
   color: var(--color-text-secondary);
 }
 
-.main input[type='text'],
-.main input[type='number'] {
+.field input[type='text'],
+.field input[type='number'] {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -109,17 +186,21 @@
   line-height: 1.3;
 }
 
-.main input[type='text']:focus,
-.main input[type='number']:focus {
-  outline: none;
+.field input[type='text']:focus,
+.field input[type='number']:focus {
   border-color: var(--accent-1);
+  box-shadow: 0 0 0 3px rgba(95, 142, 255, 0.28);
 }
 
 .slugPreview {
   font-size: 12px;
-  line-height: 1.3;
+  line-height: 1.35;
   color: var(--color-text-muted);
   overflow-wrap: anywhere;
+}
+
+.slugFallbackHint {
+  color: var(--color-text-secondary);
 }
 
 .slugPreview code {
@@ -133,8 +214,16 @@
 
 .createActions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-start;
+  gap: 8px;
   padding-top: 2px;
+}
+
+.sectionHeadAccount {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
 }
 
 /* --- Кнопки --- */
@@ -213,7 +302,8 @@
 }
 
 .urlToggleBtn {
-  padding: 5px 9px;
+  min-height: 36px;
+  padding: 6px 10px;
   border: 1px solid var(--color-border-strong);
   background: var(--color-background-surface);
   color: var(--color-text-secondary);
@@ -233,8 +323,8 @@
 }
 
 .iconBtn {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   border: 1px solid var(--color-border-strong);
   background: var(--color-background-surface-soft);
@@ -247,7 +337,8 @@
 }
 
 .batchGhostBtn {
-  padding: 5px 9px;
+  min-height: 36px;
+  padding: 6px 11px;
   border: 1px solid var(--color-border);
   background: transparent;
   color: var(--color-text-secondary);
@@ -274,19 +365,39 @@
 /* --- Адаптивные карточки альбомов (/edit) --- */
 .albumCardsGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(380px, 100%), 1fr));
   gap: 12px;
+  align-items: start;
 }
 
 .albumCard {
-  padding: 12px;
+  padding: 10px 12px;
   border-radius: 12px;
   border: 1px solid var(--color-border);
   background: var(--color-background-surface);
   display: flex;
   flex-direction: column;
-  gap: 10px;
   min-width: 0;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background-color 140ms ease,
+    opacity 140ms ease;
+}
+
+.albumCard:hover {
+  border-color: var(--color-border-strong);
+}
+
+.albumCardSelected {
+  border-color: rgba(95, 142, 255, 0.56);
+  box-shadow: 0 8px 22px rgba(2, 6, 12, 0.28);
+}
+
+.albumCardDragging {
+  opacity: 0.78;
+  border-color: var(--accent-1);
+  box-shadow: 0 0 0 2px rgba(95, 142, 255, 0.45);
 }
 
 .albumCardHead {
@@ -296,9 +407,71 @@
   min-width: 0;
 }
 
+.albumCardSummaryBtn {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 2px 2px 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.albumCardSummaryBtn:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.albumDragHandle {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 44px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface-soft);
+  color: var(--color-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+  transition:
+    color 130ms ease,
+    border-color 130ms ease,
+    background-color 130ms ease;
+}
+
+.albumDragHandle:hover:not(:disabled) {
+  color: var(--color-text-primary);
+  border-color: var(--accent-1);
+}
+
+.albumDragHandle:active:not(:disabled) {
+  cursor: grabbing;
+}
+
+.albumDragHandle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.albumDragHandle svg {
+  width: 18px;
+  height: 18px;
+}
+
 .albumThumbWrap {
-  width: 68px;
-  height: 52px;
+  width: 64px;
+  height: 48px;
   border-radius: 8px;
   overflow: hidden;
   flex-shrink: 0;
@@ -328,15 +501,15 @@
 }
 
 .albumHeadMeta {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   display: grid;
   gap: 3px;
 }
 
-.albumCardPath {
-  font-size: 13px;
-  line-height: 1.25;
+.albumCardTitle {
+  font-size: 14px;
+  line-height: 1.3;
   font-weight: 600;
   color: var(--color-text-primary);
   overflow: hidden;
@@ -345,16 +518,77 @@
 }
 
 .albumCounts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 12px;
   line-height: 1.25;
   color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
-.albumOrderBtns {
-  display: inline-flex;
-  gap: 4px;
+.albumCountsText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.albumInlineSpin {
+  color: var(--accent-1);
   flex-shrink: 0;
+}
+
+.albumCardChevron {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-muted);
+  transition:
+    transform 180ms ease,
+    color 140ms ease;
+}
+
+.albumCardSummaryBtn:hover .albumCardChevron {
+  color: var(--color-text-primary);
+}
+
+.albumCardChevronOpen {
+  transform: rotate(180deg);
+  color: var(--accent-1);
+}
+
+.albumCardExpanded {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border);
+  animation: gallery-edit-expand-in 160ms ease both;
+}
+
+@keyframes gallery-edit-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.albumRenameForm {
+  display: grid;
+  gap: 10px;
+}
+
+.albumRenameActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.albumRenameActions > button {
+  min-height: 36px;
 }
 
 .albumCardFields {
@@ -364,9 +598,39 @@
 
 .albumFieldRow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
   align-items: end;
+}
+
+.reconcileBanner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(95, 142, 255, 0.36);
+  background: rgba(95, 142, 255, 0.12);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.reconcileBannerText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.spinIcon {
+  animation: gallery-edit-spin 0.9s linear infinite;
+}
+
+@keyframes gallery-edit-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .cardUrlToggle {
@@ -374,26 +638,42 @@
 }
 
 .albumCardActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 4px;
-  border-top: 1px solid var(--color-border);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
+.albumCardActions > a,
 .albumCardActions > button {
-  padding: 7px 10px;
+  min-height: 36px;
+  height: auto;
+  padding: 6px 10px;
   font-size: 12px;
+  line-height: 1.2;
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: break-word;
+}
+
+.albumCardActions > button:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+.albumCardActions > .inlineConfirm {
+  grid-column: 1 / -1;
 }
 
 .inlineConfirm {
   width: 100%;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 10px;
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid rgba(240, 138, 138, 0.35);
   background: rgba(163, 74, 74, 0.14);
@@ -401,22 +681,30 @@
 
 .inlineConfirmText {
   font-size: 12px;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--color-text-primary);
   min-width: 0;
-  flex: 1 1 140px;
+  flex: 1 1 160px;
   overflow-wrap: anywhere;
+}
+
+.inlineConfirmNote {
+  display: block;
+  margin-top: 3px;
+  color: var(--color-text-secondary);
+  font-weight: 400;
 }
 
 .inlineConfirmBtns {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: 0 0 auto;
 }
 
 .inlineConfirmBtns > button {
-  padding: 6px 10px;
+  min-height: 36px;
+  padding: 7px 12px;
   font-size: 12px;
 }
 
@@ -445,17 +733,19 @@
 
 .rootPendingGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(196px, 240px));
   gap: 10px;
 }
 
 .rootPendingCard {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   padding: 8px;
   border-radius: 10px;
   border: 1px solid var(--color-border);
   background: var(--color-background-overlay-soft);
+  min-width: 0;
 }
 
 .rootPendingMediaWrap {
@@ -468,25 +758,71 @@
   aspect-ratio: 4 / 3;
   border-radius: 8px;
   object-fit: cover;
-  opacity: 0.56;
+  opacity: 0.65;
   display: block;
 }
 
-.rootPendingMeta {
-  display: grid;
-  gap: 3px;
-}
-
-.rootPendingMeta p {
-  margin: 0;
+.rootPendingDaysBadge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
   font-size: 12px;
-  line-height: 1.35;
-  color: var(--color-text-secondary);
-  word-break: break-word;
+  line-height: 1.2;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(16, 23, 34, 0.88);
+  color: var(--color-warning);
+  border: 1px solid rgba(215, 172, 98, 0.45);
 }
 
-.rootPendingMeta strong {
+.rootPendingMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rootPendingTitle {
+  font-size: 13px;
+  line-height: 1.3;
+  font-weight: 600;
   color: var(--color-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rootPendingSub {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-secondary);
+}
+
+.rootPendingActions {
+  margin-top: auto;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rootPendingActions button,
+.rootPendingActionBtn {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  height: auto;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: break-word;
 }
 
 /* --- Редактирование конкретного альбома --- */
@@ -495,7 +831,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   margin-bottom: 12px;
 }
 
@@ -513,6 +849,168 @@
   color: var(--color-text-secondary);
   font-size: 13px;
   line-height: 1.35;
+}
+
+/* --- Collapsible Album Map Editor --- */
+.albumMapCard {
+  margin-bottom: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-overlay-soft);
+  overflow: hidden;
+}
+
+.albumMapHeader {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 10px;
+}
+
+.albumMapToggle {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 8px 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 140ms ease;
+}
+
+.albumMapToggle:hover {
+  background: rgba(231, 237, 246, 0.04);
+}
+
+.albumMapToggle:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: -2px;
+}
+
+.albumMapToggleLeft {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.albumMapInfoWrap {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+}
+
+.albumMapIcon {
+  width: 15px;
+  height: 15px;
+  color: var(--accent-1);
+  flex: 0 0 auto;
+}
+
+.albumMapTitle {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.albumMapStatusPill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 240px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(95, 142, 255, 0.36);
+  background: rgba(95, 142, 255, 0.14);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  line-height: 1.35;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.albumMapStatusPillMuted {
+  border-color: var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-muted);
+}
+
+.albumMapChevron {
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-secondary);
+  flex: 0 0 auto;
+}
+
+.albumMapBody {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--color-border);
+  display: grid;
+  gap: 12px;
+}
+
+.albumMapCheckboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.albumMapLocationPicker {
+  width: 100%;
+  min-width: 0;
+}
+
+.albumMapPickerSkeleton {
+  width: 100%;
+  height: 260px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border-strong);
+  background: #0b121d;
+}
+
+.albumMapFooter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.albumMapFooterActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.uploadPanelAnchor {
+  scroll-margin-top: 16px;
+  border-radius: 12px;
+  outline: none;
+  transition: box-shadow 240ms ease;
+}
+
+.uploadPanelAnchorHighlight {
+  box-shadow: 0 0 0 2px var(--accent-1);
 }
 
 .activeUploadNotice {
@@ -554,6 +1052,63 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.selectPhotosBtn {
+  border-color: rgba(95, 142, 255, 0.45);
+  background: rgba(95, 142, 255, 0.1);
+}
+
+.selectPhotosBtn:hover:not(:disabled) {
+  border-color: var(--accent-1);
+  background: rgba(95, 142, 255, 0.18);
+}
+
+.reorderSaveBtnDirty {
+  box-shadow: 0 0 0 2px rgba(95, 142, 255, 0.28);
+}
+
+.reconcileStrip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-overlay-soft);
+}
+
+.reconcileForceToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+  transition: color 140ms ease;
+}
+
+.reconcileForceToggle:hover {
+  color: var(--color-text-primary);
+}
+
+.reconcileForceToggle input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent-1);
+  cursor: pointer;
+}
+
+.batchGeoBtn {
+  border-color: rgba(94, 178, 174, 0.48);
+}
+
+.batchGeoBtn:hover:not(:disabled) {
+  border-color: var(--accent-2);
 }
 
 .batchBar {
@@ -672,7 +1227,7 @@
   gap: 3px;
   padding: 3px 6px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.2;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -733,7 +1288,7 @@
   max-width: calc(100% - 44px);
   padding: 3px 7px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
   background: rgba(16, 23, 34, 0.86);
@@ -832,6 +1387,97 @@
   opacity: 0.65;
 }
 
+.tileGpsBadge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid rgba(94, 178, 174, 0.52);
+  background: rgba(16, 23, 34, 0.78);
+  color: var(--accent-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tileGpsBadge svg {
+  width: 12px;
+  height: 12px;
+}
+
+.tileGpsBtn {
+  appearance: none;
+  padding: 0;
+  width: 28px;
+  height: 28px;
+  z-index: 3;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease,
+    transform 120ms ease;
+}
+
+.tileGpsBtn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.tileGpsBtnActive {
+  border-color: rgba(94, 178, 174, 0.85);
+  background: rgba(16, 62, 64, 0.92);
+  color: #7ef0ea;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.tileGpsBtnActive:hover:not(:disabled) {
+  border-color: #7ef0ea;
+  background: rgba(22, 86, 88, 0.96);
+  color: #ffffff;
+}
+
+.tileGpsBtnActive:focus-visible {
+  border-color: #7ef0ea;
+  background: rgba(22, 86, 88, 0.96);
+  color: #ffffff;
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.tileGpsBtnEmpty {
+  border-color: rgba(231, 237, 246, 0.3);
+  background: rgba(16, 23, 34, 0.66);
+  color: rgba(231, 237, 246, 0.74);
+}
+
+.tileGpsBtnEmpty:hover:not(:disabled) {
+  border-color: var(--accent-2);
+  background: rgba(16, 52, 56, 0.9);
+  color: #7ef0ea;
+}
+
+.tileGpsBtnEmpty:focus-visible {
+  border-color: var(--accent-2);
+  background: rgba(16, 52, 56, 0.9);
+  color: #7ef0ea;
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.tileGpsBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tileGpsBadgeWithVideo {
+  right: 36px;
+}
+
 .reorderVideoBadge {
   position: absolute;
   right: 6px;
@@ -862,16 +1508,207 @@
   gap: 8px;
 }
 
+.pendingDeleteHeader {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .pendingDeleteTitle {
   margin: 0;
   color: var(--color-text-secondary);
   font-size: 13px;
   line-height: 1.35;
+  font-weight: 600;
+}
+
+/* --- Модалка массовой геометки (без backdrop-filter для 60fps на мобильных) --- */
+.geoModalBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10025;
+  background: rgba(5, 9, 15, 0.84);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(14px + env(safe-area-inset-top, 0px))
+    calc(14px + env(safe-area-inset-right, 0px))
+    calc(14px + env(safe-area-inset-bottom, 0px))
+    calc(14px + env(safe-area-inset-left, 0px));
+  animation: gallery-edit-modal-backdrop-in 150ms ease both;
+}
+
+.geoModalDialog {
+  width: 100%;
+  max-width: 680px;
+  max-height: calc(
+    100dvh - 28px - env(safe-area-inset-top, 0px) -
+      env(safe-area-inset-bottom, 0px)
+  );
+  border-radius: 16px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-elevated);
+  box-shadow: 0 24px 60px rgba(2, 6, 12, 0.78);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--color-text-primary);
+  outline: none;
+  animation: gallery-edit-modal-dialog-in 180ms cubic-bezier(0.22, 1, 0.36, 1)
+    both;
+}
+
+@keyframes gallery-edit-modal-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes gallery-edit-modal-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.geoModalHeader {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-background-default);
+}
+
+.geoModalTitleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.geoModalThumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex: 0 0 48px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface-soft);
+}
+
+.geoModalTitleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.geoModalTitle {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.25;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.geoModalIndexBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.25;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+
+.geoModalCloseBtn {
+  appearance: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition:
+    color 130ms ease,
+    background-color 130ms ease;
+}
+
+.geoModalCloseBtn:hover:not(:disabled) {
+  color: var(--color-text-primary);
+  background: var(--color-background-surface);
+}
+
+.geoModalCloseBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.geoModalBody {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.geoModalFooter {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-background-default);
+}
+
+.geoModalFooterActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.geoModalClearBtn,
+.geoModalApplyBtn {
+  min-height: 36px;
 }
 
 @media (max-width: 640px) {
   .main {
-    padding: 10px 10px 110px;
+    padding: 10px 10px calc(84px + env(safe-area-inset-bottom, 0px));
   }
 
   .managerSection,
@@ -879,29 +1716,269 @@
     padding: 14px 12px;
   }
 
+  .sectionHead {
+    gap: 8px;
+  }
+
+  .sectionHead h1 {
+    font-size: 18px;
+  }
+
+  .sectionHeadLeft,
+  .sectionHeadRight,
+  .folderTopLeft,
+  .folderTopRight {
+    gap: 8px;
+  }
+
+  .compactBtnLabel {
+    display: none;
+  }
+
+  .iconCollapseBtn {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    flex: 0 0 36px;
+  }
+
+  .backBtn {
+    min-height: 36px;
+    padding: 0 11px;
+    font-size: 12px;
+    min-width: 0;
+  }
+
   .createGrid {
     grid-template-columns: 1fr;
   }
 
+  .albumCardActions > a,
+  .albumCardActions > button {
+    min-height: 36px;
+    padding: 6px 10px;
+  }
+
+  .albumRenameActions > button,
+  .createActions > button {
+    flex: 1 1 calc(50% - 4px);
+    min-height: 36px;
+  }
+
+  .reorderHead {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .reorderActions {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .reorderToolBtn {
+    flex: 1 1 auto;
+    min-height: 36px;
+    padding: 7px 10px;
+    font-size: 12px;
+  }
+
+  .reorderRefreshBtn {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    flex: 0 0 36px;
+  }
+
+  .reorderReconcileBtn {
+    min-height: 36px;
+    padding: 7px 10px;
+    font-size: 12px;
+  }
+
+  .reorderSaveBtn {
+    flex: 1 1 100%;
+    min-height: 38px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
+  .batchBar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 9px 10px;
+  }
+
+  .batchBarLeft {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+  }
+
+  .batchBarRight {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .batchGeoBtn,
+  .batchDeleteBtn {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 36px;
+    padding: 7px 8px;
+    font-size: 12px;
+  }
+
+  .batchClearBtn {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    flex: 0 0 36px;
+  }
+
   .reorderGrid {
-    grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  }
+
+  .geoModalBackdrop {
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 10px
+      calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .geoModalDialog {
+    border-radius: 14px;
+    max-height: calc(
+      100dvh - 20px - env(safe-area-inset-top, 0px) -
+        env(safe-area-inset-bottom, 0px)
+    );
+  }
+
+  .geoModalHeader {
+    padding: 11px 12px;
+  }
+
+  .geoModalBody {
+    padding: 12px;
+  }
+
+  .geoModalFooter {
+    padding: 10px 12px;
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .geoModalFooterActions {
+    margin-left: 0;
+    width: 100%;
+    display: flex;
+    gap: 8px;
+  }
+
+  .geoModalFooterActions > button {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 38px;
+  }
+
+  .geoModalClearBtn {
+    width: 100%;
+    min-height: 38px;
+  }
+}
+
+@media (max-width: 520px) {
+  .sectionHead {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .sectionHeadLeft {
+    order: 1;
+    flex: 1 1 0;
+  }
+
+  .sectionHeadRight {
+    display: contents;
+  }
+
+  .sectionHeadRefreshBtn,
+  .sectionHeadAccount {
+    order: 2;
+  }
+
+  .newAlbumHeaderBtn {
+    order: 3;
+    flex: 1 1 100%;
+    min-height: 38px;
+  }
+}
+
+@media (max-width: 480px) {
+  .reorderGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .reorderActionButton,
+  .coverStarButton,
+  .tileGpsBtn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .tileGpsBadgeWithVideo {
+    right: 40px;
+  }
+
+  .rootPendingGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 420px) {
   .albumFieldRow {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .cardUrlToggle {
-    grid-column: 1 / -1;
+  .rootPendingGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 380px) {
+  .albumCardActions {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinIcon,
+  .createForm,
+  .albumCardExpanded,
+  .geoModalBackdrop,
+  .geoModalDialog {
+    animation: none;
+  }
+
+  .brandHomeLink,
+  .albumCardChevron,
+  .uploadPanelAnchor,
+  .tileGpsBtn {
+    transition: none;
   }
 }
 
 @media (pointer: coarse) {
   .reorderActionButton,
-  .coverStarButton {
-    width: 34px;
-    height: 34px;
+  .coverStarButton,
+  .tileGpsBtn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .tileGpsBadgeWithVideo {
+    right: 40px;
   }
 }

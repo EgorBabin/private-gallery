@@ -1,7 +1,9 @@
 <!doctype html>
-<html lang="ru">
+<html lang="%VITE_DEFAULT_LANGUAGE%" translate="no" class="notranslate">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Content-Language" content="%VITE_DEFAULT_LANGUAGE%" />
+    <meta name="google" content="notranslate" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -35,8 +37,8 @@
     <meta property="og:image" content="/icon-512.png" />
     <title>%VITE_APP_NAME%</title>
   </head>
-  <body>
-    <div id="root"></div>
+  <body translate="no" class="notranslate">
+    <div id="root" translate="no" class="notranslate"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

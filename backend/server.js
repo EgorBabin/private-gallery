@@ -36,6 +36,7 @@ import checkSession from './utils/checkSession.js';
 import galleryRoutes from './routes/gallery.js';
 import galleryEditRoutes from './routes/galleryEdit.js';
 import shareRoutes from './routes/share.js';
+import dropRoutes from './routes/drop.js';
 import mobileUploadRoutes from './routes/mobileUpload.js';
 import pushRoutes from './routes/push.js';
 import appConfigRoutes from './routes/appConfig.js';
@@ -103,6 +104,8 @@ const RATE_LIMIT_PER_MINUTE =
     Number.parseInt(process.env.RATE_LIMIT_PER_MINUTE || '', 10) || 600;
 const SHARE_RATE_LIMIT_PER_MINUTE =
     Number.parseInt(process.env.SHARE_RATE_LIMIT_PER_MINUTE || '', 10) || 120;
+const DROP_RATE_LIMIT_PER_MINUTE =
+    Number.parseInt(process.env.DROP_RATE_LIMIT_PER_MINUTE || '', 10) || 30;
 const MOBILE_RATE_LIMIT_PER_MINUTE =
     Number.parseInt(process.env.MOBILE_RATE_LIMIT_PER_MINUTE || '', 10) || 60;
 const rawUploadPartRateLimit = Number(
@@ -123,7 +126,7 @@ const uploadRequestTimeoutMs =
         ? Math.floor(rawRequestTimeoutMs)
         : 30 * 60 * 1000;
 
-const UPLOAD_TMP_PREFIX = 'gallery-upload-';
+const UPLOAD_TMP_PREFIX_RE = /^gallery-(?:upload|drop)-/;
 
 async function cleanupOrphanUploadTempDirs(
     maxAgeMs = 60 * 60 * 1000,
@@ -134,7 +137,7 @@ async function cleanupOrphanUploadTempDirs(
         const entries = await fs.readdir(tmpDir);
         const now = Date.now();
         for (const name of entries) {
-            if (!name.startsWith(UPLOAD_TMP_PREFIX)) {
+            if (!UPLOAD_TMP_PREFIX_RE.test(name)) {
                 continue;
             }
             const fullPath = path.join(tmpDir, name);
@@ -161,13 +164,16 @@ function isLoopbackIp(rawIp) {
     return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
+const DROP_UPLOAD_PATH_RE = /^\/api\/drop\/[^/]+\/upload\/?$/i;
+
 function isUploadRoutePath(rawPath) {
     const lower = String(rawPath || '').toLowerCase();
     return (
         lower === '/api/gallery/upload' ||
         lower.startsWith('/api/gallery/upload/') ||
         lower === '/api/mobile/upload' ||
-        lower.startsWith('/api/mobile/upload/')
+        lower.startsWith('/api/mobile/upload/') ||
+        DROP_UPLOAD_PATH_RE.test(lower)
     );
 }
 
@@ -244,6 +250,10 @@ const shareRateLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: SHARE_RATE_LIMIT_PER_MINUTE,
 });
+const dropRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: DROP_RATE_LIMIT_PER_MINUTE,
+});
 const mobileRateLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: MOBILE_RATE_LIMIT_PER_MINUTE,
@@ -261,6 +271,8 @@ app.use('/api/', (req, res, next) => {
     if (
         lowerPath === '/share' ||
         lowerPath.startsWith('/share/') ||
+        lowerPath === '/drop' ||
+        lowerPath.startsWith('/drop/') ||
         lowerPath === '/mobile' ||
         lowerPath.startsWith('/mobile/')
     ) {
@@ -320,6 +332,19 @@ app.use(
     mobileRateLimiter,
     mobileUploadRoutes,
 );
+
+// Приватные заголовки на ВСЕ ответы /api/drop/*, включая 429 от rateLimit
+function dropSecurityHeaders(req, res, next) {
+    void req;
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    res.set('Referrer-Policy', 'no-referrer');
+    next();
+}
+
+// Публичные write-only гостевые drop-ссылки ДО express.json(), session() и csrfProtection:
+// гости не имеют доступа к чтению альбомов и не нагружают таблицу session в PostgreSQL.
+app.use('/api/drop', dropSecurityHeaders, dropRateLimiter, dropRoutes);
 
 app.use(express.json());
 
@@ -566,8 +591,8 @@ async function startServer() {
         return;
     }
 
-    // Чистим только gallery-upload-* (не затрагивая gallery-video-* / gallery-decode-*
-    // воркера при общем /tmp вне Docker).
+    // Чистим только gallery-upload-* и gallery-drop-* (не затрагивая
+    // gallery-video-* / gallery-decode-* воркера при общем /tmp вне Docker).
     await cleanupOrphanUploadTempDirs(0).catch(() => {});
 
     if (shuttingDown) {

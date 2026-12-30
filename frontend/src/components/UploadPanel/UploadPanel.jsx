@@ -6,20 +6,33 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowUpDown,
+  Check,
+  ChevronLeft,
+  ChevronRight,
   CopyCheck,
+  Eye,
   Film,
   ImagePlus,
+  Layers,
+  Plus,
   RotateCcw,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
+import InfoHint from '../InfoHint/InfoHint';
+import { useDialogA11y } from '@/components/useDialogA11y';
 import { useCsrfFetch } from '@/hooks/useCsrfFetch';
 import { formatBytes, useI18n } from '@/i18n';
 import {
   computeFastContentFingerprint,
+  detectBurstAndDuplicateGroups,
   extractClientTakenAtMs,
+  runWithConcurrency,
 } from '@/utils/contentFingerprint';
 import {
   COVER_UPLOAD_ACCEPT,
@@ -46,6 +59,25 @@ const VIDEO_PROBE_TIMEOUT_MS = 8000;
 const VIDEO_FRAME_WAIT_AFTER_META_MS = 2500;
 const IMAGE_THUMB_TIMEOUT_MS = 6000;
 const MAX_UHD_PIXEL_AREA = 3840 * 2160;
+const CLIENT_PREP_CONCURRENCY = 6;
+const MAX_QUEUE_FILES = 150;
+const EXIF_PROBE_MAX_BYTES = 64 * 1024;
+
+/* testable-helpers:start */
+function resolveStripGpsHint(stripGpsChecked, serverStripGpsDefault, t) {
+  if (stripGpsChecked) {
+    return t('upload.stripGpsHintManual');
+  }
+  if (serverStripGpsDefault) {
+    return t('upload.stripGpsHintAdminPolicy');
+  }
+  return t('upload.stripGpsHintKeep');
+}
+
+function resolveUploadStripGpsOption(stripGpsChecked) {
+  return stripGpsChecked ? true : undefined;
+}
+/* testable-helpers:end */
 
 function formatPlaceholderExt(file, fallback) {
   const ext = sanitizeDisplayText(
@@ -108,6 +140,9 @@ function normalizeServerHealth(data) {
 
 function formatHealthCopy(health, t) {
   if (!health) return null;
+  if (health.status !== 'busy' && health.status !== 'low_disk') {
+    return null;
+  }
   const diskText =
     health.freeDiskGb !== null
       ? `${health.freeDiskGb.toFixed(1)} ${t('common.unitGB')}`
@@ -123,28 +158,15 @@ function formatHealthCopy(health, t) {
     };
   }
 
-  if (health.status === 'busy') {
-    const activeTotal = health.activeJobs + (health.activeVideoUploads || 0);
-    const parts = [
-      t('upload.healthBusy', { active: activeTotal }),
-      t('upload.healthQueue', { count: health.queuedJobs }),
-    ];
-    if (diskText) parts.push(t('upload.healthFree', { disk: diskText }));
-    return {
-      symbol: '◐',
-      toneClass: styles.healthBusy,
-      text: parts.join(' · '),
-    };
-  }
-
+  const activeTotal = health.activeJobs + (health.activeVideoUploads || 0);
   const parts = [
-    t('upload.healthIdle'),
+    t('upload.healthBusy', { active: activeTotal }),
     t('upload.healthQueue', { count: health.queuedJobs }),
   ];
   if (diskText) parts.push(t('upload.healthFree', { disk: diskText }));
   return {
-    symbol: '●',
-    toneClass: styles.healthIdle,
+    symbol: '◐',
+    toneClass: styles.healthBusy,
     text: parts.join(' · '),
   };
 }
@@ -172,6 +194,31 @@ function sortItemsChronologically(items, takenAtById) {
       return a.originalIndex - b.originalIndex;
     })
     .map((entry) => entry.item);
+}
+
+async function extractClientTakenAtInfo(file) {
+  if (!file) {
+    return { takenAtMs: null, exifTakenAtMs: null };
+  }
+  const lm = Number(file.lastModified);
+  const lastModifiedMs = Number.isFinite(lm) && lm > 0 ? lm : null;
+
+  // Передаём Blob-срез без свойства lastModified, чтобы extractClientTakenAtMs
+  // вернул только реальную EXIF-дату съёмки (DateTimeOriginal), без фолбэка на mtime файла.
+  if (typeof file.slice === 'function') {
+    const size = Math.max(0, Number(file.size) || 0);
+    const headBlob = file.slice(0, Math.min(size, EXIF_PROBE_MAX_BYTES));
+    const exifMs = await extractClientTakenAtMs(headBlob);
+    return {
+      takenAtMs: exifMs ?? lastModifiedMs,
+      exifTakenAtMs: exifMs,
+    };
+  }
+  if (file instanceof ArrayBuffer || ArrayBuffer.isView(file)) {
+    const exifMs = await extractClientTakenAtMs(file);
+    return { takenAtMs: exifMs, exifTakenAtMs: exifMs };
+  }
+  return { takenAtMs: lastModifiedMs, exifTakenAtMs: null };
 }
 
 /**
@@ -432,16 +479,208 @@ function extractVideoMetaAndThumb(file, signal) {
   });
 }
 
+const QueuePreviewModal = memo(function QueuePreviewModal({
+  item,
+  index,
+  total,
+  photoThumbDataUrl,
+  isServerDuplicate,
+  isLocalDuplicate,
+  burstInfo,
+  disabled,
+  onPrev,
+  onNext,
+  onRemove,
+  onClose,
+}) {
+  const { lang, t } = useI18n();
+  const modalRef = useRef(null);
+  const [objectUrl, setObjectUrl] = useState(null);
+
+  const canPreview = Boolean(item?.file && canPreviewInBrowser(item.file));
+
+  useEffect(() => {
+    if (!item?.file || !canPreview || typeof URL === 'undefined') {
+      setObjectUrl(null);
+      return undefined;
+    }
+    const url = URL.createObjectURL(item.file);
+    setObjectUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [item?.file, canPreview]);
+
+  useDialogA11y({
+    open: Boolean(item),
+    containerRef: modalRef,
+    onClose,
+    closeOnEscape: false,
+  });
+
+  useEffect(() => {
+    if (!item) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose?.();
+      } else if (event.key === 'ArrowLeft' && total > 1) {
+        event.preventDefault();
+        event.stopPropagation();
+        onPrev?.();
+      } else if (event.key === 'ArrowRight' && total > 1) {
+        event.preventDefault();
+        event.stopPropagation();
+        onNext?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [item, total, onClose, onPrev, onNext]);
+
+  if (!item || typeof document === 'undefined') {
+    return null;
+  }
+
+  const safeName = sanitizeDisplayName(item.file?.name || t('common.file'), 48);
+  const resolvedSrc = objectUrl || photoThumbDataUrl || item.previewUrl || null;
+
+  return createPortal(
+    <div
+      className={styles.previewBackdrop}
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose?.();
+        }
+      }}
+    >
+      <div
+        ref={modalRef}
+        className={styles.previewModal}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('upload.previewAria')}
+        tabIndex={-1}
+      >
+        <div className={styles.previewModalTop}>
+          <div className={styles.previewModalInfo}>
+            <span className={styles.previewModalCounter}>
+              {index + 1} / {total}
+            </span>
+            <span className={styles.previewModalName} title={safeName}>
+              {safeName}
+            </span>
+            <span className={styles.previewModalSize}>
+              {formatBytes(item.file?.size, lang)}
+            </span>
+            {burstInfo && (
+              <span className={styles.previewModalBurstBadge}>
+                {t('upload.burstBadge', { index: burstInfo.groupIndex })}
+              </span>
+            )}
+            {isLocalDuplicate && (
+              <span className={styles.previewModalLocalDupBadge}>
+                {t('upload.localDupBadge')}
+              </span>
+            )}
+            {isServerDuplicate && (
+              <span className={styles.previewModalDupBadge}>
+                {t('upload.alreadyInAlbum')}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className={styles.previewModalCloseBtn}
+            onClick={onClose}
+            aria-label={t('upload.previewClose')}
+            title={t('upload.previewClose')}
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className={styles.previewModalStage}>
+          {total > 1 && (
+            <button
+              type="button"
+              className={`${styles.previewNavBtn} ${styles.previewNavPrev}`}
+              onClick={onPrev}
+              aria-label={t('lightbox.prevAria')}
+            >
+              <ChevronLeft size={22} aria-hidden="true" />
+            </button>
+          )}
+
+          {canPreview && resolvedSrc ? (
+            <img
+              src={resolvedSrc}
+              alt={safeName}
+              decoding="async"
+              className={styles.previewModalImage}
+            />
+          ) : (
+            <div className={styles.previewModalPlaceholder}>
+              <span>{formatPlaceholderExt(item.file, 'FILE')}</span>
+              <span className={styles.previewModalPlaceholderName}>
+                {safeName}
+              </span>
+            </div>
+          )}
+
+          {total > 1 && (
+            <button
+              type="button"
+              className={`${styles.previewNavBtn} ${styles.previewNavNext}`}
+              onClick={onNext}
+              aria-label={t('lightbox.nextAria')}
+            >
+              <ChevronRight size={22} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <div className={styles.previewModalFooter}>
+          <button
+            type="button"
+            className={styles.previewRemoveBtn}
+            onClick={onRemove}
+            disabled={disabled}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            <span>{t('upload.previewRemove')}</span>
+          </button>
+
+          <button
+            type="button"
+            className={styles.previewCloseFooterBtn}
+            onClick={onClose}
+          >
+            {t('upload.previewClose')}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+});
+
 const SelectedMediaCard = memo(function SelectedMediaCard({
   item,
   localMeta,
   photoThumbDataUrl,
   isDuplicate,
   isSkippedDuplicate,
+  isLocalDuplicate,
+  burstInfo,
   coverAccept,
   maxVideoDurationSec,
   disabled,
   onRemove,
+  onOpenPreview,
   onToggleKeepDuplicate,
   onSetVideoCover,
   onClearVideoCover,
@@ -470,30 +709,32 @@ const SelectedMediaCard = memo(function SelectedMediaCard({
 
   return (
     <div
-      className={`${styles.card} ${hasWarn ? styles.cardWarn : ''} ${isDuplicate ? styles.cardDuplicate : ''} ${isSkippedDuplicate ? styles.cardSkipped : ''}`}
+      className={`${styles.card} ${hasWarn ? styles.cardWarn : ''} ${isDuplicate || isLocalDuplicate ? styles.cardDuplicate : ''} ${!isDuplicate && !isLocalDuplicate && burstInfo ? styles.cardBurst : ''} ${isSkippedDuplicate ? styles.cardSkipped : ''}`}
     >
       <div className={styles.previewWrap}>
-        <button
-          type="button"
-          className={styles.removeButton}
-          onClick={() => onRemove(item.id)}
-          disabled={disabled}
-          aria-label={t('upload.removeFileAria', { name: safeName })}
-          title={t('upload.removeFileTitle')}
-        >
-          <Trash2 size={14} aria-hidden="true" />
-        </button>
-
-        {isVideo && (
+        {isVideo ? (
           <div className={styles.videoBadge}>
             <Film size={12} aria-hidden="true" />
             <span>{durationLabel || t('upload.videoBadgeFallback')}</span>
           </div>
-        )}
+        ) : burstInfo ? (
+          <div className={styles.burstBadge}>
+            {t('upload.burstBadge', { index: burstInfo.groupIndex })}
+          </div>
+        ) : null}
 
-        {isDuplicate && (
-          <div className={styles.duplicateBadge}>
-            {t('upload.alreadyInAlbum')}
+        {(isDuplicate || isLocalDuplicate) && (
+          <div className={styles.badgeBottomStack}>
+            {isDuplicate && (
+              <div className={styles.duplicateBadge}>
+                {t('upload.alreadyInAlbum')}
+              </div>
+            )}
+            {isLocalDuplicate && (
+              <div className={styles.localDupBadge}>
+                {t('upload.localDupBadge')}
+              </div>
+            )}
           </div>
         )}
 
@@ -524,28 +765,53 @@ const SelectedMediaCard = memo(function SelectedMediaCard({
               <span>{formatPlaceholderExt(item.file, 'VIDEO')}</span>
             </div>
           )
-        ) : canPreviewInBrowser(item.file) && resolvedPhotoSrc ? (
-          <img
-            src={resolvedPhotoSrc}
-            alt={safeName}
-            decoding="async"
-            className={styles.previewMedia}
-          />
         ) : (
-          <div className={styles.placeholder} title={safeName}>
-            <span>{formatPlaceholderExt(item.file, 'FILE')}</span>
-          </div>
+          <button
+            type="button"
+            className={styles.previewTrigger}
+            onClick={() => onOpenPreview?.(item.id)}
+            aria-label={`${t('upload.previewAria')}: ${safeName}`}
+            title={t('upload.previewAria')}
+          >
+            {canPreviewInBrowser(item.file) && resolvedPhotoSrc ? (
+              <img
+                src={resolvedPhotoSrc}
+                alt={safeName}
+                decoding="async"
+                className={styles.previewMedia}
+              />
+            ) : (
+              <div className={styles.placeholder} title={safeName}>
+                <span>{formatPlaceholderExt(item.file, 'FILE')}</span>
+              </div>
+            )}
+            <span className={styles.previewHoverCue} aria-hidden="true">
+              <Eye size={14} />
+            </span>
+          </button>
         )}
       </div>
 
       <div className={styles.meta}>
-        <div className={styles.nameRow}>
-          <span className={styles.fileName} title={safeName}>
-            {safeName}
-          </span>
-          <span className={styles.fileSize}>
-            {formatBytes(item.file?.size, lang)}
-          </span>
+        <div className={styles.cardMetaTop}>
+          <div className={styles.nameRow}>
+            <span className={styles.fileName} title={safeName}>
+              {safeName}
+            </span>
+            <span className={styles.fileSize}>
+              {formatBytes(item.file?.size, lang)}
+            </span>
+          </div>
+          <button
+            type="button"
+            className={styles.removeButton}
+            onClick={() => onRemove(item.id)}
+            disabled={disabled}
+            aria-label={t('upload.removeFileAria', { name: safeName })}
+            title={t('upload.removeFileTitle')}
+          >
+            <Trash2 size={15} aria-hidden="true" />
+          </button>
         </div>
 
         {isDuplicate && (
@@ -656,7 +922,10 @@ const SelectedMediaCard = memo(function SelectedMediaCard({
 export default function UploadPanel({
   folderPath = '',
   items = [],
+  initialFiles = null,
+  onConsumeInitialFiles,
   config,
+  configLoaded = true,
   uploading = false,
   disabled = false,
   onAddFiles,
@@ -676,9 +945,18 @@ export default function UploadPanel({
   const [serverHealth, setServerHealth] = useState(null);
   const [sortByTakenAt, setSortByTakenAt] = useState(true);
   const [notifyFamily, setNotifyFamily] = useState(true);
+  // По запросу пользователя чекбокс удаления GPS всегда снят по умолчанию
+  // (не авто-включается при получении config?.stripGpsByDefault из upload-config).
+  const [stripGpsChecked, setStripGpsChecked] = useState(false);
+  const serverStripGpsDefault = Boolean(
+    config?.stripGpsOriginals ?? config?.stripGpsByDefault,
+  );
+  const [softLimitConfirmed, setSoftLimitConfirmed] = useState(false);
+  const [previewItemId, setPreviewItemId] = useState(null);
   const [localVideoMetaById, setLocalVideoMetaById] = useState({});
   const [photoThumbById, setPhotoThumbById] = useState({});
   const [takenAtById, setTakenAtById] = useState({});
+  const [exifTakenAtById, setExifTakenAtById] = useState({});
   const [fingerprintById, setFingerprintById] = useState({});
   const [checkedHashes, setCheckedHashes] = useState(() => new Set());
   const [failedHashes, setFailedHashes] = useState(() => new Set());
@@ -698,6 +976,11 @@ export default function UploadPanel({
 
   const onVideoMetaRef = useRef(onVideoMeta);
   onVideoMetaRef.current = onVideoMeta;
+  const onAddFilesRef = useRef(onAddFiles);
+  onAddFilesRef.current = onAddFiles;
+  const onConsumeInitialFilesRef = useRef(onConsumeInitialFiles);
+  onConsumeInitialFilesRef.current = onConsumeInitialFiles;
+  const consumedInitialFilesRef = useRef(new WeakSet());
   const activeItemsMapRef = useRef(new Map());
   activeItemsMapRef.current = new Map(items.map((item) => [item.id, item]));
   const queuedProbeIdsRef = useRef(new Set());
@@ -754,6 +1037,34 @@ export default function UploadPanel({
       setDraggingOver(false);
     }
   }, [isBusy]);
+
+  // Принимаем файлы, переданные извне (например, drag-and-drop со страницы альбома),
+  // строго один раз для каждого объекта File (устойчиво к React StrictMode)
+  // и только после загрузки конфигурации лимитов с сервера (или fallback).
+  useEffect(() => {
+    if (
+      !configLoaded ||
+      isBusy ||
+      !initialFiles ||
+      typeof onAddFilesRef.current !== 'function'
+    ) {
+      return;
+    }
+    const list = Array.from(initialFiles).filter(Boolean);
+    if (list.length === 0) return;
+    const fresh = [];
+    for (const file of list) {
+      if (typeof file === 'object') {
+        if (consumedInitialFilesRef.current.has(file)) continue;
+        consumedInitialFilesRef.current.add(file);
+      }
+      fresh.push(file);
+    }
+    if (fresh.length > 0) {
+      onAddFilesRef.current(fresh);
+      onConsumeInitialFilesRef.current?.();
+    }
+  }, [initialFiles, isBusy, configLoaded]);
 
   // Повторная проверка дублей при восстановлении сети
   useEffect(() => {
@@ -879,6 +1190,15 @@ export default function UploadPanel({
       return next;
     });
     setTakenAtById((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeIds.has(k))) return prev;
+      const next = {};
+      for (const k of keys) {
+        if (activeIds.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+    setExifTakenAtById((prev) => {
       const keys = Object.keys(prev);
       if (keys.every((k) => activeIds.has(k))) return prev;
       const next = {};
@@ -1036,7 +1356,8 @@ export default function UploadPanel({
     void drainPhotoThumbs();
   }, [items]);
 
-  // Извлекаем EXIF-дату съёмки на клиенте (без self-dependency цикла)
+  // Извлекаем EXIF-дату съёмки на клиенте с ограниченным параллелизмом (<= 6),
+  // чтобы очередь из 80–150 фото не блокировала UI на мобильных устройствах
   useEffect(() => {
     const missing = items.filter(
       (item) =>
@@ -1050,24 +1371,29 @@ export default function UploadPanel({
       takenAtInflightRef.current.add(item.id);
     }
 
-    void Promise.all(
-      missing.map(async (item) => {
-        try {
-          const ms = await extractClientTakenAtMs(item.file);
-          return [item.id, ms];
-        } catch {
-          return [item.id, null];
-        } finally {
-          takenAtInflightRef.current.delete(item.id);
+    void runWithConcurrency(missing, CLIENT_PREP_CONCURRENCY, async (item) => {
+      if (!isMountedRef.current || !activeItemsMapRef.current.has(item.id)) {
+        takenAtInflightRef.current.delete(item.id);
+        return [item.id, { takenAtMs: null, exifTakenAtMs: null }];
+      }
+      try {
+        const info = await extractClientTakenAtInfo(item.file);
+        return [item.id, info];
+      } catch {
+        return [item.id, { takenAtMs: null, exifTakenAtMs: null }];
+      } finally {
+        takenAtInflightRef.current.delete(item.id);
+        if (activeItemsMapRef.current.has(item.id)) {
           takenAtDoneIdsRef.current.add(item.id);
         }
-      }),
-    ).then((pairs) => {
+      }
+    }).then((pairs) => {
       if (!isMountedRef.current) return;
       setTakenAtById((prev) => {
         let changed = false;
         const next = { ...prev };
-        for (const [id, ms] of pairs) {
+        for (const [id, info] of pairs) {
+          const ms = info?.takenAtMs ?? null;
           if (
             activeItemsMapRef.current.has(id) &&
             (!Object.prototype.hasOwnProperty.call(next, id) || next[id] !== ms)
@@ -1078,14 +1404,30 @@ export default function UploadPanel({
         }
         return changed ? next : prev;
       });
+      setExifTakenAtById((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [id, info] of pairs) {
+          const exifMs = info?.exifTakenAtMs ?? null;
+          if (
+            activeItemsMapRef.current.has(id) &&
+            (!Object.prototype.hasOwnProperty.call(next, id) ||
+              next[id] !== exifMs)
+          ) {
+            next[id] = exifMs;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     });
 
     return undefined;
   }, [items]);
 
-  // Вычисляем быстрые отпечатки файлов (без self-dependency цикла)
+  // Вычисляем быстрые отпечатки файлов с ограниченным параллелизмом (<= 6)
+  // для внутриочередного и серверного поиска дублей
   useEffect(() => {
-    if (!normalizedFolderPath) return undefined;
     const missing = items.filter(
       (item) =>
         item?.file &&
@@ -1098,19 +1440,23 @@ export default function UploadPanel({
       fingerprintInflightRef.current.add(item.id);
     }
 
-    void Promise.all(
-      missing.map(async (item) => {
-        try {
-          const fp = await computeFastContentFingerprint(item.file);
-          return [item.id, fp];
-        } catch {
-          return [item.id, null];
-        } finally {
-          fingerprintInflightRef.current.delete(item.id);
+    void runWithConcurrency(missing, CLIENT_PREP_CONCURRENCY, async (item) => {
+      if (!isMountedRef.current || !activeItemsMapRef.current.has(item.id)) {
+        fingerprintInflightRef.current.delete(item.id);
+        return [item.id, null];
+      }
+      try {
+        const fp = await computeFastContentFingerprint(item.file);
+        return [item.id, fp];
+      } catch {
+        return [item.id, null];
+      } finally {
+        fingerprintInflightRef.current.delete(item.id);
+        if (activeItemsMapRef.current.has(item.id)) {
           fingerprintDoneIdsRef.current.add(item.id);
         }
-      }),
-    ).then((pairs) => {
+      }
+    }).then((pairs) => {
       if (!isMountedRef.current) return;
       setFingerprintById((prev) => {
         let changed = false;
@@ -1129,7 +1475,7 @@ export default function UploadPanel({
     });
 
     return undefined;
-  }, [items, normalizedFolderPath]);
+  }, [items]);
 
   // Проверяем новые отпечатки на сервере с ограниченным backoff-повтором и повтором на online
   useEffect(() => {
@@ -1510,6 +1856,51 @@ export default function UploadPanel({
     [displayedItems, skippedDuplicateIds],
   );
 
+  const { localDuplicateIds, burstGroups, burstById, burstPhotoCount } =
+    useMemo(
+      () =>
+        detectBurstAndDuplicateGroups(
+          readyItems,
+          exifTakenAtById,
+          fingerprintById,
+        ),
+      [readyItems, exifTakenAtById, fingerprintById],
+    );
+
+  const softLimit = Number(config?.maxFiles) > 0 ? Number(config.maxFiles) : 15;
+  const maxQueueFiles =
+    Number(config?.maxQueueFiles) > 0
+      ? Math.max(softLimit, Math.floor(Number(config.maxQueueFiles)))
+      : Math.max(MAX_QUEUE_FILES, softLimit);
+  const readyCount = readyItems.length;
+  const exceedsSoftLimit = readyCount > softLimit;
+  const softLimitLocked = exceedsSoftLimit && !softLimitConfirmed;
+
+  useEffect(() => {
+    if (!exceedsSoftLimit) {
+      setSoftLimitConfirmed(false);
+    }
+  }, [exceedsSoftLimit]);
+
+  const previewableItems = useMemo(
+    () => displayedItems.filter((item) => item.kind !== 'video'),
+    [displayedItems],
+  );
+  const previewIndex = useMemo(
+    () =>
+      previewItemId
+        ? previewableItems.findIndex((item) => item.id === previewItemId)
+        : -1,
+    [previewableItems, previewItemId],
+  );
+  const previewItem = previewIndex >= 0 ? previewableItems[previewIndex] : null;
+
+  useEffect(() => {
+    if (previewItemId && previewIndex < 0) {
+      setPreviewItemId(null);
+    }
+  }, [previewItemId, previewIndex]);
+
   // Состояние подготовки текущей выборки: 'idle' | 'preparing' | 'ready' | 'failed'
   const prepStatus = useMemo(() => {
     if (items.length === 0) return 'idle';
@@ -1589,20 +1980,85 @@ export default function UploadPanel({
     }
   }, [isBusy, duplicateItemIds, onRemoveItem, onRemoveItems]);
 
+  const handleRemoveLocalDuplicates = useCallback(() => {
+    if (isBusy || localDuplicateIds.size === 0) return;
+    const ids = Array.from(localDuplicateIds);
+    if (typeof onRemoveItems === 'function') {
+      onRemoveItems(ids);
+      return;
+    }
+    for (const id of ids) {
+      onRemoveItem?.(id);
+    }
+  }, [isBusy, localDuplicateIds, onRemoveItem, onRemoveItems]);
+
+  const handleOpenPreview = useCallback((itemId) => {
+    setPreviewItemId(itemId);
+  }, []);
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewItemId(null);
+  }, []);
+
+  const handlePreviewPrev = useCallback(() => {
+    if (previewableItems.length <= 1 || previewIndex < 0) return;
+    const prevIdx =
+      (previewIndex - 1 + previewableItems.length) % previewableItems.length;
+    setPreviewItemId(previewableItems[prevIdx].id);
+  }, [previewableItems, previewIndex]);
+
+  const handlePreviewNext = useCallback(() => {
+    if (previewableItems.length <= 1 || previewIndex < 0) return;
+    const nextIdx = (previewIndex + 1) % previewableItems.length;
+    setPreviewItemId(previewableItems[nextIdx].id);
+  }, [previewableItems, previewIndex]);
+
+  const handleRemovePreviewItem = useCallback(() => {
+    if (isBusy || !previewItem) return;
+    const removeId = previewItem.id;
+    if (previewableItems.length > 1) {
+      const nextCandidate =
+        previewableItems[previewIndex + 1] ||
+        previewableItems[previewIndex - 1] ||
+        null;
+      setPreviewItemId(nextCandidate ? nextCandidate.id : null);
+    } else {
+      setPreviewItemId(null);
+    }
+    onRemoveItem?.(removeId);
+  }, [isBusy, previewItem, previewableItems, previewIndex, onRemoveItem]);
+
   const handleUploadClick = useCallback(() => {
-    if (isBusy || isPreparing || readyItems.length === 0) return;
-    onUpload?.(readyItems, { notifyFamily });
-  }, [isBusy, isPreparing, readyItems, onUpload, notifyFamily]);
+    if (isBusy || isPreparing || readyItems.length === 0 || softLimitLocked) {
+      return;
+    }
+    const stripGps = resolveUploadStripGpsOption(stripGpsChecked);
+    onUpload?.(readyItems, { notifyFamily, stripGps });
+  }, [
+    isBusy,
+    isPreparing,
+    readyItems,
+    softLimitLocked,
+    onUpload,
+    notifyFamily,
+    stripGpsChecked,
+  ]);
 
   const acceptAttr = config?.accept || MEDIA_UPLOAD_ACCEPT;
   const coverAcceptAttr =
     Array.isArray(config?.imageExtensions) && config.imageExtensions.length > 0
       ? ['image/*', ...config.imageExtensions].join(',')
       : COVER_UPLOAD_ACCEPT;
-  const maxFiles = Number(config?.maxFiles) > 0 ? Number(config.maxFiles) : 15;
   const healthCopy = formatHealthCopy(serverHealth, t);
 
+  const isFileDragEvent = (event) => {
+    const types = event.dataTransfer?.types;
+    if (!types || types.length === 0) return true;
+    return Array.from(types).includes('Files');
+  };
+
   const handleDragOver = (event) => {
+    if (!isFileDragEvent(event)) return;
     event.preventDefault();
     if (!isBusy) {
       setDraggingOver(true);
@@ -1610,6 +2066,7 @@ export default function UploadPanel({
   };
 
   const handleDragLeave = (event) => {
+    if (!isFileDragEvent(event)) return;
     event.preventDefault();
     if (!event.currentTarget.contains(event.relatedTarget)) {
       setDraggingOver(false);
@@ -1617,6 +2074,7 @@ export default function UploadPanel({
   };
 
   const handleDrop = (event) => {
+    if (!isFileDragEvent(event)) return;
     event.preventDefault();
     setDraggingOver(false);
     if (isBusy) return;
@@ -1658,13 +2116,25 @@ export default function UploadPanel({
     config?.maxVideoMb
       ? t('upload.limitVideos', { size: formatMbLimit(config.maxVideoMb, t) })
       : null,
-    tp('upload.limitMaxFiles', maxFiles),
+    tp('upload.limitMaxFiles', maxQueueFiles),
   ]
     .filter(Boolean)
     .join(' · ');
 
+  const stripGpsHintText = resolveStripGpsHint(
+    stripGpsChecked,
+    serverStripGpsDefault,
+    t,
+  );
+
   return (
-    <div className={styles.wrap}>
+    <div
+      className={`${styles.wrap} ${draggingOver && items.length > 0 ? styles.wrapDragActive : ''}`}
+      onDragEnter={handleDragOver}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       {healthCopy && (
         <div
           className={`${styles.healthPill} ${healthCopy.toneClass}`}
@@ -1694,47 +2164,84 @@ export default function UploadPanel({
         }}
       />
 
-      <div
-        className={`${styles.dropzone} ${draggingOver ? styles.dropzoneActive : ''} ${isBusy ? styles.dropzoneDisabled : ''}`}
-        role="button"
-        tabIndex={isBusy ? -1 : 0}
-        aria-label={t('upload.dropzoneAria')}
-        onClick={() => {
-          if (!isBusy) fileInputRef.current?.click();
-        }}
-        onKeyDown={(e) => {
-          if (!isBusy && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault();
-            fileInputRef.current?.click();
-          }
-        }}
-        onDragEnter={handleDragOver}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-      >
-        <Upload size={22} className={styles.dropzoneIcon} aria-hidden="true" />
-        <div className={styles.dropzoneTitle}>{t('upload.dropzoneTitle')}</div>
-        {limitsText && <div className={styles.dropzoneHint}>{limitsText}</div>}
-      </div>
+      {items.length === 0 && (
+        <div className={styles.dropzoneWrap}>
+          <div
+            className={`${styles.dropzone} ${draggingOver ? styles.dropzoneActive : ''} ${isBusy ? styles.dropzoneDisabled : ''}`}
+            role="button"
+            tabIndex={isBusy ? -1 : 0}
+            aria-label={t('upload.dropzoneAria')}
+            onClick={() => {
+              if (!isBusy) fileInputRef.current?.click();
+            }}
+            onKeyDown={(e) => {
+              if (!isBusy && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+          >
+            <Upload
+              size={22}
+              className={styles.dropzoneIcon}
+              aria-hidden="true"
+            />
+            <div className={styles.dropzoneTitle}>
+              {t('upload.dropzoneTitle')}
+            </div>
+            <div className={styles.dropzoneSubDesktop}>
+              {t('upload.dropzoneSubDesktop')}
+            </div>
+          </div>
+          {limitsText && (
+            <div className={styles.dropzoneLimitsHint}>
+              <span className={styles.dropzoneLimitsLabel}>
+                {t('upload.limitsHintLabel')}
+              </span>
+              <InfoHint
+                text={limitsText}
+                label={t('upload.limitsHintLabel')}
+                align="auto"
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {items.length > 0 && (
         <div className={styles.queueToolbar}>
-          <div className={styles.curatedPill}>
-            {t('upload.curatedPill', { count: items.length, max: maxFiles })}
+          <div
+            className={`${styles.curatedPill} ${exceedsSoftLimit ? styles.curatedPillSoftWarn : ''}`}
+          >
+            {t('upload.curatedSoftPill', {
+              count: readyCount,
+              limit: softLimit,
+            })}
           </div>
 
-          <button
-            type="button"
-            className={`${styles.sortToggle} ${sortByTakenAt ? styles.sortToggleActive : ''}`}
-            disabled={isBusy}
-            aria-pressed={sortByTakenAt}
-            onClick={() => setSortByTakenAt((prev) => !prev)}
-            title={t('upload.sortByTakenAtTitle')}
-          >
-            <ArrowUpDown size={13} aria-hidden="true" />
-            <span>{t('upload.sortByTakenAt')}</span>
-          </button>
+          <div className={styles.queueToolbarActions}>
+            <button
+              type="button"
+              className={styles.addMoreBtn}
+              disabled={isBusy}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Plus size={13} aria-hidden="true" />
+              <span>{t('upload.addMoreFiles')}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`${styles.sortToggle} ${sortByTakenAt ? styles.sortToggleActive : ''}`}
+              disabled={isBusy}
+              aria-pressed={sortByTakenAt}
+              onClick={() => setSortByTakenAt((prev) => !prev)}
+              title={t('upload.sortByTakenAtTitle')}
+            >
+              <ArrowUpDown size={13} aria-hidden="true" />
+              <span>{t('upload.sortByTakenAt')}</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -1757,52 +2264,157 @@ export default function UploadPanel({
         </div>
       )}
 
-      {displayedItems.length > 0 && (
-        <div className={styles.grid}>
-          {displayedItems.map((item) => (
-            <SelectedMediaCard
-              key={item.id}
-              item={item}
-              localMeta={localVideoMetaById[item.id] || null}
-              photoThumbDataUrl={photoThumbById[item.id] || null}
-              isDuplicate={duplicateItemIds.has(item.id)}
-              isSkippedDuplicate={skippedDuplicateIds.has(item.id)}
-              coverAccept={coverAcceptAttr}
-              maxVideoDurationSec={config?.maxVideoDurationSec || 0}
+      {(burstGroups.length > 0 || localDuplicateIds.size > 0) && (
+        <div className={styles.burstBanner} role="status">
+          <div className={styles.burstBannerInfo}>
+            <Layers size={15} aria-hidden="true" />
+            <span>
+              {burstGroups.length > 0
+                ? t('upload.burstBanner', {
+                    groups: burstGroups.length,
+                    photos: burstPhotoCount,
+                  })
+                : `${t('upload.localDupBadge')}: ${localDuplicateIds.size}`}
+            </span>
+          </div>
+          {localDuplicateIds.size > 0 && (
+            <button
+              type="button"
+              className={styles.duplicateRemoveBtn}
               disabled={isBusy}
-              onRemove={onRemoveItem}
-              onToggleKeepDuplicate={handleToggleKeepDuplicate}
-              onSetVideoCover={onSetVideoCover}
-              onClearVideoCover={onClearVideoCover}
-            />
-          ))}
+              onClick={handleRemoveLocalDuplicates}
+            >
+              {t('upload.removeLocalDups', { count: localDuplicateIds.size })}
+            </button>
+          )}
         </div>
       )}
 
-      <label className={styles.notifyRow}>
-        <input
-          type="checkbox"
-          className={styles.notifyCheckbox}
-          checked={notifyFamily}
-          onChange={(e) => setNotifyFamily(e.target.checked)}
-          disabled={isBusy}
-        />
-        <span>{t('upload.notifyFamily')}</span>
-      </label>
+      {displayedItems.length > 0 && (
+        <div className={styles.gridScroll}>
+          <div className={styles.grid}>
+            {displayedItems.map((item) => (
+              <SelectedMediaCard
+                key={item.id}
+                item={item}
+                localMeta={localVideoMetaById[item.id] || null}
+                photoThumbDataUrl={photoThumbById[item.id] || null}
+                isDuplicate={duplicateItemIds.has(item.id)}
+                isSkippedDuplicate={skippedDuplicateIds.has(item.id)}
+                isLocalDuplicate={localDuplicateIds.has(item.id)}
+                burstInfo={burstById.get(item.id) || null}
+                coverAccept={coverAcceptAttr}
+                maxVideoDurationSec={config?.maxVideoDurationSec || 0}
+                disabled={isBusy}
+                onRemove={onRemoveItem}
+                onOpenPreview={handleOpenPreview}
+                onToggleKeepDuplicate={handleToggleKeepDuplicate}
+                onSetVideoCover={onSetVideoCover}
+                onClearVideoCover={onClearVideoCover}
+              />
+            ))}
+          </div>
+        </div>
+      )}
 
-      <div className={styles.actions}>
+      <div className={styles.optionsGroup}>
+        <label className={styles.notifyRow}>
+          <input
+            type="checkbox"
+            className={styles.notifyCheckbox}
+            checked={notifyFamily}
+            onChange={(e) => setNotifyFamily(e.target.checked)}
+            disabled={isBusy}
+          />
+          <span>{t('upload.notifyFamily')}</span>
+        </label>
+
+        <div
+          className={styles.gpsOption}
+          data-server-strip-gps-default={
+            serverStripGpsDefault ? 'true' : 'false'
+          }
+        >
+          <label className={styles.notifyRow}>
+            <input
+              type="checkbox"
+              className={styles.notifyCheckbox}
+              checked={stripGpsChecked}
+              onChange={(e) => setStripGpsChecked(e.target.checked)}
+              disabled={isBusy}
+            />
+            <span>{t('upload.stripGpsLabel')}</span>
+          </label>
+          <InfoHint
+            text={stripGpsHintText}
+            label={t('upload.gpsInfoLabel')}
+            align="auto"
+          />
+        </div>
+      </div>
+
+      {exceedsSoftLimit && (
+        <div
+          className={styles.softLimitCard}
+          role="region"
+          aria-label={t('upload.softLimitInfoLabel')}
+        >
+          <div className={styles.softLimitHeader}>
+            <Sparkles
+              size={15}
+              className={styles.softLimitIcon}
+              aria-hidden="true"
+            />
+            <span className={styles.softLimitTitle}>
+              {t('upload.softLimitTitle', {
+                count: readyCount,
+                limit: softLimit,
+              })}
+            </span>
+            <InfoHint
+              text={t('upload.softLimitBody')}
+              label={t('upload.softLimitInfoLabel')}
+              align="auto"
+            />
+          </div>
+          <label className={styles.softLimitCheckLabel}>
+            <input
+              type="checkbox"
+              className={styles.softLimitCheckInput}
+              checked={softLimitConfirmed}
+              onChange={(e) => setSoftLimitConfirmed(e.target.checked)}
+              disabled={isBusy}
+            />
+            <span
+              className={`${styles.softLimitCheckBox} ${softLimitConfirmed ? styles.softLimitCheckBoxChecked : ''}`}
+              aria-hidden="true"
+            >
+              {softLimitConfirmed && <Check size={12} strokeWidth={3} />}
+            </span>
+            <span className={styles.softLimitCheckText}>
+              {t('upload.softLimitConfirm', { count: readyCount })}
+            </span>
+          </label>
+        </div>
+      )}
+
+      <div
+        className={`${styles.actions} ${items.length > 0 ? styles.actionsSticky : ''}`}
+      >
         <button
           type="button"
           onClick={handleUploadClick}
-          disabled={isBusy || isPreparing || readyItems.length === 0}
+          disabled={
+            isBusy || isPreparing || readyCount === 0 || softLimitLocked
+          }
           className={styles.uploadButton}
         >
           {uploading
             ? t('upload.uploadingButton')
             : isPreparing
               ? t('upload.checkingDuplicates')
-              : readyItems.length > 0
-                ? t('upload.uploadWithCount', { count: readyItems.length })
+              : readyCount > 0
+                ? t('upload.uploadWithCount', { count: readyCount })
                 : t('upload.uploadAction')}
         </button>
 
@@ -1835,6 +2447,27 @@ export default function UploadPanel({
           {t('upload.calmTransferGuidance')}
         </p>
       )}
+
+      <QueuePreviewModal
+        item={previewItem}
+        index={previewIndex}
+        total={previewableItems.length}
+        photoThumbDataUrl={
+          previewItem ? photoThumbById[previewItem.id] || null : null
+        }
+        isServerDuplicate={
+          previewItem ? duplicateItemIds.has(previewItem.id) : false
+        }
+        isLocalDuplicate={
+          previewItem ? localDuplicateIds.has(previewItem.id) : false
+        }
+        burstInfo={previewItem ? burstById.get(previewItem.id) || null : null}
+        disabled={isBusy}
+        onPrev={handlePreviewPrev}
+        onNext={handlePreviewNext}
+        onRemove={handleRemovePreviewItem}
+        onClose={handleClosePreview}
+      />
     </div>
   );
 }

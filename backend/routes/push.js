@@ -1,11 +1,16 @@
 import express from 'express';
 import {
+    DEFAULT_PUSH_PREFERENCES,
     deletePushSubscription,
+    getPushPreferencesForUser,
     getVapidConfig,
     listPushEndpointsForUser,
     normalizePushEndpoint,
+    normalizePushPreferences,
     sendTestPushForUser,
+    upsertPushPreferencesForUser,
     upsertPushSubscription,
+    validatePushPreferencesPatch,
     validatePushSubscription,
 } from '../utils/pushService.js';
 import { formatSafeError, logAction } from '../utils/logger.js';
@@ -23,6 +28,35 @@ export function createPushRouter(deps = {}) {
     const removeSubscription =
         deps.deletePushSubscription || deletePushSubscription;
     const sendTestPush = deps.sendTestPushForUser || sendTestPushForUser;
+    const hasMockedPushDeps = Boolean(
+        deps.getVapidConfig ||
+            deps.listPushEndpointsForUser ||
+            deps.upsertPushSubscription ||
+            deps.deletePushSubscription ||
+            deps.sendTestPushForUser,
+    );
+    const loadPreferences =
+        deps.getPushPreferencesForUser ||
+        (deps.query
+            ? (userId) =>
+                  getPushPreferencesForUser(userId, {
+                      query: deps.query,
+                      ensureSchema: deps.ensureSchema || (async () => {}),
+                  })
+            : hasMockedPushDeps
+              ? async () => ({ ...DEFAULT_PUSH_PREFERENCES })
+              : getPushPreferencesForUser);
+    const savePreferences =
+        deps.upsertPushPreferencesForUser ||
+        (deps.query
+            ? (userId, patch) =>
+                  upsertPushPreferencesForUser(userId, patch, {
+                      query: deps.query,
+                      ensureSchema: deps.ensureSchema || (async () => {}),
+                  })
+            : hasMockedPushDeps
+              ? async (_userId, patch) => normalizePushPreferences(patch)
+              : upsertPushPreferencesForUser);
     const recordAction = deps.logAction || logAction;
     const testPushRateLimiter =
         deps.testPushRateLimiter ||
@@ -39,9 +73,10 @@ export function createPushRouter(deps = {}) {
         try {
             const vapid = await loadVapid();
             const enabled = Boolean(vapid?.enabled && vapid.publicKey);
-            const subscribedEndpoints = enabled
-                ? await listEndpoints(req.session.user.id)
-                : [];
+            const [subscribedEndpoints, preferences] = await Promise.all([
+                enabled ? listEndpoints(req.session.user.id) : [],
+                loadPreferences(req.session.user.id),
+            ]);
 
             return sendSuccess(res, {
                 message: 'Конфигурация push загружена',
@@ -49,6 +84,7 @@ export function createPushRouter(deps = {}) {
                     enabled,
                     publicKey: enabled ? vapid.publicKey : null,
                     subscribedEndpoints,
+                    preferences: normalizePushPreferences(preferences),
                 },
             });
         } catch (err) {
@@ -56,6 +92,76 @@ export function createPushRouter(deps = {}) {
             return sendError(res, {
                 httpStatus: 500,
                 message: 'Не удалось получить настройки уведомлений',
+            });
+        }
+    });
+
+    // GET /api/push/preferences
+    router.get('/preferences', async (req, res) => {
+        try {
+            const preferences = await loadPreferences(req.session.user.id);
+            return sendSuccess(res, {
+                message: 'Настройки уведомлений загружены',
+                payload: {
+                    preferences: normalizePushPreferences(preferences),
+                },
+            });
+        } catch (err) {
+            console.error('push preferences get error:', formatSafeError(err));
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось получить настройки уведомлений',
+            });
+        }
+    });
+
+    // PUT /api/push/preferences
+    router.put('/preferences', async (req, res) => {
+        try {
+            const check = validatePushPreferencesPatch(req.body);
+            if (!check.ok) {
+                return sendError(res, {
+                    httpStatus: 400,
+                    status: 'warning',
+                    message: check.error,
+                });
+            }
+
+            const preferences = normalizePushPreferences(
+                await savePreferences(req.session.user.id, check.patch),
+            );
+
+            recordAction(
+                req,
+                'Обновлены настройки push-уведомлений',
+                Object.entries(check.patch)
+                    .map(([k, v]) => `${k}=${v}`)
+                    .join(', '),
+                {
+                    notify: false,
+                    category: 'activity',
+                    meta: { preferences },
+                },
+            );
+
+            return sendSuccess(res, {
+                message: 'Настройки уведомлений сохранены',
+                payload: {
+                    preferences,
+                },
+            });
+        } catch (err) {
+            if (err?.code === 'INVALID_PUSH_PREFERENCES') {
+                return sendError(res, {
+                    httpStatus: err.httpStatus || 400,
+                    status: 'warning',
+                    message: err.message,
+                });
+            }
+            console.error('push preferences put error:', formatSafeError(err));
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось сохранить настройки уведомлений',
             });
         }
     });
@@ -72,7 +178,15 @@ export function createPushRouter(deps = {}) {
                 });
             }
 
-            const check = validatePushSubscription(req.body);
+            const body =
+                req.body && typeof req.body === 'object' ? req.body : {};
+            const subInput =
+                body.endpoint !== undefined
+                    ? body
+                    : body.subscription && typeof body.subscription === 'object'
+                      ? body.subscription
+                      : body;
+            const check = validatePushSubscription(subInput);
             if (!check.ok) {
                 return sendError(res, {
                     httpStatus: 400,
@@ -81,12 +195,33 @@ export function createPushRouter(deps = {}) {
                 });
             }
 
+            let validatedPrefs = null;
+            if (body.preferences !== undefined) {
+                const prefCheck = validatePushPreferencesPatch(
+                    body.preferences,
+                );
+                if (!prefCheck.ok) {
+                    return sendError(res, {
+                        httpStatus: 400,
+                        status: 'warning',
+                        message: prefCheck.error,
+                    });
+                }
+                validatedPrefs = prefCheck.patch;
+            }
+
             const saved = await saveSubscription({
                 userId: req.session.user.id,
                 endpoint: check.subscription.endpoint,
                 keys: check.subscription.keys,
                 userAgent: req.get('user-agent') || null,
             });
+
+            const preferences = normalizePushPreferences(
+                validatedPrefs
+                    ? await savePreferences(req.session.user.id, validatedPrefs)
+                    : await loadPreferences(req.session.user.id),
+            );
 
             recordAction(req, 'Подписка на push-уведомления', '', {
                 notify: false,
@@ -99,10 +234,14 @@ export function createPushRouter(deps = {}) {
                 payload: {
                     subscribed: true,
                     endpoint: saved.endpoint,
+                    preferences,
                 },
             });
         } catch (err) {
-            if (err?.code === 'INVALID_PUSH_SUBSCRIPTION') {
+            if (
+                err?.code === 'INVALID_PUSH_SUBSCRIPTION' ||
+                err?.code === 'INVALID_PUSH_PREFERENCES'
+            ) {
                 return sendError(res, {
                     httpStatus: err.httpStatus || 400,
                     status: 'warning',

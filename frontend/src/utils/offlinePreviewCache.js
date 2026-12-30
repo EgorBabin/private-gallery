@@ -1,4 +1,5 @@
 import {
+  GALLERY_CARDS_CACHE_KEY,
   invalidateAllGalleryCaches,
   setPersistentCachingAllowed as setGalleryPersistentCachingAllowed,
 } from './galleryCache.js';
@@ -6,10 +7,12 @@ import { LAST_UPLOAD_FOLDER_KEY } from './shareTargetQueue.js';
 
 export const OFFLINE_PREVIEW_ENABLED_KEY = 'pg_offline_previews_enabled';
 export const ALLOWED_S3_ORIGIN_STORAGE_KEY = 'pg_allowed_s3_origin';
+export const OFFLINE_SESSION_HINT_KEY = 'pg_offline_session_hint';
 export const PENDING_CACHE_WIPE_KEY = 'pg_pending_cache_wipe';
 export const AUTH_SYNC_CHANNEL_NAME = 'pg-auth-sync';
 export const AUTH_SYNC_STORAGE_KEY = 'pg_auth_cleared_at';
 export const PREVIEW_CACHE_NAME = 'pg-previews-v1';
+export const SHELL_CACHE_NAME = 'pg-shell-v2';
 export const META_CACHE_NAME = 'pg-meta-v1';
 export const CACHE_PREFIX = 'pg-';
 export const APPROX_BYTES_PER_PREVIEW = 38000;
@@ -19,6 +22,7 @@ const SHARE_TARGET_DB_VERSION = 1;
 const SHARE_TARGET_STORE = 'shared_files';
 
 const PREVIEW_PROXY_PATH = '/__pg_preview__';
+const META_ALLOWED_ORIGIN_PATH = '/__pg_meta__/allowed-s3-origin';
 const PREVIEW_KEY_RE = /^preview\/\d{1,4}\/[A-Za-z]+\/[^/?#\\]+$/;
 const ETAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -476,6 +480,7 @@ export function setPersistentCachingAllowed(
     try {
       store?.removeItem(LAST_UPLOAD_FOLDER_KEY);
       store?.removeItem(ALLOWED_S3_ORIGIN_STORAGE_KEY);
+      store?.removeItem(OFFLINE_SESSION_HINT_KEY);
     } catch {
       // ignore storage errors
     }
@@ -1150,24 +1155,31 @@ function clearPrivateAuthLocalStorage(storage) {
   const store = storage ?? getDefaultStorage();
   if (!store) return { ok: true, errors: [] };
   try {
-    const keysToRemove = [];
+    const keysToRemove = new Set([
+      ALLOWED_S3_ORIGIN_STORAGE_KEY,
+      OFFLINE_SESSION_HINT_KEY,
+      GALLERY_CARDS_CACHE_KEY,
+    ]);
     if (typeof store.length === 'number' && typeof store.key === 'function') {
       for (let i = 0; i < store.length; i += 1) {
         const key = store.key(i);
         if (
           typeof key === 'string' &&
-          (key.startsWith('gallery_') || key === ALLOWED_S3_ORIGIN_STORAGE_KEY)
+          (key.startsWith('gallery_') ||
+            key === ALLOWED_S3_ORIGIN_STORAGE_KEY ||
+            key === OFFLINE_SESSION_HINT_KEY)
         ) {
-          keysToRemove.push(key);
+          keysToRemove.add(key);
         }
       }
     } else {
       for (const key of Object.keys(store)) {
         if (
           key.startsWith('gallery_') ||
-          key === ALLOWED_S3_ORIGIN_STORAGE_KEY
+          key === ALLOWED_S3_ORIGIN_STORAGE_KEY ||
+          key === OFFLINE_SESSION_HINT_KEY
         ) {
-          keysToRemove.push(key);
+          keysToRemove.add(key);
         }
       }
     }
@@ -1326,7 +1338,9 @@ export async function clearAllOfflineCaches({
   idb,
   swController,
   broadcast = true,
+  preserveShell = false,
   swTimeoutMs,
+  currentOrigin,
 } = {}) {
   const errors = [];
   const pushError = (code) => {
@@ -1345,9 +1359,11 @@ export async function clearAllOfflineCaches({
     broadcastAuthCleared();
   }
 
-  const swPayload = broadcast
-    ? { type: 'CLEAR_ALL_CACHES' }
-    : { type: 'CLEAR_ALL_CACHES', broadcast: false };
+  const swPayload = {
+    type: 'CLEAR_ALL_CACHES',
+    ...(broadcast ? {} : { broadcast: false }),
+    ...(preserveShell ? { preserveShell: true } : {}),
+  };
   const swTarget = getActiveServiceWorkerTarget(swController);
   const swNotifyPromise = swTarget
     ? postMessageToSw(swPayload, {
@@ -1363,15 +1379,17 @@ export async function clearAllOfflineCaches({
       return { ok: true, errors: [] };
     }
     const cacheErrors = [];
+    let names = [];
     try {
-      const names = await cacheStorage.keys();
+      names = await cacheStorage.keys();
       const deleteResults = await Promise.allSettled(
         names
           .filter(
             (name) =>
               typeof name === 'string' &&
               name.startsWith(CACHE_PREFIX) &&
-              name !== META_CACHE_NAME,
+              name !== META_CACHE_NAME &&
+              (!preserveShell || name !== SHELL_CACHE_NAME),
           )
           .map((name) => cacheStorage.delete(name)),
       );
@@ -1381,6 +1399,39 @@ export async function clearAllOfflineCaches({
     } catch {
       cacheErrors.push('caches_keys');
     }
+
+    try {
+      const hasMeta =
+        typeof cacheStorage.has === 'function'
+          ? await cacheStorage.has(META_CACHE_NAME)
+          : names.includes(META_CACHE_NAME);
+      if (hasMeta && typeof cacheStorage.open === 'function') {
+        const metaCache = await cacheStorage.open(META_CACHE_NAME);
+        const { pageOrigin } = resolvePageOriginInfo(currentOrigin);
+        if (pageOrigin) {
+          await metaCache.delete(
+            new Request(`${pageOrigin}${META_ALLOWED_ORIGIN_PATH}`, {
+              method: 'GET',
+            }),
+          );
+        } else if (typeof metaCache.keys === 'function') {
+          const metaKeys = await metaCache.keys();
+          for (const req of metaKeys) {
+            try {
+              const parsed = new URL(req.url);
+              if (parsed.pathname === META_ALLOWED_ORIGIN_PATH) {
+                await metaCache.delete(req);
+              }
+            } catch {
+              // ignore malformed meta cache key
+            }
+          }
+        }
+      }
+    } catch {
+      cacheErrors.push('meta_origin');
+    }
+
     return { ok: cacheErrors.length === 0, errors: cacheErrors };
   })();
 

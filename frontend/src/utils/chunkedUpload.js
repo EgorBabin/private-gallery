@@ -1,5 +1,10 @@
 import { t } from '../i18n/index.js';
-import { ApiError, normalizeToastStatus } from './apiResponse.js';
+import {
+  ApiError,
+  normalizeServerErrorMessage,
+  normalizeToastStatus,
+  parseRetryAfterSeconds,
+} from './apiResponse.js';
 import {
   getCsrfToken as defaultGetCsrfToken,
   invalidateCsrfToken as defaultInvalidateCsrfToken,
@@ -20,6 +25,7 @@ export const LARGE_VIDEO_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024;
 export const MIN_PART_SIZE_BYTES = 5 * 1024 * 1024;
 export const MAX_MULTIPART_PARTS = 10_000;
 export const LARGE_UPLOAD_PRECISION_THRESHOLD_BYTES = 100 * 1024 * 1024;
+export const INIT_RETRY_BACKOFF_MS = [1000, 2500];
 export const RETRY_BACKOFF_MS = [1000, 2000, 4000, 8000];
 export const COMPLETE_RETRY_BACKOFF_MS = [2000, 4000, 6000, 8000];
 export const PROGRESS_EMIT_INTERVAL_MS = 200;
@@ -27,21 +33,14 @@ export const ABORT_CLEANUP_TIMEOUT_MS = 4000;
 export const CONTROL_REQUEST_TIMEOUT_MS = 30_000;
 export const COVER_UPLOAD_TIMEOUT_MS = 60_000;
 export const COMPLETE_REQUEST_TIMEOUT_MS = 90_000;
+export const MAX_UNCONFIRMED_TRANSFER_PERCENT = 99;
 
 const CHUNK_IDLE_TIMEOUT_MS = 120_000;
 const CHUNK_PROCESSING_TIMEOUT_MS = 180_000;
 const SPEED_WINDOW_MS = 8000;
 const SPEED_MIN_ELAPSED_MS = 400;
 const RETRYABLE_HTTP_STATUSES = new Set([0, 408, 429, 500, 502, 503, 504]);
-
-const FRIENDLY_MULTIPART_ERROR_KEYS = {
-  413: 'errors.http413Part',
-  429: 'errors.http429',
-  502: 'errors.http502',
-  503: 'errors.http503',
-  504: 'errors.http504',
-  507: 'errors.http507',
-};
+const RETRYABLE_INIT_HTTP_STATUSES = new Set([429, 503]);
 
 export function selectPartSize(
   fileSize,
@@ -225,15 +224,15 @@ export class UploadSpeedTracker {
   }
 
   getStats(remainingBytes) {
+    const remaining = Math.max(0, Number(remainingBytes) || 0);
+    if (remaining <= 0) {
+      return { speedBytesPerSec: 0, etaSec: null };
+    }
     const speedBytesPerSec =
       Number.isFinite(this.smoothedSpeed) && this.smoothedSpeed > 0
         ? this.smoothedSpeed
         : 0;
-    const remaining = Math.max(0, Number(remainingBytes) || 0);
-    const etaSec =
-      speedBytesPerSec > 0 && remaining > 0
-        ? remaining / speedBytesPerSec
-        : null;
+    const etaSec = speedBytesPerSec > 0 ? remaining / speedBytesPerSec : null;
     return { speedBytesPerSec, etaSec };
   }
 }
@@ -250,6 +249,7 @@ export function computeBatchProgressAccounting({
   batchTotalBytes = 0,
   totalBytes = 0,
   uploadFinished = false,
+  serverConfirmed = false,
 } = {}) {
   const safeTotal = Math.max(0, Number(totalBytes) || 0);
   const safeAttempted = Math.max(0, Number(attemptedBytes) || 0);
@@ -261,12 +261,15 @@ export function computeBatchProgressAccounting({
     safeTotal,
     safeAttempted + clampedBatchLoaded,
   );
-  const exactPercent =
+  const rawPercent =
     safeTotal > 0
       ? Math.min(100, Math.max(0, (aggregateLoaded / safeTotal) * 100))
-      : uploadFinished
+      : serverConfirmed
         ? 100
         : 0;
+  const exactPercent = serverConfirmed
+    ? rawPercent
+    : Math.min(MAX_UNCONFIRMED_TRANSFER_PERCENT, rawPercent);
 
   return {
     bytesLoaded: aggregateLoaded,
@@ -297,6 +300,15 @@ export function isRetryableUploadError(err) {
   }
   // Network TypeError из fetch или аналогичная ошибка транспорта
   return err instanceof TypeError || err.httpStatus === 0;
+}
+
+export function isRetryableInitError(err) {
+  if (!err || err.name === 'AbortError') {
+    return false;
+  }
+  return (
+    err instanceof ApiError && RETRYABLE_INIT_HTTP_STATUSES.has(err.httpStatus)
+  );
 }
 
 function isRetryableCompleteError(err) {
@@ -537,7 +549,13 @@ function parseJsonResponseSafe(text, contentType) {
   }
 }
 
-function pickErrorMessage(httpStatus, data, fallback) {
+function pickErrorMessage(
+  httpStatus,
+  data,
+  fallback,
+  retryAfterSec = null,
+  { isPartUpload = false } = {},
+) {
   if (isInvalidCsrfResponse(httpStatus, data)) {
     return t('errors.invalidCsrf');
   }
@@ -545,20 +563,19 @@ function pickErrorMessage(httpStatus, data, fallback) {
     (typeof data?.message === 'string' && data.message.trim()) ||
     (typeof data?.error === 'string' && data.error.trim()) ||
     '';
-  if (serverMsg) {
-    return serverMsg;
-  }
-  const friendlyKey = FRIENDLY_MULTIPART_ERROR_KEYS[httpStatus];
-  return (
-    (friendlyKey ? t(friendlyKey) : '') ||
-    fallback ||
-    t('errors.uploadStatus', { status: httpStatus })
-  );
+  return normalizeServerErrorMessage(serverMsg, httpStatus, {
+    code: data?.code,
+    retryAfterSec,
+    fallback: fallback || t('errors.uploadStatus', { status: httpStatus }),
+    isPartUpload,
+  });
 }
 
 function handleUnauthorizedResponse(rawDest, onUnauthorized) {
   invalidateAllGalleryCaches();
-  const wipePromise = clearAllOfflineCachesBounded(800);
+  const wipePromise = clearAllOfflineCachesBounded(800, {
+    preserveShell: true,
+  });
   const safeDest = resolveSafeRedirect(rawDest, '/login');
   if (typeof onUnauthorized === 'function') {
     onUnauthorized(safeDest);
@@ -696,7 +713,7 @@ function defaultPutPartXhr({
       if (httpStatus === 401) {
         invalidateCsrfToken();
         invalidateAllGalleryCaches();
-        void clearAllOfflineCaches();
+        void clearAllOfflineCaches({ preserveShell: true });
         finishReject(
           new ApiError(t('errors.sessionExpired'), {
             status: 'warning',
@@ -712,21 +729,21 @@ function defaultPutPartXhr({
       }
 
       if (!ok) {
+        const retryAfterSec = parseRetryAfterSeconds(xhr);
         const message = pickErrorMessage(
           httpStatus,
           data,
           t('errors.partUploadStatus', { status: httpStatus }),
+          retryAfterSec,
+          { isPartUpload: true },
         );
         const err = new ApiError(message, {
           status: normalizeToastStatus(data?.status, { ok: false, httpStatus }),
           httpStatus,
           payload: data,
+          code: data?.code ?? null,
+          retryAfterSec,
         });
-        const retryAfterRaw = xhr.getResponseHeader('retry-after');
-        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : null;
-        if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-          err.retryAfterSec = retryAfterSec;
-        }
         finishReject(err);
         return;
       }
@@ -871,7 +888,7 @@ async function fetchJsonWithCsrf({
       if (res.status === 401) {
         invalidateCsrfToken();
         invalidateAllGalleryCaches();
-        void clearAllOfflineCaches();
+        void clearAllOfflineCaches({ preserveShell: true });
         handleUnauthorizedResponse(
           data?.redirect || res.headers?.get?.('x-redirect'),
           onUnauthorized,
@@ -884,8 +901,9 @@ async function fetchJsonWithCsrf({
       }
 
       if (!res.ok) {
+        const retryAfterSec = parseRetryAfterSeconds(res);
         const err = new ApiError(
-          pickErrorMessage(res.status, data, fallbackError),
+          pickErrorMessage(res.status, data, fallbackError, retryAfterSec),
           {
             status: normalizeToastStatus(data?.status, {
               ok: false,
@@ -893,13 +911,10 @@ async function fetchJsonWithCsrf({
             }),
             httpStatus: res.status,
             payload: data,
+            code: data?.code ?? null,
+            retryAfterSec,
           },
         );
-        const retryAfterRaw = res.headers?.get?.('retry-after');
-        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : null;
-        if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-          err.retryAfterSec = retryAfterSec;
-        }
         throw err;
       }
 
@@ -926,7 +941,7 @@ async function fetchJsonWithCsrf({
   let token;
   try {
     token = await raceWithBoundedSignal(
-      getCsrfToken(),
+      getCsrfToken({ signal: tokenBounded.signal, timeoutMs }),
       tokenBounded.signal,
       tokenBounded.isTimedOut,
     );
@@ -952,6 +967,8 @@ async function fetchJsonWithCsrf({
           getCsrfToken({
             forceRefresh: true,
             failedToken: token,
+            signal: refreshBounded.signal,
+            timeoutMs,
           }),
           refreshBounded.signal,
           refreshBounded.isTimedOut,
@@ -1020,7 +1037,7 @@ async function fetchMultipartSessionState({
     if (res.status === 401) {
       invalidateCsrfToken();
       invalidateAllGalleryCaches();
-      void clearAllOfflineCaches();
+      void clearAllOfflineCaches({ preserveShell: true });
       handleUnauthorizedResponse(
         data?.redirect || res.headers?.get?.('x-redirect'),
         onUnauthorized,
@@ -1078,20 +1095,62 @@ async function sendMultipartAbort({
 
   const cleanupTask = (async () => {
     try {
-      const token = await getCsrfToken().catch(() => null);
+      const sendDelete = (csrfToken) =>
+        fetchImpl(`${baseUrl}/${encodeURIComponent(uploadId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: {
+            Accept: 'application/json',
+            'X-CSRF-Token': csrfToken,
+          },
+          keepalive: true,
+          signal: cleanupController.signal,
+        });
+
+      const token = await getCsrfToken({
+        signal: cleanupController.signal,
+        timeoutMs: effectiveTimeout,
+      }).catch(() => null);
       if (!token || timedOut || cleanupController.signal.aborted) {
         return;
       }
-      await fetchImpl(`${baseUrl}/${encodeURIComponent(uploadId)}`, {
-        method: 'DELETE',
-        credentials: 'include',
-        headers: {
-          Accept: 'application/json',
-          'X-CSRF-Token': token,
-        },
-        keepalive: true,
-        signal: cleanupController.signal,
-      });
+      const res = await sendDelete(token);
+      if (
+        res &&
+        res.status === 403 &&
+        !timedOut &&
+        !cleanupController.signal.aborted
+      ) {
+        let data = null;
+        try {
+          const ct = String(
+            res.headers?.get?.('content-type') || '',
+          ).toLowerCase();
+          if (
+            ct.includes('application/json') &&
+            typeof res.json === 'function'
+          ) {
+            data = await res.json();
+          }
+        } catch {
+          data = null;
+        }
+        if (isInvalidCsrfResponse(res.status, data)) {
+          const refreshedToken = await getCsrfToken({
+            forceRefresh: true,
+            failedToken: token,
+            signal: cleanupController.signal,
+            timeoutMs: effectiveTimeout,
+          }).catch(() => null);
+          if (
+            refreshedToken &&
+            !timedOut &&
+            !cleanupController.signal.aborted
+          ) {
+            await sendDelete(refreshedToken);
+          }
+        }
+      }
     } catch {
       // Очистка на сервере best-effort (orphan sweeper также подчистит через 24ч)
     }
@@ -1119,12 +1178,14 @@ export async function uploadVideoChunked({
   folderPath,
   notifyFamily = true,
   notifyBatchId = null,
+  stripGps,
   signal,
   onProgress,
   onUnauthorized,
   chunkSizeBytes = DEFAULT_CHUNK_SIZE_BYTES,
   largeChunkSizeBytes = LARGE_CHUNK_SIZE_BYTES,
   concurrency,
+  initRetryDelaysMs = INIT_RETRY_BACKOFF_MS,
   retryDelaysMs = RETRY_BACKOFF_MS,
   completeRetryDelaysMs = COMPLETE_RETRY_BACKOFF_MS,
   progressIntervalMs = PROGRESS_EMIT_INTERVAL_MS,
@@ -1193,7 +1254,12 @@ export async function uploadVideoChunked({
     return Math.min(fileSize, sum);
   };
 
-  const emitProgress = ({ force = false, loadedOverride = null } = {}) => {
+  const emitProgress = ({
+    force = false,
+    loadedOverride = null,
+    confirmed = false,
+    hideSpeed = false,
+  } = {}) => {
     if (typeof onProgress !== 'function') return;
     const t = now();
     if (!force && t - lastEmitAt < progressIntervalMs) {
@@ -1204,12 +1270,20 @@ export async function uploadVideoChunked({
     const rawLoaded =
       loadedOverride !== null ? loadedOverride : computeLoadedBytes();
     highWaterBytes = Math.min(totalBytes, Math.max(highWaterBytes, rawLoaded));
-    const exactPercent =
+    const rawPercent =
       totalBytes > 0
         ? Math.min(100, Math.max(0, (highWaterBytes / totalBytes) * 100))
-        : 0;
+        : confirmed
+          ? 100
+          : 0;
+    const exactPercent = confirmed
+      ? rawPercent
+      : Math.min(MAX_UNCONFIRMED_TRANSFER_PERCENT, rawPercent);
     const remaining = Math.max(0, totalBytes - highWaterBytes);
-    const { speedBytesPerSec, etaSec } = speedTracker.getStats(remaining);
+    const { speedBytesPerSec, etaSec } =
+      hideSpeed || confirmed || remaining <= 0
+        ? { speedBytesPerSec: 0, etaSec: null }
+        : speedTracker.getStats(remaining);
 
     onProgress({
       bytesLoaded: highWaterBytes,
@@ -1220,10 +1294,12 @@ export async function uploadVideoChunked({
       etaSec,
       retryHint: resolveActiveRetryHint(),
       detail: activeDetail,
+      confirmed,
     });
   };
 
   const shouldNotifyFamily = notifyFamily !== false;
+  const hasExplicitStripGps = typeof stripGps === 'boolean';
   const safeNotifyBatchId =
     typeof notifyBatchId === 'string' && notifyBatchId.trim()
       ? notifyBatchId.trim()
@@ -1232,25 +1308,78 @@ export async function uploadVideoChunked({
   try {
     emitProgress({ force: true, loadedOverride: 0 });
 
-    const initData = await fetchJsonWithCsrf({
-      url: `${baseUrl}/init`,
-      method: 'POST',
-      body: {
-        path: folderPath,
-        filename: file.name || 'video.mp4',
-        fileSize,
-        contentType: file.type || 'application/octet-stream',
-        notifyFamily: shouldNotifyFamily,
-        ...(safeNotifyBatchId ? { notifyBatchId: safeNotifyBatchId } : {}),
-      },
-      signal: internalAbort.signal,
-      timeoutMs: controlTimeoutMs,
-      fetchImpl,
-      getCsrfToken,
-      invalidateCsrfToken,
-      onUnauthorized,
-      fallbackError: t('upload.initFailed'),
-    });
+    let initData = null;
+    let initAttempt = 0;
+    while (true) {
+      if (internalAbort.signal.aborted) {
+        throw createAbortError();
+      }
+      if (!isOnline()) {
+        activeRetryHint = t('upload.retryOfflineWaiting');
+        emitProgress({ force: true, loadedOverride: 0, hideSpeed: true });
+        await waitForOnline(internalAbort.signal);
+        activeRetryHint = t('upload.retryOnlineResuming');
+        emitProgress({ force: true, loadedOverride: 0, hideSpeed: true });
+      }
+      try {
+        initData = await fetchJsonWithCsrf({
+          url: `${baseUrl}/init`,
+          method: 'POST',
+          body: {
+            path: folderPath,
+            filename: file.name || 'video.mp4',
+            fileSize,
+            contentType: file.type || 'application/octet-stream',
+            notifyFamily: shouldNotifyFamily,
+            ...(safeNotifyBatchId ? { notifyBatchId: safeNotifyBatchId } : {}),
+            ...(hasExplicitStripGps ? { stripGps } : {}),
+          },
+          signal: internalAbort.signal,
+          timeoutMs: controlTimeoutMs,
+          fetchImpl,
+          getCsrfToken,
+          invalidateCsrfToken,
+          onUnauthorized,
+          fallbackError: t('upload.initFailed'),
+        });
+        activeRetryHint = '';
+        break;
+      } catch (err) {
+        if (err instanceof ApiError && err.httpStatus === 401) {
+          throw err;
+        }
+        if (err?.name === 'AbortError' || internalAbort.signal.aborted) {
+          throw createAbortError();
+        }
+        if (!isRetryableInitError(err)) {
+          throw err;
+        }
+        if (!isOnline()) {
+          activeRetryHint = t('upload.retryOfflineWaiting');
+          emitProgress({ force: true, loadedOverride: 0, hideSpeed: true });
+          await waitForOnline(internalAbort.signal);
+          activeRetryHint = t('upload.retryReconnecting');
+          emitProgress({ force: true, loadedOverride: 0, hideSpeed: true });
+          continue;
+        }
+        if (initAttempt >= initRetryDelaysMs.length) {
+          throw err;
+        }
+        const baseDelay = initRetryDelaysMs[initAttempt] ?? 1000;
+        const retryAfterMs =
+          Number.isFinite(err?.retryAfterSec) && err.retryAfterSec > 0
+            ? Math.min(30_000, err.retryAfterSec * 1000)
+            : 0;
+        const waitMs = Math.max(baseDelay, retryAfterMs);
+        initAttempt += 1;
+        activeRetryHint = t('upload.retryReconnectingAttempt', {
+          attempt: initAttempt,
+          total: initRetryDelaysMs.length,
+        });
+        emitProgress({ force: true, loadedOverride: 0, hideSpeed: true });
+        await sleepImpl(waitMs, internalAbort.signal);
+      }
+    }
 
     uploadId = String(initData?.uploadId || '').trim();
     if (!uploadId) {
@@ -1315,10 +1444,27 @@ export async function uploadVideoChunked({
 
         let token = null;
         try {
-          token = await getCsrfToken({
-            forceRefresh: shouldForceRefreshCsrf,
-            failedToken: failedCsrfToken,
-          });
+          const tokenBounded = createBoundedSignal(
+            internalAbort.signal,
+            controlTimeoutMs,
+          );
+          try {
+            token = await raceWithBoundedSignal(
+              getCsrfToken({
+                forceRefresh: shouldForceRefreshCsrf,
+                failedToken: failedCsrfToken,
+                signal: tokenBounded.signal,
+                timeoutMs: controlTimeoutMs,
+              }),
+              tokenBounded.signal,
+              tokenBounded.isTimedOut,
+            );
+          } finally {
+            tokenBounded.cleanup();
+          }
+          if (internalAbort.signal.aborted) {
+            throw createAbortError();
+          }
           shouldForceRefreshCsrf = false;
           failedCsrfToken = null;
 
@@ -1456,7 +1602,7 @@ export async function uploadVideoChunked({
       activeDetail = t('upload.detailUploadingCover');
       activeRetryHint = '';
       partRetryHints.clear();
-      emitProgress({ force: true });
+      emitProgress({ force: true, hideSpeed: true });
 
       let coverAttempt = 0;
       while (true) {
@@ -1465,10 +1611,10 @@ export async function uploadVideoChunked({
         }
         if (!isOnline()) {
           activeRetryHint = t('upload.retryOfflineWaiting');
-          emitProgress({ force: true });
+          emitProgress({ force: true, hideSpeed: true });
           await waitForOnline(internalAbort.signal);
           activeRetryHint = t('upload.retryCover');
-          emitProgress({ force: true });
+          emitProgress({ force: true, hideSpeed: true });
         }
         try {
           const coverForm = new FormData();
@@ -1500,31 +1646,40 @@ export async function uploadVideoChunked({
           }
           if (!isOnline()) {
             activeRetryHint = t('upload.retryOfflineWaiting');
-            emitProgress({ force: true });
+            emitProgress({ force: true, hideSpeed: true });
             await waitForOnline(internalAbort.signal);
             activeRetryHint = t('upload.retryCover');
-            emitProgress({ force: true });
+            emitProgress({ force: true, hideSpeed: true });
             continue;
           }
           if (coverAttempt >= retryDelaysMs.length) {
             throw err;
           }
-          const waitMs = retryDelaysMs[coverAttempt] ?? 1000;
+          const baseDelay = retryDelaysMs[coverAttempt] ?? 1000;
+          const retryAfterMs =
+            Number.isFinite(err?.retryAfterSec) && err.retryAfterSec > 0
+              ? Math.min(30_000, err.retryAfterSec * 1000)
+              : 0;
+          const waitMs = Math.max(baseDelay, retryAfterMs);
           coverAttempt += 1;
           activeRetryHint = t('upload.retryCoverAttempt', {
             attempt: coverAttempt,
             total: retryDelaysMs.length,
           });
-          emitProgress({ force: true });
+          emitProgress({ force: true, hideSpeed: true });
           await sleepImpl(waitMs, internalAbort.signal);
         }
       }
-      emitProgress({ force: true, loadedOverride: totalBytes });
+      emitProgress({
+        force: true,
+        loadedOverride: totalBytes,
+        hideSpeed: true,
+      });
     }
 
     activeDetail = t('upload.detailFinalizing');
     activeRetryHint = '';
-    emitProgress({ force: true, loadedOverride: totalBytes });
+    emitProgress({ force: true, loadedOverride: totalBytes, hideSpeed: true });
 
     let completeData = null;
     let completeAttempt = 0;
@@ -1676,6 +1831,7 @@ export async function uploadVideoChunked({
                 ...(safeNotifyBatchId
                   ? { notifyBatchId: safeNotifyBatchId }
                   : {}),
+                ...(hasExplicitStripGps ? { stripGps } : {}),
               },
               signal: internalAbort.signal,
               timeoutMs: completeTimeoutMs,
@@ -1818,12 +1974,18 @@ export async function uploadVideoChunked({
     }
 
     completed = true;
+    emitProgress({
+      force: true,
+      loadedOverride: totalBytes,
+      confirmed: true,
+      hideSpeed: true,
+    });
     return completeData;
   } catch (err) {
     if (err?.httpStatus === 401) {
       invalidateCsrfToken();
       invalidateAllGalleryCaches();
-      void clearAllOfflineCaches();
+      void clearAllOfflineCaches({ preserveShell: true });
     }
     if (
       uploadId &&
