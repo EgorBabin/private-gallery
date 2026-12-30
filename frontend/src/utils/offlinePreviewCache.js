@@ -23,7 +23,7 @@ const SHARE_TARGET_STORE = 'shared_files';
 
 const PREVIEW_PROXY_PATH = '/__pg_preview__';
 const META_ALLOWED_ORIGIN_PATH = '/__pg_meta__/allowed-s3-origin';
-const PREVIEW_KEY_RE = /^preview\/\d{1,4}\/[A-Za-z]+\/[^/?#\\]+$/;
+const PREVIEW_KEY_RE = /^(?:preview|covers)\/\d{1,4}\/[A-Za-z]+\/[^/?#\\]+$/;
 const ETAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const VALID_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;

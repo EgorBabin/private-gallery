@@ -1,4 +1,12 @@
-import { Component, Suspense, lazy, useEffect, useState } from 'react';
+import {
+  Component,
+  Suspense,
+  lazy,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   BrowserRouter,
   Link,
@@ -490,6 +498,38 @@ function ValidatedGalleryEdit() {
   return <GalleryEdit />;
 }
 
+function PageTransitionHost({ pathname, children }) {
+  const hostRef = useRef(null);
+  const prevPathnameRef = useRef(pathname);
+
+  useLayoutEffect(() => {
+    if (prevPathnameRef.current === pathname) {
+      return;
+    }
+    prevPathnameRef.current = pathname;
+
+    const el = hostRef.current;
+    if (!el) return;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+
+    el.classList.remove('pg-page-enter');
+    void el.offsetWidth;
+    el.classList.add('pg-page-enter');
+  }, [pathname]);
+
+  return (
+    <div ref={hostRef} className="pg-page-enter">
+      {children}
+    </div>
+  );
+}
+
 function AppInner() {
   const location = useLocation();
   const lowerPath = String(location.pathname || '/').toLowerCase();
@@ -525,108 +565,113 @@ function AppInner() {
         />
 
         <Suspense fallback={<RouteLoadingFallback />}>
-          <Routes>
-            <Route path="/" element={<GalleryList />} />
-            <Route
-              path="/stats"
-              element={
-                <RequireRole allowedRoles={['admin', 'editor', 'user']}>
-                  <FamilyStats />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/map"
-              element={
-                <RequireRole allowedRoles={['admin', 'editor', 'user']}>
-                  <MapPage />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/map/place"
-              element={
-                <RequireRole allowedRoles={['admin', 'editor', 'user']}>
-                  <PlaceGalleryPage />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/share-target"
-              element={
-                <RequireRole
-                  allowedRoles={['admin', 'editor']}
-                  deniedFallback={<ShareTargetDenied />}
-                  allowOfflineWait
-                  clearShareTargetOnUnauth
-                >
-                  <ShareTargetPage />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/edit"
-              element={
-                <RequireRole allowedRoles={['admin', 'editor']}>
-                  <GalleryEdit />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/edit/:year/:category"
-              element={
-                <RequireRole allowedRoles={['admin', 'editor']}>
-                  <ValidatedGalleryEdit />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/edit/admin"
-              element={
-                <RequireRole allowedRoles={['admin']}>
-                  <Users />
-                </RequireRole>
-              }
-            />
-            <Route path="/share/:token" element={<ShareView />} />
-            <Route path="/drop/:token" element={<DropUploadPage />} />
-            <Route path="/:year/:category" element={<ValidatedGalleryView />} />
-            <Route
-              path="/admin"
-              element={
-                <RequireRole allowedRoles={['admin']}>
-                  <Users />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/admin/stats"
-              element={
-                <RequireRole allowedRoles={['admin']}>
-                  <AdminStats />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/admin/logs"
-              element={
-                <RequireRole allowedRoles={['admin']}>
-                  <AdminLogs />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="/admin/control"
-              element={
-                <RequireRole allowedRoles={['admin']}>
-                  <AdminControl />
-                </RequireRole>
-              }
-            />
-            <Route path="/login" element={<Login />} />
-            <Route path="/auth" element={<Login />} />
-            <Route path="*" element={<NotFound />} />
-          </Routes>
+          <PageTransitionHost pathname={location.pathname}>
+            <Routes location={location}>
+              <Route path="/" element={<GalleryList />} />
+              <Route
+                path="/stats"
+                element={
+                  <RequireRole allowedRoles={['admin', 'editor', 'user']}>
+                    <FamilyStats />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/map"
+                element={
+                  <RequireRole allowedRoles={['admin', 'editor', 'user']}>
+                    <MapPage />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/map/place"
+                element={
+                  <RequireRole allowedRoles={['admin', 'editor', 'user']}>
+                    <PlaceGalleryPage />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/share-target"
+                element={
+                  <RequireRole
+                    allowedRoles={['admin', 'editor']}
+                    deniedFallback={<ShareTargetDenied />}
+                    allowOfflineWait
+                    clearShareTargetOnUnauth
+                  >
+                    <ShareTargetPage />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/edit"
+                element={
+                  <RequireRole allowedRoles={['admin', 'editor']}>
+                    <GalleryEdit />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/edit/:year/:category"
+                element={
+                  <RequireRole allowedRoles={['admin', 'editor']}>
+                    <ValidatedGalleryEdit />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/edit/admin"
+                element={
+                  <RequireRole allowedRoles={['admin']}>
+                    <Users />
+                  </RequireRole>
+                }
+              />
+              <Route path="/share/:token" element={<ShareView />} />
+              <Route path="/drop/:token" element={<DropUploadPage />} />
+              <Route
+                path="/:year/:category"
+                element={<ValidatedGalleryView />}
+              />
+              <Route
+                path="/admin"
+                element={
+                  <RequireRole allowedRoles={['admin']}>
+                    <Users />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/admin/stats"
+                element={
+                  <RequireRole allowedRoles={['admin']}>
+                    <AdminStats />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/admin/logs"
+                element={
+                  <RequireRole allowedRoles={['admin']}>
+                    <AdminLogs />
+                  </RequireRole>
+                }
+              />
+              <Route
+                path="/admin/control"
+                element={
+                  <RequireRole allowedRoles={['admin']}>
+                    <AdminControl />
+                  </RequireRole>
+                }
+              />
+              <Route path="/login" element={<Login />} />
+              <Route path="/auth" element={<Login />} />
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </PageTransitionHost>
         </Suspense>
       </UploadProvider>
     </ErrorBoundary>

@@ -382,36 +382,31 @@ describe('GalleryEdit — V4 source wiring, GPS tile badge, LocationPicker, mobi
     assert.match(jsx, /handleDeleteSavedPlace/);
   });
 
-  it('renders subtle GPS tile badge in SelectablePreviewCard and interactive GPS button in SortablePreviewCard without colliding with video badge', () => {
+  it('renders passive GPS tile badge in unified EditableMediaTile without clickable tile buttons or video badge collision', () => {
     const badgeMatches = jsx.match(/styles\.tileGpsBadge\b/g) || [];
     const videoOffsetMatches =
       jsx.match(/styles\.tileGpsBadgeWithVideo\b/g) || [];
     const passiveAriaMatches = jsx.match(/edit\.tileHasGpsAria/g) || [];
-    const editAriaMatches = jsx.match(/edit\.tileGeoEditAria/g) || [];
-    const setAriaMatches = jsx.match(/edit\.tileGeoSetAria/g) || [];
     assert.equal(
       badgeMatches.length,
-      2,
-      'GPS tile badge/button must render in both SelectablePreviewCard and SortablePreviewCard',
+      1,
+      'GPS tile badge must render once inside unified EditableMediaTile',
     );
     assert.equal(
       videoOffsetMatches.length,
-      2,
-      'GPS tile badge/button must apply video offset class in both preview cards',
+      1,
+      'GPS tile badge must apply video offset class inside unified EditableMediaTile',
     );
     assert.ok(
       passiveAriaMatches.length >= 2,
-      'SelectablePreviewCard GPS badge must provide aria-label and title using edit.tileHasGpsAria',
+      'EditableMediaTile passive GPS badge must provide aria-label and title using edit.tileHasGpsAria',
     );
-    assert.ok(
-      editAriaMatches.length >= 2 && setAriaMatches.length >= 2,
-      'SortablePreviewCard interactive GPS button must provide aria-label and title for edit/set states',
-    );
-    assert.match(jsx, /styles\.tileGpsBtn\b/);
-    assert.match(jsx, /onOpenSingleGeo\?\.\(item\)/);
+    assert.match(jsx, /const EditableMediaTile = memo\(/);
+    assert.doesNotMatch(jsx, /styles\.tileGpsBtn\b/);
+    assert.doesNotMatch(jsx, /onOpenSingleGeo/);
     assert.match(jsx, /tileGpsBadgeWithVideo/);
-    assert.match(css, /\.tileGpsBadge\s*\{/);
-    assert.match(css, /\.tileGpsBtn\s*\{/);
+    assert.match(css, /\.tileGpsBadge\s*\{[\s\S]*?pointer-events:\s*none;/);
+    assert.doesNotMatch(css, /\.tileGpsBtn\s*\{/);
     assert.match(css, /\.tileGpsBadgeWithVideo\s*\{\s*right:\s*36px;/);
   });
 

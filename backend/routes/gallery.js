@@ -398,6 +398,8 @@ function normalizeCardPathForS3(cardPath) {
         .toLowerCase();
 }
 
+const COVERS_ROOT = 'covers/';
+
 function normalizePreviewKeyForS3(previewKey) {
     const cleaned = String(previewKey ?? '')
         .trim()
@@ -405,9 +407,10 @@ function normalizePreviewKeyForS3(previewKey) {
     if (!cleaned) {
         return null;
     }
-    return cleaned.startsWith(PREVIEW_ROOT)
-        ? cleaned
-        : `${PREVIEW_ROOT}${cleaned}`;
+    if (cleaned.startsWith(PREVIEW_ROOT) || cleaned.startsWith(COVERS_ROOT)) {
+        return cleaned;
+    }
+    return `${PREVIEW_ROOT}${cleaned}`;
 }
 
 function splitPath(cardPath) {
@@ -927,6 +930,10 @@ export function createGalleryRouter(deps = {}) {
                                 previewKey,
                                 null,
                                 stats,
+                                {
+                                    folderPath,
+                                    currentPreviewEtag: previewEtag,
+                                },
                             );
                             previewKey = resolved.previewKey;
                             previewEtag = resolved.previewEtag;

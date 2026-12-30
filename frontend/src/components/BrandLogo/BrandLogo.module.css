@@ -65,6 +65,40 @@
   animation: brand-reel-glow 480ms ease 1;
 }
 
+/* Gentle 520ms filmstrip wind on mount, route navigation & periodic idle */
+.autoReeling .crossbars {
+  animation: brand-reel-crossbars 520ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.autoReeling .sprockets {
+  animation: brand-reel-sprockets 520ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.autoReeling .heroFrame {
+  animation: brand-reel-glow 520ms ease 1;
+}
+
+/* Desktop pointer hover micro-wind (only when idle; never interrupts loading/reeling) */
+@media (any-hover: hover) and (prefers-reduced-motion: no-preference) {
+  :global(a:hover) .root.idle .crossbars,
+  :global(button:hover:not(:disabled)) .root.idle .crossbars,
+  .root.idle:hover .crossbars {
+    animation: brand-reel-crossbars 480ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  :global(a:hover) .root.idle .sprockets,
+  :global(button:hover:not(:disabled)) .root.idle .sprockets,
+  .root.idle:hover .sprockets {
+    animation: brand-reel-sprockets 480ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  :global(a:hover) .root.idle .heroFrame,
+  :global(button:hover:not(:disabled)) .root.idle .heroFrame,
+  .root.idle:hover .heroFrame {
+    animation: brand-reel-glow 480ms ease 1;
+  }
+}
+
 /* Calm continuous reel during loading states */
 .loading .crossbars {
   animation: brand-reel-crossbars 1.6s linear infinite;
@@ -110,8 +144,20 @@
   .reeling .crossbars,
   .reeling .sprockets,
   .reeling .heroFrame,
+  .autoReeling .crossbars,
+  .autoReeling .sprockets,
+  .autoReeling .heroFrame,
   .loading .crossbars,
-  .loading .sprockets {
+  .loading .sprockets,
+  :global(a:hover) .root.idle .crossbars,
+  :global(button:hover:not(:disabled)) .root.idle .crossbars,
+  .root.idle:hover .crossbars,
+  :global(a:hover) .root.idle .sprockets,
+  :global(button:hover:not(:disabled)) .root.idle .sprockets,
+  .root.idle:hover .sprockets,
+  :global(a:hover) .root.idle .heroFrame,
+  :global(button:hover:not(:disabled)) .root.idle .heroFrame,
+  .root.idle:hover .heroFrame {
     animation: none;
   }
 

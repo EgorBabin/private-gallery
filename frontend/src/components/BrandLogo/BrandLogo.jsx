@@ -1,6 +1,48 @@
-import { useId } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useInRouterContext, useLocation } from 'react-router-dom';
 import { useI18n } from '@/i18n';
 import styles from './BrandLogo.module.css';
+
+const AUTO_REEL_DURATION_MS = 520;
+const IDLE_REEL_INTERVAL_MS = 13_000;
+
+function prefersReducedMotion() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function isTabVisible() {
+  if (typeof document === 'undefined') return true;
+  return document.visibilityState === 'visible';
+}
+
+function isPointerHoveringLogo(el) {
+  if (!el || typeof el.matches !== 'function') return false;
+  try {
+    if (el.matches(':hover')) return true;
+    const interactiveParent = el.closest?.('a, button');
+    if (interactiveParent && interactiveParent.matches(':hover')) {
+      return true;
+    }
+  } catch {
+    // ignore unsupported selector engines in test environments
+  }
+  return false;
+}
+
+function BrandLogoRouteSync({ onPathChange }) {
+  const { pathname } = useLocation();
+  const prevPathnameRef = useRef(pathname);
+
+  useEffect(() => {
+    if (prevPathnameRef.current !== pathname) {
+      prevPathnameRef.current = pathname;
+      onPathChange();
+    }
+  }, [pathname, onPathChange]);
+
+  return null;
+}
 
 /* Exact S-curved analog filmstrip geometry shared with public/ brand icons */
 const PATH_CENTER =
@@ -31,11 +73,131 @@ export function BrandLogo({
   label = '',
 }) {
   const { appShortName } = useI18n();
+  const inRouter = useInRouterContext();
   const uid = useId();
   const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '');
   const frameClipId = `pg-brand-frame-${safeUid}`;
   const channelClipId = `pg-brand-channel-${safeUid}`;
   const glowGradId = `pg-brand-glow-${safeUid}`;
+
+  const [autoReeling, setAutoReeling] = useState(false);
+  const rootRef = useRef(null);
+  const autoReelTimerRef = useRef(null);
+  const idleTimerRef = useRef(null);
+  const activePropsRef = useRef({ loading: false, reeling: false });
+  activePropsRef.current = {
+    loading: Boolean(loading),
+    reeling: Boolean(reeling),
+  };
+
+  const clearAutoReelTimer = useCallback(() => {
+    if (autoReelTimerRef.current !== null) {
+      window.clearTimeout(autoReelTimerRef.current);
+      autoReelTimerRef.current = null;
+    }
+  }, []);
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerAutoReel = useCallback(({ skipIfHovered = false } = {}) => {
+    if (typeof window === 'undefined') return;
+    if (
+      activePropsRef.current.loading ||
+      activePropsRef.current.reeling ||
+      prefersReducedMotion() ||
+      !isTabVisible()
+    ) {
+      return;
+    }
+    if (skipIfHovered && isPointerHoveringLogo(rootRef.current)) {
+      return;
+    }
+    if (autoReelTimerRef.current !== null) return;
+    setAutoReeling(true);
+    autoReelTimerRef.current = window.setTimeout(() => {
+      autoReelTimerRef.current = null;
+      setAutoReeling(false);
+    }, AUTO_REEL_DURATION_MS);
+  }, []);
+
+  const scheduleNextIdle = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    clearIdleTimer();
+    if (!isTabVisible() || prefersReducedMotion()) return;
+    idleTimerRef.current = window.setTimeout(() => {
+      idleTimerRef.current = null;
+      triggerAutoReel({ skipIfHovered: true });
+      scheduleNextIdle();
+    }, IDLE_REEL_INTERVAL_MS);
+  }, [clearIdleTimer, triggerAutoReel]);
+
+  const handleRouteChange = useCallback(() => {
+    triggerAutoReel();
+    scheduleNextIdle();
+  }, [triggerAutoReel, scheduleNextIdle]);
+
+  useEffect(() => {
+    if (loading || reeling) {
+      clearAutoReelTimer();
+      setAutoReeling(false);
+    }
+  }, [loading, reeling, clearAutoReelTimer]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+
+    triggerAutoReel();
+    scheduleNextIdle();
+
+    const handleVisibilityChange = () => {
+      if (isTabVisible()) {
+        scheduleNextIdle();
+      } else {
+        clearIdleTimer();
+        clearAutoReelTimer();
+        setAutoReeling(false);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    const reducedMotionQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    const handleMotionPrefChange = (event) => {
+      if (event.matches) {
+        clearIdleTimer();
+        clearAutoReelTimer();
+        setAutoReeling(false);
+      } else {
+        scheduleNextIdle();
+      }
+    };
+    reducedMotionQuery?.addEventListener?.('change', handleMotionPrefChange);
+
+    return () => {
+      clearIdleTimer();
+      clearAutoReelTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener(
+          'visibilitychange',
+          handleVisibilityChange,
+        );
+      }
+      reducedMotionQuery?.removeEventListener?.(
+        'change',
+        handleMotionPrefChange,
+      );
+    };
+  }, [triggerAutoReel, scheduleNextIdle, clearIdleTimer, clearAutoReelTimer]);
 
   const numericSize = Number.isFinite(Number(size))
     ? Math.max(14, Math.round(Number(size)))
@@ -45,7 +207,9 @@ export function BrandLogo({
     ? styles.loading
     : reeling
       ? styles.reeling
-      : styles.idle;
+      : autoReeling
+        ? styles.autoReeling
+        : styles.idle;
 
   const accessibleLabel = !decorative
     ? String(label || '').trim() || appShortName
@@ -53,12 +217,14 @@ export function BrandLogo({
 
   return (
     <span
+      ref={rootRef}
       className={[styles.root, stateClass, className].filter(Boolean).join(' ')}
       style={{ '--brand-logo-size': `${numericSize}px` }}
       aria-hidden={decorative ? 'true' : undefined}
       role={decorative ? undefined : 'img'}
       aria-label={accessibleLabel}
     >
+      {inRouter && <BrandLogoRouteSync onPathChange={handleRouteChange} />}
       <svg
         className={styles.svg}
         width={numericSize}

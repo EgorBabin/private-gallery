@@ -829,10 +829,10 @@ describe('V6 GalleryEdit — Clean Album Manager cards, per-tile GPS, unified Ge
     assert.match(jsx, /aria-expanded=\{isSelected\}/);
     assert.match(jsx, /galleryEdit\.cardActionsAria/);
 
-    // Clear unambiguous actions: Edit -> /edit/:path, Open album -> /:path, Rename -> inline
+    // Clear unambiguous actions: Edit -> /edit/:path (tagging edit-list origin), Open album -> /:path, Rename -> inline
     assert.match(
       jsx,
-      /onNavigate\(`\/edit\/\$\{cleanCardPath\}`\)[\s\S]*?galleryEdit\.editAlbumBtn/,
+      /onNavigate\(`\/edit\/\$\{cleanCardPath\}`,\s*\{\s*state:\s*\{\s*from:\s*'edit-list'\s*\},?\s*\}\)[\s\S]*?galleryEdit\.editAlbumBtn/,
     );
     assert.match(
       jsx,
@@ -845,16 +845,20 @@ describe('V6 GalleryEdit — Clean Album Manager cards, per-tile GPS, unified Ge
     assert.match(gridBlock, /align-items:\s*start;/);
   });
 
-  it('adds interactive per-tile GPS button, unified single/batch Geo Modal, clean Album Map & Trash InfoHint', () => {
-    // Clickable per-tile GPS button in SortablePreviewCard
+  it('uses passive GPS badge on EditableMediaTile, unified single/batch Geo Modal from sticky bar, clean Album Map & Trash InfoHint', () => {
+    // Passive GPS badge in unified EditableMediaTile (zero clickable tile buttons)
     assert.match(
       jsx,
-      /<button[\s\S]*?styles\.tileGpsBtn[\s\S]*?onPointerDown=\{\(event\) => \{\s*event\.stopPropagation\(\);\s*\}\}[\s\S]*?onClick=\{\(event\) => \{\s*event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*onOpenSingleGeo\?\.\(item\);/,
+      /<span[\s\S]*?role="img"[\s\S]*?styles\.tileGpsBadge[\s\S]*?edit\.tileHasGpsAria/,
     );
-    assert.match(jsx, /edit\.tileGeoEditAria/);
-    assert.match(jsx, /edit\.tileGeoSetAria/);
+    assert.doesNotMatch(jsx, /styles\.tileGpsBtn\b/);
+    assert.doesNotMatch(jsx, /onOpenSingleGeo/);
 
-    // Unified single/batch Geo Modal
+    // Unified single/batch Geo Modal (1 selected photo sets singleGeoTargetKey automatically)
+    assert.match(
+      jsx,
+      /const handleOpenBatchGeoModal = useCallback\([\s\S]*?if \(selectedKeys\.size === 1\) \{[\s\S]*?setSingleGeoTargetKey\(singleKey\);/,
+    );
     assert.match(jsx, /const isSingleGeoMode = Boolean\(singleGeoTargetKey\);/);
     assert.match(jsx, /edit\.batchGeoSingleTitle/);
     assert.match(jsx, /edit\.batchGeoApplySingle/);
@@ -881,7 +885,10 @@ describe('V6 GalleryEdit — Clean Album Manager cards, per-tile GPS, unified Ge
     assert.match(jsx, /initialFiles=\{handoffFiles\}/);
     assert.match(jsx, /params\.get\('upload'\) !== '1'/);
     assert.match(jsx, /params\.delete\('upload'\)/);
-    assert.match(jsx, /nav\(nextUrl,\s*\{\s*replace:\s*true\s*\}\)/);
+    assert.match(
+      jsx,
+      /nav\(nextUrl,\s*\{\s*replace:\s*true,\s*state:\s*location\.state\s*\}\)/,
+    );
     assert.match(jsx, /node\.scrollIntoView\(/);
     assert.match(jsx, /node\.focus\?\.\(\{\s*preventScroll:\s*true\s*\}\)/);
     assert.match(jsx, /setUploadHighlight\(true\)/);

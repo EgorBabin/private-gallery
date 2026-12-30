@@ -28,7 +28,7 @@
 
 ### Inside an album
 
-Masonry grid with a 3-way `All / Photos / Videos` filter, uncluttered mobile-first headers, minimalist icon+number album counts, customizable Gallery Scale (`Compact / Normal / Large`), drag-and-drop album reordering, `+N new` unread badges, floating Scroll-to-Top (`↑`), per-photo & batch geotagging with a clean tap-to-expand album manager in the editor, and soft-delete with instant Undo.
+Masonry grid with a 3-way `All / Photos / Videos` filter, uncluttered mobile-first headers, minimalist icon+number album counts, customizable Gallery Scale (`Compact / Normal / Large`), drag-and-drop album reordering, `+N new` unread badges, floating Scroll-to-Top (`↑`), per-photo & batch geotagging with a clean tap-to-expand album manager and customizable album cover collages (2–10 photos, 4 layouts) in the editor, and soft-delete with instant Undo.
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/images/album-mobile-en.webp">

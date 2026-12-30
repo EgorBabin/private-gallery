@@ -1509,8 +1509,9 @@ describe('Pass 3 Surgical Fixes — Login/404 SW client URL, pg-shell-v2 + icon 
     const editSrc = readFrontend('src/pages/Gallery/GalleryEdit.jsx');
     assert.match(
       editSrc,
-      /uploadItemsRef\.current = \[\];[\s\S]*?setUploadItems\(\[\]\);[\s\S]*?galleryItemsRef\.current = \[\];[\s\S]*?setGalleryItems\(\[\]\);[\s\S]*?setGalleryPendingDeleteItems\(\[\]\);[\s\S]*?setReorderBaseOrder\(\[\]\);[\s\S]*?setSettingCoverKey\(''\);[\s\S]*?setMediaActionBusyKey\(''\);[\s\S]*?\}, \[targetPathFromUrl,/,
+      /uploadItemsRef\.current = \[\];[\s\S]*?setUploadItems\(\[\]\);[\s\S]*?galleryItemsRef\.current = \[\];[\s\S]*?setGalleryItems\(\[\]\);[\s\S]*?setGalleryPendingDeleteItems\(\[\]\);[\s\S]*?setReorderBaseOrder\(\[\]\);[\s\S]*?setMediaActionBusyKey\(''\);[\s\S]*?setSelectedKeys\(new Set\(\)\);[\s\S]*?suppressClickUntilRef\.current = 0;[\s\S]*?\}, \[targetPathFromUrl,/,
     );
+    assert.doesNotMatch(editSrc, /\bsettingCoverKey\b/);
     assert.match(
       editSrc,
       /<UploadPanel\s+key=\{targetPathFromUrl\}\s+folderPath=\{targetPathFromUrl\}/,

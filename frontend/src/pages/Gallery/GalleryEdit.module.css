@@ -839,9 +839,92 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+
+.folderHeaderInfo {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.folderHeaderInfo h1 {
+  overflow-wrap: anywhere;
+}
+
+.coverCollageTrigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-height: 40px;
+  max-width: 100%;
+  padding: 4px 12px 4px 5px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  box-sizing: border-box;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.coverCollageTriggerNoThumb {
+  padding-left: 12px;
+}
+
+.coverCollageTrigger svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--accent-1);
+}
+
+.coverCollageTrigger:hover:not(:disabled) {
+  border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+  color: var(--color-text-primary);
+}
+
+.coverCollageTrigger:focus-visible {
+  border-color: var(--accent-1);
+  background: var(--color-background-surface-soft);
+  color: var(--color-text-primary);
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.coverCollageTrigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.coverCollageThumb {
+  width: 40px;
+  height: 30px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex: 0 0 40px;
+  display: block;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface-soft);
+}
+
+.coverCollageTriggerLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .helpText {
@@ -1032,36 +1115,98 @@
   gap: 10px;
 }
 
+.mediaStickyBar {
+  position: sticky;
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  z-index: 15;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  background: rgba(17, 24, 36, 0.96);
+  box-shadow: 0 8px 22px rgba(2, 6, 12, 0.34);
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.mediaStickyBarSelecting {
+  border-color: rgba(95, 142, 255, 0.55);
+  background: rgba(20, 28, 42, 0.98);
+  box-shadow: 0 10px 26px rgba(2, 6, 12, 0.5);
+}
+
 .reorderHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 12px;
   flex-wrap: wrap;
+}
+
+.reorderHeadMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.reorderTitleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .reorderHead h3 {
   margin: 0;
-  font-size: 16px;
-  line-height: 1.3;
+  font-size: 15px;
+  line-height: 1.25;
   font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.mediaCountPill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+
+.mediaInteractionHint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--color-text-secondary);
 }
 
 .reorderActions {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex: 0 0 auto;
 }
 
-.selectPhotosBtn {
-  border-color: rgba(95, 142, 255, 0.45);
-  background: rgba(95, 142, 255, 0.1);
-}
-
-.selectPhotosBtn:hover:not(:disabled) {
-  border-color: var(--accent-1);
-  background: rgba(95, 142, 255, 0.18);
+.reorderToolBtn,
+.reorderRefreshBtn,
+.reorderSaveBtn {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  box-sizing: border-box;
 }
 
 .reorderSaveBtnDirty {
@@ -1103,6 +1248,56 @@
   cursor: pointer;
 }
 
+.batchBarLayout {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'count actions utility';
+  align-items: center;
+  gap: 10px;
+}
+
+.batchBarCount {
+  grid-area: count;
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.batchBarUtility {
+  grid-area: utility;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.batchBarRight {
+  grid-area: actions;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.batchActionBtn {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  box-sizing: border-box;
+}
+
+.batchActionBtn span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .batchGeoBtn {
   border-color: rgba(94, 178, 174, 0.48);
 }
@@ -1111,36 +1306,36 @@
   border-color: var(--accent-2);
 }
 
-.batchBar {
-  position: sticky;
-  top: calc(8px + env(safe-area-inset-top, 0px));
-  z-index: 15;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: 11px;
-  border: 1px solid rgba(95, 142, 255, 0.45);
-  background: rgba(20, 28, 41, 0.96);
-  box-shadow: 0 10px 26px rgba(2, 6, 12, 0.48);
+.batchCollageBtn {
+  border-color: rgba(95, 142, 255, 0.48);
 }
 
-.batchBarLeft,
-.batchBarRight {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.batchCollageBtn:hover:not(:disabled) {
+  border-color: var(--accent-1);
 }
 
-.batchCount {
-  font-size: 13px;
-  line-height: 1.25;
-  font-weight: 600;
-  color: var(--color-text-primary);
-  font-variant-numeric: tabular-nums;
+.batchDeleteBtn {
+  border-color: rgba(240, 138, 138, 0.42);
+}
+
+.batchDeleteBtn:hover:not(:disabled) {
+  border-color: rgba(240, 138, 138, 0.7);
+}
+
+.batchSelectAllBtn {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 11px;
+  box-sizing: border-box;
+}
+
+.batchClearBtn {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  flex: 0 0 36px;
+  box-sizing: border-box;
 }
 
 .reorderHint {
@@ -1177,7 +1372,6 @@
   overflow: hidden;
   border: 1px solid var(--color-border);
   background: var(--color-background-overlay-soft);
-  cursor: grab;
   touch-action: manipulation;
   content-visibility: auto;
   contain-intrinsic-size: 132px 132px;
@@ -1187,94 +1381,103 @@
     transform 120ms ease;
 }
 
-.reorderCardDragging {
-  opacity: 0.78;
-  box-shadow: 0 0 0 2px var(--accent-1);
+.reorderCardEditable {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
 }
 
-.reorderCard:active {
+.reorderCardEditable:focus-visible {
+  border-color: var(--accent-1);
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+.reorderCardDragging {
+  opacity: 0.88;
+  z-index: 4;
   cursor: grabbing;
+  border-color: var(--accent-1);
+  box-shadow:
+    0 14px 32px rgba(2, 6, 12, 0.58),
+    0 0 0 2px var(--accent-1);
+  transform: scale(1.03);
 }
 
 .reorderCardDisabled {
   cursor: default;
 }
 
-.reorderCardSelectable {
-  cursor: pointer;
-}
-
-.reorderCardSelectable:active {
-  cursor: pointer;
-}
-
 .reorderCardSelected {
   border-color: var(--accent-1);
-  box-shadow: 0 0 0 2px rgba(95, 142, 255, 0.55);
+  box-shadow:
+    0 0 0 2px rgba(95, 142, 255, 0.72),
+    inset 0 0 0 2px rgba(16, 23, 34, 0.65);
 }
 
 .reorderCardPendingDelete {
   border-color: var(--color-border-strong);
 }
 
-.reorderHandle {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px 6px;
-  border-radius: 999px;
-  font-size: 12px;
-  line-height: 1.2;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  background: rgba(16, 23, 34, 0.84);
-  color: var(--color-text-primary);
-  border: 1px solid var(--color-border);
-  pointer-events: none;
-}
-
-.reorderHandle svg {
-  width: 13px;
-  height: 13px;
-}
-
-.reorderHandle span {
-  min-width: 14px;
-  text-align: center;
-}
-
-.selectBadge {
+.tileSelectIndicator {
   position: absolute;
   top: 7px;
-  left: 7px;
+  right: 7px;
   z-index: 3;
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  border: 2px solid rgba(231, 237, 246, 0.85);
-  background: rgba(16, 23, 34, 0.72);
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  background: rgba(16, 23, 34, 0.52);
   color: #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   pointer-events: none;
+  opacity: 0;
+  transform: scale(0.9);
   transition:
-    background-color 120ms ease,
-    border-color 120ms ease;
+    opacity 130ms ease,
+    transform 130ms ease,
+    background-color 130ms ease,
+    border-color 130ms ease;
 }
 
-.selectBadge svg {
-  width: 14px;
-  height: 14px;
+.tileSelectIndicator svg {
+  width: 13px;
+  height: 13px;
 }
 
-.selectBadgeChecked {
-  border-color: var(--accent-1);
+.reorderCardEditable:focus-visible .tileSelectIndicator {
+  opacity: 0.92;
+  transform: scale(1);
+}
+
+@media (hover: hover) {
+  .reorderCardEditable:hover:not(.reorderCardDisabled):not(
+      .reorderCardSelected
+    ) {
+    border-color: rgba(95, 142, 255, 0.55);
+  }
+
+  .reorderCardEditable:hover:not(.reorderCardDisabled) .tileSelectIndicator {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+}
+
+.tileSelectIndicatorChecked {
+  opacity: 1;
+  transform: scale(1);
+  border-color: #ffffff;
   background: var(--accent-1);
+  box-shadow: 0 2px 8px rgba(2, 6, 12, 0.45);
+}
+
+.reorderCardSelected .reorderImage {
+  filter: brightness(0.9);
 }
 
 .reorderDeleteBadge {
@@ -1325,55 +1528,8 @@
   height: 14px;
 }
 
-.reorderActionDelete {
-  background: rgba(16, 23, 34, 0.8);
-}
-
-.reorderActionDelete:hover:not(:disabled) {
-  background: rgba(163, 74, 74, 0.88);
-  border-color: rgba(240, 138, 138, 0.6);
-}
-
 .reorderActionRestore {
   background: linear-gradient(180deg, var(--accent-1), var(--accent-1-strong));
-}
-
-.coverStarButton {
-  position: absolute;
-  left: 6px;
-  bottom: 6px;
-  z-index: 3;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--color-border-strong);
-  background: rgba(16, 23, 34, 0.78);
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease;
-}
-
-.coverStarButton svg {
-  width: 14px;
-  height: 14px;
-}
-
-.coverStarButton:hover:not(:disabled) {
-  border-color: var(--color-warning);
-  color: var(--color-warning);
-}
-
-.coverStarButtonActive {
-  border-color: rgba(215, 172, 98, 0.72);
-  background: rgba(20, 28, 41, 0.92);
-  color: var(--color-warning);
 }
 
 .reorderImage {
@@ -1381,6 +1537,10 @@
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .reorderImagePendingDelete {
@@ -1395,83 +1555,18 @@
   width: 22px;
   height: 22px;
   border-radius: 999px;
-  border: 1px solid rgba(94, 178, 174, 0.52);
-  background: rgba(16, 23, 34, 0.78);
+  border: 1px solid rgba(94, 178, 174, 0.6);
+  background: rgba(16, 23, 34, 0.8);
   color: var(--accent-2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  pointer-events: none;
 }
 
 .tileGpsBadge svg {
   width: 12px;
   height: 12px;
-}
-
-.tileGpsBtn {
-  appearance: none;
-  padding: 0;
-  width: 28px;
-  height: 28px;
-  z-index: 3;
-  cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    opacity 140ms ease,
-    transform 120ms ease;
-}
-
-.tileGpsBtn svg {
-  width: 13px;
-  height: 13px;
-}
-
-.tileGpsBtnActive {
-  border-color: rgba(94, 178, 174, 0.85);
-  background: rgba(16, 62, 64, 0.92);
-  color: #7ef0ea;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-}
-
-.tileGpsBtnActive:hover:not(:disabled) {
-  border-color: #7ef0ea;
-  background: rgba(22, 86, 88, 0.96);
-  color: #ffffff;
-}
-
-.tileGpsBtnActive:focus-visible {
-  border-color: #7ef0ea;
-  background: rgba(22, 86, 88, 0.96);
-  color: #ffffff;
-  outline: 2px solid var(--accent-1);
-  outline-offset: 2px;
-}
-
-.tileGpsBtnEmpty {
-  border-color: rgba(231, 237, 246, 0.3);
-  background: rgba(16, 23, 34, 0.66);
-  color: rgba(231, 237, 246, 0.74);
-}
-
-.tileGpsBtnEmpty:hover:not(:disabled) {
-  border-color: var(--accent-2);
-  background: rgba(16, 52, 56, 0.9);
-  color: #7ef0ea;
-}
-
-.tileGpsBtnEmpty:focus-visible {
-  border-color: var(--accent-2);
-  background: rgba(16, 52, 56, 0.9);
-  color: #7ef0ea;
-  outline: 2px solid var(--accent-1);
-  outline-offset: 2px;
-}
-
-.tileGpsBtn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 .tileGpsBadgeWithVideo {
@@ -1706,6 +1801,34 @@
   min-height: 36px;
 }
 
+@media (max-width: 719px) {
+  .batchBarLayout {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'count utility'
+      'actions actions';
+    gap: 8px;
+  }
+
+  .batchBarRight {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: stretch;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .batchActionBtn {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+}
+
 @media (max-width: 640px) {
   .main {
     padding: 10px 10px calc(84px + env(safe-area-inset-bottom, 0px));
@@ -1765,27 +1888,38 @@
     min-height: 36px;
   }
 
+  .mediaStickyBar {
+    padding: 9px 10px;
+  }
+
   .reorderHead {
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
   }
 
+  .reorderHeadMeta {
+    flex: 0 0 auto;
+  }
+
   .reorderActions {
     width: 100%;
+    display: flex;
     gap: 6px;
   }
 
   .reorderToolBtn {
     flex: 1 1 auto;
+    height: 36px;
     min-height: 36px;
-    padding: 7px 10px;
+    padding: 0 10px;
     font-size: 12px;
   }
 
   .reorderRefreshBtn {
     width: 36px;
     height: 36px;
+    min-height: 36px;
     padding: 0;
     flex: 0 0 36px;
   }
@@ -1798,44 +1932,10 @@
 
   .reorderSaveBtn {
     flex: 1 1 100%;
-    min-height: 38px;
-    padding: 8px 12px;
-    font-size: 13px;
-  }
-
-  .batchBar {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-    padding: 9px 10px;
-  }
-
-  .batchBarLeft {
-    width: 100%;
-    justify-content: space-between;
-    flex-wrap: nowrap;
-  }
-
-  .batchBarRight {
-    width: 100%;
-    flex-wrap: nowrap;
-    gap: 6px;
-  }
-
-  .batchGeoBtn,
-  .batchDeleteBtn {
-    flex: 1 1 0;
-    min-width: 0;
-    min-height: 36px;
-    padding: 7px 8px;
-    font-size: 12px;
-  }
-
-  .batchClearBtn {
-    width: 36px;
     height: 36px;
-    padding: 0;
-    flex: 0 0 36px;
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 13px;
   }
 
   .reorderGrid {
@@ -1916,20 +2016,31 @@
 }
 
 @media (max-width: 480px) {
+  .folderHeader {
+    align-items: flex-start;
+  }
+
+  .folderHeaderInfo {
+    flex: 1 1 100%;
+  }
+
+  .coverCollageTrigger {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    justify-content: center;
+    padding: 5px 12px;
+    font-size: 13px;
+  }
+
   .reorderGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
   }
 
-  .reorderActionButton,
-  .coverStarButton,
-  .tileGpsBtn {
+  .reorderActionButton {
     width: 36px;
     height: 36px;
-  }
-
-  .tileGpsBadgeWithVideo {
-    right: 40px;
   }
 
   .rootPendingGrid {
@@ -1953,6 +2064,28 @@
   }
 }
 
+@media (max-width: 360px) {
+  .mediaStickyBar {
+    padding: 8px 6px;
+  }
+
+  .batchBarRight {
+    gap: 4px;
+  }
+
+  .batchActionBtn {
+    flex: 1 1 auto;
+    gap: 3px;
+    padding: 0 4px;
+    font-size: 12px;
+  }
+
+  .batchActionBtn svg {
+    width: 12px;
+    height: 12px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .spinIcon,
   .createForm,
@@ -1965,20 +2098,21 @@
   .brandHomeLink,
   .albumCardChevron,
   .uploadPanelAnchor,
-  .tileGpsBtn {
+  .coverCollageTrigger,
+  .mediaStickyBar,
+  .reorderCard,
+  .tileSelectIndicator {
     transition: none;
+  }
+
+  .reorderCardDragging {
+    transform: none;
   }
 }
 
 @media (pointer: coarse) {
-  .reorderActionButton,
-  .coverStarButton,
-  .tileGpsBtn {
+  .reorderActionButton {
     width: 36px;
     height: 36px;
-  }
-
-  .tileGpsBadgeWithVideo {
-    right: 40px;
   }
 }

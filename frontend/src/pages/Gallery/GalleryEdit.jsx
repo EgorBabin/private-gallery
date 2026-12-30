@@ -10,28 +10,29 @@ import React, {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { DragDropProvider } from '@dnd-kit/react';
+import { DragDropProvider, PointerSensor } from '@dnd-kit/react';
 import { useSortable } from '@dnd-kit/react/sortable';
+import { Accessibility, PointerActivationConstraints } from '@dnd-kit/dom';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   CalendarArrowUp,
   Check,
-  CheckSquare,
   ChevronDown,
   ChevronUp,
   Clock3,
   ExternalLink,
+  FolderCog,
   FolderPlus,
   GripVertical,
   Image as ImageIcon,
+  LayoutGrid,
   Link2,
   MapPin,
   Pencil,
   Play,
   RefreshCw,
   SlidersHorizontal,
-  Star,
   Trash2,
   Undo2,
   X,
@@ -48,6 +49,7 @@ import {
   invalidateSessionCache,
   useCheckSession,
 } from '@/hooks/useCheckSession';
+import { useOnlineStatus } from '@/hooks/useOnlineStatus';
 import { useTitle } from '@/hooks/useTitle';
 import { confirmLeave, useUnsavedGuard } from '@/hooks/useUnsavedGuard';
 import { formatNumber, useI18n } from '@/i18n';
@@ -80,6 +82,9 @@ import styles from './GalleryEdit.module.css';
 const LocationPicker = lazy(
   () => import('../../components/PhotoMap/LocationPicker'),
 );
+const LazyCoverCollageModal = lazy(
+  () => import('../../components/CoverCollageModal/CoverCollageModal'),
+);
 
 const CARDS_API = '/api/gallery/cards-admin';
 const CARDS_REORDER_API = '/api/gallery/cards-admin/reorder';
@@ -94,10 +99,27 @@ const RECONCILE_API = '/api/gallery/reconcile';
 const RECONCILE_STATUS_API = '/api/gallery/reconcile-status';
 const RECONCILE_ACTIVE_API = '/api/gallery/reconcile-active';
 const SORT_BY_DATE_API = '/api/gallery/sort-by-date';
-const SET_COVER_API = '/api/gallery/set-cover';
 const MEDIA_SOFT_DELETE_API = '/api/gallery/media-soft-delete';
 const BATCH_SOFT_DELETE_API = '/api/gallery/batch-soft-delete';
 const PENDING_DELETIONS_API = '/api/gallery/pending-deletions';
+
+const MEDIA_GRID_PLUGINS = (defaults) =>
+  defaults.filter((plugin) => plugin !== Accessibility);
+
+const MEDIA_GRID_SENSORS = [
+  PointerSensor.configure({
+    activationConstraints(event) {
+      return event.pointerType === 'touch'
+        ? [
+            new PointerActivationConstraints.Delay({
+              value: 260,
+              tolerance: 8,
+            }),
+          ]
+        : [new PointerActivationConstraints.Distance({ value: 6 })];
+    },
+  }),
+];
 
 const CATEGORY_RE = /^[A-Za-z]+$/;
 const CARD_PATH_RE = /^\d{1,4}\/[A-Za-z]+$/;
@@ -226,7 +248,10 @@ function normalizePreviewKeyFull(value) {
     .trim()
     .replace(/^\/+/, '');
   if (!clean) return '';
-  return clean.startsWith('preview/') ? clean : `preview/${clean}`;
+  if (clean.startsWith('covers/') || clean.startsWith('preview/')) {
+    return clean;
+  }
+  return `preview/${clean}`;
 }
 
 function toEditForm(card) {
@@ -734,6 +759,55 @@ function normalizeUploadConfigPatch(data, defaults) {
     videoExtensions,
   };
 }
+
+function restoreItemsAtOriginalIndices(prevItems, entries) {
+  const base = Array.isArray(prevItems) ? prevItems.slice() : [];
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return base;
+  }
+
+  const normalized = [];
+  const seenKeys = new Set();
+  for (const entry of entries) {
+    const item =
+      entry && typeof entry === 'object' && 'item' in entry
+        ? entry.item
+        : entry;
+    const key = item?.key;
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const rawIndex =
+      entry && typeof entry === 'object' && 'originalIndex' in entry
+        ? entry.originalIndex
+        : -1;
+    const hasValidIndex = Number.isInteger(rawIndex) && rawIndex >= 0;
+    normalized.push({
+      item,
+      originalIndex: hasValidIndex ? rawIndex : Number.MAX_SAFE_INTEGER,
+      order: normalized.length,
+    });
+  }
+
+  if (normalized.length === 0) {
+    return base;
+  }
+
+  const next = base.filter((entry) => !seenKeys.has(entry?.key));
+  normalized.sort((a, b) =>
+    a.originalIndex !== b.originalIndex
+      ? a.originalIndex - b.originalIndex
+      : a.order - b.order,
+  );
+
+  for (const entry of normalized) {
+    const targetIndex =
+      entry.originalIndex === Number.MAX_SAFE_INTEGER
+        ? next.length
+        : Math.max(0, Math.min(entry.originalIndex, next.length));
+    next.splice(targetIndex, 0, entry.item);
+  }
+  return next;
+}
 /* testable-helpers:end */
 
 function arraysEqual(a, b) {
@@ -839,26 +913,60 @@ function formatMediaCardItemContext(item, index, t) {
   return safeName ? `${kind} #${pos} (${safeName})` : `${kind} #${pos}`;
 }
 
-const SelectablePreviewCard = memo(function SelectablePreviewCard({
+const EditableMediaTile = memo(function EditableMediaTile({
   item,
   index,
+  totalCount,
   disabled,
+  group = 'gallery-edit-order',
   selected = false,
+  suppressClickUntilRef,
   onToggleSelect,
+  onKeyboardMove,
 }) {
   const { t } = useI18n();
   const optimisticPending = Boolean(item?.optimisticPending);
   const interactive = !disabled && !optimisticPending;
   const hasGps = hasTileGpsCoords(item);
+  const { ref, isDragSource } = useSortable({
+    id: item.key,
+    index,
+    group,
+    disabled: !interactive,
+  });
 
-  const handleCardClick = () => {
-    if (interactive) {
-      onToggleSelect?.(item.key);
+  const handleClick = (event) => {
+    if (!interactive) return;
+    if (suppressClickUntilRef && Date.now() < suppressClickUntilRef.current) {
+      event.preventDefault();
+      return;
     }
+    onToggleSelect?.(item.key);
   };
 
-  const handleCardKeyDown = (event) => {
-    if (interactive && (event.key === 'Enter' || event.key === ' ')) {
+  const handleKeyDown = (event) => {
+    if (!interactive || event.defaultPrevented) return;
+    if (
+      event.altKey &&
+      (event.key === 'ArrowLeft' || event.key === 'ArrowUp')
+    ) {
+      if (index > 0) {
+        event.preventDefault();
+        onKeyboardMove?.(index, index - 1);
+      }
+      return;
+    }
+    if (
+      event.altKey &&
+      (event.key === 'ArrowRight' || event.key === 'ArrowDown')
+    ) {
+      if (index < totalCount - 1) {
+        event.preventDefault();
+        onKeyboardMove?.(index, index + 1);
+      }
+      return;
+    }
+    if (event.key === ' ' || event.key === 'Enter') {
       event.preventDefault();
       onToggleSelect?.(item.key);
     }
@@ -866,32 +974,35 @@ const SelectablePreviewCard = memo(function SelectablePreviewCard({
 
   return (
     <div
+      ref={ref}
       role="checkbox"
       aria-checked={selected}
-      aria-label={`${item.isVideo ? t('common.video') : t('common.photo')} ${index + 1}`}
+      aria-label={t('galleryEdit.tileSelectAria', { index: index + 1 })}
       tabIndex={interactive ? 0 : -1}
-      onClick={handleCardClick}
-      onKeyDown={handleCardKeyDown}
+      onClick={handleClick}
+      onKeyDown={handleKeyDown}
       className={[
         styles.reorderCard,
+        styles.reorderCardEditable,
+        isDragSource ? styles.reorderCardDragging : '',
         !interactive ? styles.reorderCardDisabled : '',
-        styles.reorderCardSelectable,
         selected ? styles.reorderCardSelected : '',
       ]
         .filter(Boolean)
         .join(' ')}
     >
       <div
-        className={`${styles.selectBadge} ${selected ? styles.selectBadgeChecked : ''}`}
+        className={`${styles.tileSelectIndicator} ${selected ? styles.tileSelectIndicatorChecked : ''}`}
         aria-hidden="true"
       >
-        {selected && <Check size={14} />}
+        {selected && <Check size={13} strokeWidth={2.75} />}
       </div>
 
       <img
         src={item.url}
         loading="lazy"
         decoding="async"
+        draggable={false}
         alt={item.name || item.key || `photo-${index + 1}`}
         className={styles.reorderImage}
       />
@@ -961,130 +1072,10 @@ const PendingDeletePreviewCard = memo(function PendingDeletePreviewCard({
         src={item.url}
         loading="lazy"
         decoding="async"
+        draggable={false}
         alt={item.name || item.key || `photo-${index + 1}`}
         className={`${styles.reorderImage} ${styles.reorderImagePendingDelete}`}
       />
-
-      {item.isVideo && (
-        <div className={styles.reorderVideoBadge} aria-hidden="true">
-          <Play size={13} />
-        </div>
-      )}
-    </div>
-  );
-});
-
-const SortablePreviewCard = memo(function SortablePreviewCard({
-  item,
-  index,
-  disabled,
-  group = 'gallery-edit-order',
-  isCover = false,
-  coverBusy = false,
-  onSetCover,
-  onDelete,
-  onOpenSingleGeo,
-  actionBusy,
-}) {
-  const { t } = useI18n();
-  const optimisticPending = Boolean(item?.optimisticPending);
-  const itemContext = formatMediaCardItemContext(item, index, t);
-  const hasGps = hasTileGpsCoords(item);
-  const { ref, isDragSource } = useSortable({
-    id: item.key,
-    index,
-    group,
-    disabled: disabled || optimisticPending,
-  });
-
-  return (
-    <div
-      ref={ref}
-      className={[
-        styles.reorderCard,
-        isDragSource ? styles.reorderCardDragging : '',
-        disabled || optimisticPending ? styles.reorderCardDisabled : '',
-      ]
-        .filter(Boolean)
-        .join(' ')}
-    >
-      <div className={styles.reorderHandle} aria-hidden="true">
-        <GripVertical size={14} />
-        <span>{index + 1}</span>
-      </div>
-
-      <button
-        type="button"
-        className={`${styles.reorderActionButton} ${styles.reorderActionDelete}`}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          onDelete?.(item);
-        }}
-        disabled={disabled || actionBusy || optimisticPending}
-        aria-label={`${t('galleryEdit.moveToTrashAria')}: ${itemContext}`}
-        title={t('galleryEdit.moveToTrashAria')}
-      >
-        <Trash2 size={15} />
-      </button>
-
-      <button
-        type="button"
-        className={`${styles.coverStarButton} ${isCover ? styles.coverStarButtonActive : ''}`}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          onSetCover?.(item);
-        }}
-        disabled={disabled || actionBusy || coverBusy || optimisticPending}
-        aria-label={`${
-          isCover
-            ? t('galleryEdit.currentCoverAria')
-            : t('galleryEdit.setCoverAria')
-        }: ${itemContext}`}
-        title={
-          isCover
-            ? t('galleryEdit.currentCoverTitle')
-            : t('galleryEdit.setCoverTitle')
-        }
-      >
-        <Star size={14} fill={isCover ? 'currentColor' : 'none'} />
-      </button>
-
-      <img
-        src={item.url}
-        loading="lazy"
-        decoding="async"
-        alt={item.name || item.key || `photo-${index + 1}`}
-        className={styles.reorderImage}
-      />
-
-      <button
-        type="button"
-        className={[
-          styles.tileGpsBadge,
-          styles.tileGpsBtn,
-          hasGps ? styles.tileGpsBtnActive : styles.tileGpsBtnEmpty,
-          item.isVideo ? styles.tileGpsBadgeWithVideo : '',
-        ]
-          .filter(Boolean)
-          .join(' ')}
-        onPointerDown={(event) => {
-          event.stopPropagation();
-        }}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          onOpenSingleGeo?.(item);
-        }}
-        disabled={disabled || actionBusy || optimisticPending}
-        aria-label={
-          hasGps ? t('edit.tileGeoEditAria') : t('edit.tileGeoSetAria')
-        }
-        title={hasGps ? t('edit.tileGeoEditAria') : t('edit.tileGeoSetAria')}
-      >
-        <MapPin size={13} aria-hidden="true" />
-      </button>
 
       {item.isVideo && (
         <div className={styles.reorderVideoBadge} aria-hidden="true">
@@ -1396,7 +1387,11 @@ const SortableAlbumCard = memo(function SortableAlbumCard({
                   <button
                     type="button"
                     className={styles.primaryBtn}
-                    onClick={() => onNavigate(`/edit/${cleanCardPath}`)}
+                    onClick={() =>
+                      onNavigate(`/edit/${cleanCardPath}`, {
+                        state: { from: 'edit-list' },
+                      })
+                    }
                   >
                     <SlidersHorizontal size={14} aria-hidden="true" />
                     <span>{t('galleryEdit.editAlbumBtn')}</span>
@@ -1563,6 +1558,7 @@ export default function GalleryEdit() {
   } = useUpload();
 
   const { authenticated, loading: sessionLoading, isAdmin } = useCheckSession();
+  const { isOnline } = useOnlineStatus();
 
   useEffect(() => {
     if (!sessionLoading && !authenticated) {
@@ -1616,14 +1612,12 @@ export default function GalleryEdit() {
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [savingReorder, setSavingReorder] = useState(false);
   const [sortingByDate, setSortingByDate] = useState(false);
-  const [settingCoverKey, setSettingCoverKey] = useState('');
   const [mediaActionBusyKeys, setMediaActionBusyKey] = useReducer(
     mediaActionBusyReducer,
     undefined,
     () => new Set(),
   );
   const [batchBusy, setBatchBusy] = useState(false);
-  const [selectMode, setSelectMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState(() => new Set());
   const [reorderBaseOrder, setReorderBaseOrder] = useState([]);
   const [mapSectionOpen, setMapSectionOpen] = useState(false);
@@ -1636,6 +1630,8 @@ export default function GalleryEdit() {
   const [singleGeoTargetKey, setSingleGeoTargetKey] = useState(null);
   const [batchGeoPoint, setBatchGeoPoint] = useState(null);
   const [batchGeoSaving, setBatchGeoSaving] = useState(false);
+  const [collageModalOpen, setCollageModalOpen] = useState(false);
+  const [collageInitialKeys, setCollageInitialKeys] = useState([]);
   const [reconcileForceMeta, setReconcileForceMeta] = useState(false);
 
   const createTitleInputRef = useRef(null);
@@ -1644,6 +1640,7 @@ export default function GalleryEdit() {
   const uploadScrollRafRef = useRef(null);
   const batchGeoDialogRef = useRef(null);
   const batchGeoCloseRef = useRef(null);
+  const suppressClickUntilRef = useRef(0);
 
   const reorderLastToastStageRef = useRef('');
   const creatingCardRef = useRef(false);
@@ -1667,6 +1664,7 @@ export default function GalleryEdit() {
   const sortingByDateRef = useRef(false);
   const batchBusyRef = useRef(false);
   const batchGeoSavingRef = useRef(false);
+  const collageOpenedFromSelectRef = useRef(false);
   const savingAlbumMapRef = useRef(false);
   const mediaActionBusyKeysRef = useRef(new Set());
   const reorderOpSeqRef = useRef(0);
@@ -1725,11 +1723,15 @@ export default function GalleryEdit() {
   }, []);
 
   const navigateWithGuard = useCallback(
-    (to) => {
+    (to, options) => {
       if (!confirmLeave()) {
         return;
       }
-      nav(to);
+      if (options !== undefined) {
+        nav(to, options);
+      } else {
+        nav(to);
+      }
     },
     [nav],
   );
@@ -1837,17 +1839,19 @@ export default function GalleryEdit() {
     setGalleryItems([]);
     setGalleryPendingDeleteItems([]);
     setReorderBaseOrder([]);
-    setSettingCoverKey('');
     setMediaActionBusyKey('');
     setSavingReorder(false);
     setSortingByDate(false);
     setBatchBusy(false);
-    setSelectMode(false);
     setSelectedKeys(new Set());
+    suppressClickUntilRef.current = 0;
     setBatchGeoModalOpen(false);
     setSingleGeoTargetKey(null);
     setBatchGeoPoint(null);
     setBatchGeoSaving(false);
+    setCollageModalOpen(false);
+    setCollageInitialKeys([]);
+    collageOpenedFromSelectRef.current = false;
     setReconcileForceMeta(false);
     setMapSectionOpen(false);
     setAlbumMapDirty(false);
@@ -1894,7 +1898,7 @@ export default function GalleryEdit() {
     const nextUrl = nextSearch
       ? `${location.pathname}?${nextSearch}`
       : location.pathname;
-    nav(nextUrl, { replace: true });
+    nav(nextUrl, { replace: true, state: location.state });
 
     if (uploadScrollRafRef.current !== null) {
       window.cancelAnimationFrame(uploadScrollRafRef.current);
@@ -1924,7 +1928,14 @@ export default function GalleryEdit() {
         setUploadHighlight(false);
       }
     }, 1500);
-  }, [rootMode, canUpload, location.pathname, location.search, nav]);
+  }, [
+    rootMode,
+    canUpload,
+    location.pathname,
+    location.search,
+    location.state,
+    nav,
+  ]);
 
   // Сброс раскрытого состояния карточек/формы при выходе из корневого /edit
   useEffect(() => {
@@ -2927,7 +2938,7 @@ export default function GalleryEdit() {
 
       await loadCards();
       if (isMountedRef.current) {
-        nav(`/edit/${createdPath}`);
+        nav(`/edit/${createdPath}`, { state: { from: 'edit-list' } });
       }
     } catch (err) {
       notifyError(err, t('galleryList.createError'));
@@ -2999,7 +3010,9 @@ export default function GalleryEdit() {
         targetPathFromUrl === oldPath &&
         oldPath !== payload.path
       ) {
-        nav(`/edit/${normalizeAlbumPath(payload.path)}`);
+        nav(`/edit/${normalizeAlbumPath(payload.path)}`, {
+          state: location.state,
+        });
       }
     } catch (err) {
       notifyError(err, t('galleryEdit.saveAlbumError'));
@@ -3725,12 +3738,18 @@ export default function GalleryEdit() {
     loadCards,
   ]);
 
+  const handleMediaDragStart = useCallback(() => {
+    suppressClickUntilRef.current = Number.MAX_SAFE_INTEGER;
+  }, []);
+
   const handleDragEnd = useCallback(
     (event) => {
+      suppressClickUntilRef.current = Date.now() + 250;
       if (
         savingReorder ||
-        selectMode ||
         sortingByDate ||
+        batchBusy ||
+        batchGeoSaving ||
         event?.canceled ||
         !event?.operation?.target
       ) {
@@ -3769,8 +3788,32 @@ export default function GalleryEdit() {
         return moveArrayItem(prev, fromIndex, toIndex);
       });
     },
-    [savingReorder, selectMode, sortingByDate],
+    [batchBusy, batchGeoSaving, savingReorder, sortingByDate],
   );
+
+  const handleKeyboardMediaMove = useCallback((fromIndex, toIndex) => {
+    if (
+      savingReorderRef.current ||
+      sortingByDateRef.current ||
+      batchBusyRef.current ||
+      batchGeoSavingRef.current ||
+      mediaActionBusyKeysRef.current.size > 0
+    ) {
+      return;
+    }
+    setGalleryItems((prev) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= prev.length ||
+        toIndex >= prev.length ||
+        fromIndex === toIndex
+      ) {
+        return prev;
+      }
+      return moveArrayItem(prev, fromIndex, toIndex);
+    });
+  }, []);
 
   const pollReorderStatus = useCallback(
     async (statusKey, folderPath, loadingToastId = null) => {
@@ -4193,231 +4236,6 @@ export default function GalleryEdit() {
     ],
   );
 
-  // Мгновенное перемещение в корзину без диалога подтверждения + Sileo-тост «Отменить»
-  const handleDeleteMediaItem = useCallback(
-    async (item) => {
-      if (
-        !item?.key ||
-        savingReorderRef.current ||
-        sortingByDateRef.current ||
-        batchBusyRef.current ||
-        batchGeoSavingRef.current ||
-        item?.optimisticPending
-      ) {
-        return;
-      }
-
-      if (!acquireMediaActionBusy([item.key])) {
-        return;
-      }
-
-      cancelPendingGalleryLoads();
-
-      const folderSnapshot = activeFolderPathRef.current;
-      const originalIndex = galleryItemsRef.current.findIndex(
-        (entry) => entry.key === item.key,
-      );
-
-      const optimisticDueAt = new Date(
-        Date.now() + 30 * 24 * 60 * 60 * 1000,
-      ).toISOString();
-      const optimisticDeletedItem = {
-        ...item,
-        isPendingDeletion: true,
-        deleteDaysLeft: 30,
-        deleteDueAt: optimisticDueAt,
-        optimisticPending: true,
-      };
-
-      setGalleryItems((prev) => prev.filter((entry) => entry.key !== item.key));
-      setReorderBaseOrder((prev) => prev.filter((k) => k !== item.key));
-      setGalleryPendingDeleteItems((prev) => [
-        optimisticDeletedItem,
-        ...prev.filter((entry) => entry.key !== item.key),
-      ]);
-
-      let busyReleased = false;
-      const releaseBusyOnce = () => {
-        if (busyReleased) return;
-        busyReleased = true;
-        releaseMediaActionBusy([item.key]);
-      };
-
-      try {
-        const res = await csrfFetch(MEDIA_SOFT_DELETE_API, {
-          method: 'POST',
-          body: JSON.stringify({
-            path: folderSnapshot,
-            key: item.key,
-            action: 'delete',
-          }),
-        });
-        const { data } = await parseApiResponse(
-          res,
-          tRef.current('galleryView.trashError'),
-        );
-
-        invalidateGalleryFolderCache(folderSnapshot);
-        void evictOfflinePreviewKey(item.key, extractPreviewEtag(item));
-        const deletedKey = buildSoftDeletedPreviewKey(item.key, {
-          queuedAt: data?.queuedAt,
-          targetKey:
-            data?.targetPreviewKey ||
-            data?.deletedKey ||
-            data?.targetKey ||
-            null,
-        });
-
-        if (
-          isMountedRef.current &&
-          activeFolderPathRef.current === folderSnapshot
-        ) {
-          const parsedDueMs = data?.deleteDueAt
-            ? Date.parse(String(data.deleteDueAt))
-            : Number.NaN;
-          const resolvedDueAt = Number.isFinite(parsedDueMs)
-            ? new Date(parsedDueMs).toISOString()
-            : optimisticDueAt;
-          const resolvedDaysLeft = Number.isFinite(parsedDueMs)
-            ? Math.max(
-                0,
-                Math.ceil((parsedDueMs - Date.now()) / (24 * 60 * 60 * 1000)),
-              )
-            : 30;
-
-          setGalleryPendingDeleteItems((prev) =>
-            prev.map((entry) =>
-              entry.key === item.key
-                ? {
-                    ...entry,
-                    deleteDueAt: resolvedDueAt,
-                    deleteDaysLeft: resolvedDaysLeft,
-                    restoreKey: deletedKey,
-                    optimisticPending: false,
-                  }
-                : entry,
-            ),
-          );
-          scheduleSilentSoftDeleteSync(folderSnapshot);
-        }
-
-        releaseBusyOnce();
-
-        let undoClicked = false;
-        const undoToastId = sileo.action({
-          title: tRef.current('galleryEdit.trashedShortTitle'),
-          description: tRef.current('galleryEdit.trashedOneDescription'),
-          duration: 8000,
-          autopilot: { expand: 0, collapse: 0 },
-          button: {
-            title: tRef.current('common.undo'),
-            onClick: () => {
-              if (undoClicked) return;
-              undoClicked = true;
-              sileo.dismiss(undoToastId);
-              void handleRestoreMediaItem(item, {
-                folderOverride: folderSnapshot,
-                restoreKeyOverride: deletedKey,
-                insertIndex: originalIndex,
-              });
-            },
-          },
-        });
-      } catch (err) {
-        if (
-          isMountedRef.current &&
-          activeFolderPathRef.current === folderSnapshot
-        ) {
-          // Точечный откат только несохранившегося ключа
-          setGalleryPendingDeleteItems((prev) =>
-            prev.filter((entry) => entry.key !== item.key),
-          );
-          setGalleryItems((prev) => {
-            if (prev.some((entry) => entry.key === item.key)) return prev;
-            const next = prev.slice();
-            const insertAt =
-              originalIndex >= 0 && originalIndex <= next.length
-                ? originalIndex
-                : next.length;
-            next.splice(insertAt, 0, item);
-            return reorderDirtyRef.current ? next : sortByMediaKeyOrder(next);
-          });
-          setReorderBaseOrder((prev) =>
-            prev.includes(item.key)
-              ? prev
-              : sortKeysByMediaOrder(prev.concat(item.key)),
-          );
-        }
-        notifyError(err, tRef.current('galleryView.trashError'));
-      } finally {
-        releaseBusyOnce();
-      }
-    },
-    [
-      acquireMediaActionBusy,
-      cancelPendingGalleryLoads,
-      csrfFetch,
-      handleRestoreMediaItem,
-      releaseMediaActionBusy,
-      scheduleSilentSoftDeleteSync,
-    ],
-  );
-
-  // 1-клик «Сделать обложкой»
-  const handleSetCover = useCallback(
-    async (item) => {
-      if (!item?.key || !canUpload || settingCoverKey) {
-        return;
-      }
-      const folderSnapshot = targetPathFromUrl;
-      setSettingCoverKey(item.key);
-
-      try {
-        const res = await csrfFetch(SET_COVER_API, {
-          method: 'POST',
-          body: JSON.stringify({
-            path: folderSnapshot,
-            previewKey: item.key,
-          }),
-        });
-        const { data } = await parseApiResponse(
-          res,
-          t('galleryEdit.coverUpdateAlbumError'),
-        );
-
-        const nextPreviewKey = normalizePreviewKeyFull(
-          data?.previewKey || item.key,
-        );
-        invalidateAllGalleryCaches();
-        if (isMountedRef.current) {
-          setCards((prev) =>
-            prev.map((card) =>
-              card.path === folderSnapshot
-                ? {
-                    ...card,
-                    previewKey: nextPreviewKey,
-                    thumbnailUrl: item.url || card.thumbnailUrl,
-                  }
-                : card,
-            ),
-          );
-        }
-        notify({
-          status: 'success',
-          title: t('galleryEdit.coverToastTitle'),
-          message: t('galleryEdit.coverUpdatedShort'),
-        });
-      } catch (err) {
-        notifyError(err, t('galleryEdit.coverUpdateAlbumError'));
-      } finally {
-        if (isMountedRef.current) {
-          setSettingCoverKey('');
-        }
-      }
-    },
-    [canUpload, csrfFetch, settingCoverKey, t, targetPathFromUrl],
-  );
-
   // 1-клик «По дате съёмки» авто-сортировка
   const handleSortByDate = async () => {
     if (
@@ -4505,16 +4323,7 @@ export default function GalleryEdit() {
     }
   };
 
-  // Режим массового выделения
-  const handleToggleSelectMode = useCallback(() => {
-    setSelectMode((prev) => {
-      if (prev) {
-        setSelectedKeys(new Set());
-      }
-      return !prev;
-    });
-  }, []);
-
+  // Выделение медиафайлов по тапу (всегда доступно без отдельного переключателя режима)
   const handleToggleSelectKey = useCallback((key) => {
     setSelectedKeys((prev) => {
       const next = new Set(prev);
@@ -4539,11 +4348,12 @@ export default function GalleryEdit() {
 
   const handleClearSelection = useCallback(() => {
     setSelectedKeys(new Set());
-    setSelectMode(false);
   }, []);
 
   useEffect(() => {
-    if (!selectMode || batchGeoModalOpen) return undefined;
+    if (selectedKeys.size === 0 || batchGeoModalOpen || collageModalOpen) {
+      return undefined;
+    }
     const onKeyDown = (event) => {
       if (event.key === 'Escape') {
         handleClearSelection();
@@ -4551,38 +4361,22 @@ export default function GalleryEdit() {
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [selectMode, batchGeoModalOpen, handleClearSelection]);
-
-  const handleOpenSingleGeoModal = useCallback((item) => {
-    if (
-      !item?.key ||
-      item?.optimisticPending ||
-      savingReorderRef.current ||
-      sortingByDateRef.current ||
-      batchBusyRef.current ||
-      batchGeoSavingRef.current ||
-      mediaActionBusyKeysRef.current.size > 0
-    ) {
-      return;
-    }
-    const initialPoint = hasTileGpsCoords(item)
-      ? {
-          lat: Number(item.latitude),
-          lon: Number(item.longitude),
-        }
-      : null;
-    setSingleGeoTargetKey(item.key);
-    setBatchGeoPoint(initialPoint);
-    setBatchGeoModalOpen(true);
-  }, []);
+  }, [
+    selectedKeys.size,
+    batchGeoModalOpen,
+    collageModalOpen,
+    handleClearSelection,
+  ]);
 
   const handleOpenBatchGeoModal = useCallback(() => {
     if (selectedKeys.size === 0 || batchBusy || batchGeoSaving) {
       return;
     }
     let initialPoint = null;
+    let singleKey = null;
     if (selectedKeys.size === 1) {
       const onlyKey = Array.from(selectedKeys)[0];
+      singleKey = onlyKey;
       const match = galleryItemsRef.current.find(
         (entry) => entry.key === onlyKey,
       );
@@ -4593,7 +4387,7 @@ export default function GalleryEdit() {
         };
       }
     }
-    setSingleGeoTargetKey(null);
+    setSingleGeoTargetKey(singleKey);
     setBatchGeoPoint(initialPoint);
     setBatchGeoModalOpen(true);
   }, [selectedKeys, batchBusy, batchGeoSaving]);
@@ -4737,9 +4531,6 @@ export default function GalleryEdit() {
             setBatchGeoModalOpen(false);
             setBatchGeoPoint(null);
             setSelectedKeys(new Set());
-            setSelectMode(false);
-          }
-          if (activeFolderPathRef.current === folderSnapshot) {
             setSingleGeoTargetKey(null);
           }
           notify({
@@ -4773,7 +4564,12 @@ export default function GalleryEdit() {
   );
 
   const handleUndoBatchSoftDelete = useCallback(
-    async (folderSnapshot, originalItems, deletedKeys) => {
+    async (
+      folderSnapshot,
+      deletedEntries,
+      deletedKeys,
+      { preserveOrder = false } = {},
+    ) => {
       if (
         savingReorderRef.current ||
         sortingByDateRef.current ||
@@ -4783,6 +4579,20 @@ export default function GalleryEdit() {
       ) {
         return;
       }
+      const normalizedEntries = (
+        Array.isArray(deletedEntries) ? deletedEntries : []
+      )
+        .map((entry) =>
+          entry && typeof entry === 'object' && 'item' in entry
+            ? { item: entry.item, originalIndex: entry.originalIndex }
+            : { item: entry, originalIndex: -1 },
+        )
+        .filter((entry) => Boolean(entry.item?.key));
+      const originalItems = normalizedEntries.map(({ item }) => item);
+      if (originalItems.length === 0) {
+        return;
+      }
+
       const batchSeq = ++batchOpSeqRef.current;
       batchBusyRef.current = true;
       cancelPendingGalleryLoads();
@@ -4798,19 +4608,26 @@ export default function GalleryEdit() {
           .map((k) => extractCanonicalMediaBase(k))
           .filter(Boolean),
       );
-      const preserveCurrentOrder = reorderDirtyRef.current;
+      const preserveCurrentOrder =
+        reorderDirtyRef.current || Boolean(preserveOrder);
 
       if (
         isMountedRef.current &&
         activeFolderPathRef.current === folderSnapshot
       ) {
-        const restored = originalItems.map((it) => ({
-          ...it,
-          isPendingDeletion: false,
-          deleteDaysLeft: null,
-          deleteDueAt: null,
-          optimisticPending: true,
-        }));
+        const restoredEntries = normalizedEntries.map(
+          ({ item, originalIndex }) => ({
+            originalIndex,
+            item: {
+              ...item,
+              isPendingDeletion: false,
+              deleteDaysLeft: null,
+              deleteDueAt: null,
+              optimisticPending: true,
+            },
+          }),
+        );
+        const restored = restoredEntries.map(({ item }) => item);
         setGalleryPendingDeleteItems((prev) =>
           prev.filter(
             (entry) =>
@@ -4823,7 +4640,7 @@ export default function GalleryEdit() {
         setGalleryItems((prev) => {
           const filtered = prev.filter((entry) => !restoreSet.has(entry.key));
           return preserveCurrentOrder
-            ? filtered.concat(restored)
+            ? restoreItemsAtOriginalIndices(filtered, restoredEntries)
             : sortByMediaKeyOrder(filtered.concat(restored));
         });
         setReorderBaseOrder((prev) => {
@@ -5012,11 +4829,18 @@ export default function GalleryEdit() {
     }
 
     const folderSnapshot = targetPathFromUrl;
+    const wasReorderDirty = reorderDirtyRef.current;
     const chosenSet = new Set(selectedKeys);
-    const chosenItems = galleryItems.filter((item) => chosenSet.has(item.key));
-    if (chosenItems.length === 0) {
+    const chosenEntries = galleryItems
+      .map((item, originalIndex) => ({ item, originalIndex }))
+      .filter(({ item }) => chosenSet.has(item.key));
+    if (chosenEntries.length === 0) {
       return;
     }
+    const chosenItems = chosenEntries.map(({ item }) => item);
+    const originalIndexByKey = new Map(
+      chosenEntries.map(({ item, originalIndex }) => [item.key, originalIndex]),
+    );
 
     const batchSeq = ++batchOpSeqRef.current;
     batchBusyRef.current = true;
@@ -5035,7 +4859,6 @@ export default function GalleryEdit() {
 
     setBatchBusy(true);
     setSelectedKeys(new Set());
-    setSelectMode(false);
     setGalleryItems((prev) => prev.filter((item) => !chosenSet.has(item.key)));
     setReorderBaseOrder((prev) => prev.filter((k) => !chosenSet.has(k)));
     setGalleryPendingDeleteItems((prev) => [
@@ -5127,9 +4950,10 @@ export default function GalleryEdit() {
         activeFolderPathRef.current === folderSnapshot
       ) {
         const succeededKeySet = new Set(succeededItems.map((it) => it.key));
-        const failedItems = chosenItems.filter(
-          (it) => !succeededKeySet.has(it.key),
+        const failedEntries = chosenEntries.filter(
+          ({ item }) => !succeededKeySet.has(item.key),
         );
+        const failedItems = failedEntries.map(({ item }) => item);
         const failedKeySet = new Set(failedItems.map((it) => it.key));
 
         setGalleryPendingDeleteItems((prev) =>
@@ -5146,14 +4970,18 @@ export default function GalleryEdit() {
                 : it,
             ),
         );
-        if (failedItems.length > 0) {
+        if (failedEntries.length > 0) {
           setGalleryItems((prev) => {
             const existing = new Set(prev.map((it) => it.key));
-            const restoredFailed = failedItems.filter(
-              (it) => !existing.has(it.key),
+            const restoredFailedEntries = failedEntries.filter(
+              ({ item }) => !existing.has(item.key),
             );
-            const next = prev.concat(restoredFailed);
-            return reorderDirtyRef.current ? next : sortByMediaKeyOrder(next);
+            if (wasReorderDirty || reorderDirtyRef.current) {
+              return restoreItemsAtOriginalIndices(prev, restoredFailedEntries);
+            }
+            return sortByMediaKeyOrder(
+              prev.concat(restoredFailedEntries.map(({ item }) => item)),
+            );
           });
           setReorderBaseOrder((prev) => {
             const existing = new Set(prev);
@@ -5179,12 +5007,20 @@ export default function GalleryEdit() {
         });
       }
 
+      const deletedEntries = succeededItems.map((item) => ({
+        item,
+        originalIndex: originalIndexByKey.get(item.key),
+      }));
+
       let undoClicked = false;
       const undoToastId = sileo.action({
         title: t('galleryEdit.trashedShortTitle'),
-        description: t('galleryEdit.trashedBatchDescription', {
-          count: succeededItems.length,
-        }),
+        description:
+          succeededItems.length === 1
+            ? t('galleryEdit.trashedOneDescription')
+            : t('galleryEdit.trashedBatchDescription', {
+                count: succeededItems.length,
+              }),
         duration: 8500,
         autopilot: { expand: 0, collapse: 0 },
         button: {
@@ -5195,8 +5031,9 @@ export default function GalleryEdit() {
             sileo.dismiss(undoToastId);
             void handleUndoBatchSoftDelete(
               folderSnapshot,
-              succeededItems,
+              deletedEntries,
               succeededDeletedKeys,
+              { preserveOrder: wasReorderDirty },
             );
           },
         },
@@ -5212,11 +5049,15 @@ export default function GalleryEdit() {
         );
         setGalleryItems((prev) => {
           const existing = new Set(prev.map((item) => item.key));
-          const toRestore = chosenItems.filter(
-            (item) => !existing.has(item.key),
+          const toRestoreEntries = chosenEntries.filter(
+            ({ item }) => !existing.has(item.key),
           );
-          const next = prev.concat(toRestore);
-          return reorderDirtyRef.current ? next : sortByMediaKeyOrder(next);
+          if (wasReorderDirty || reorderDirtyRef.current) {
+            return restoreItemsAtOriginalIndices(prev, toRestoreEntries);
+          }
+          return sortByMediaKeyOrder(
+            prev.concat(toRestoreEntries.map(({ item }) => item)),
+          );
         });
         setReorderBaseOrder((prev) => {
           const existing = new Set(prev);
@@ -5603,6 +5444,98 @@ export default function GalleryEdit() {
     t,
   ]);
 
+  const activeMediaItems = useMemo(
+    () =>
+      galleryItems.filter(
+        (item) => item && !item.isPendingDeletion && !item.optimisticPending,
+      ),
+    [galleryItems],
+  );
+
+  const handleOpenCollageModal = useCallback(() => {
+    if (
+      !canUpload ||
+      !activeCard ||
+      !isOnline ||
+      activeMediaItems.length < 1 ||
+      savingReorderRef.current ||
+      sortingByDateRef.current
+    ) {
+      return;
+    }
+    collageOpenedFromSelectRef.current = false;
+    setCollageInitialKeys([]);
+    setCollageModalOpen(true);
+  }, [activeCard, activeMediaItems.length, canUpload, isOnline]);
+
+  const handleOpenBatchCollageModal = useCallback(() => {
+    if (
+      !canUpload ||
+      !activeCard ||
+      !isOnline ||
+      batchBusy ||
+      batchGeoSaving ||
+      selectedKeys.size < 1 ||
+      selectedKeys.size > 10
+    ) {
+      return;
+    }
+    collageOpenedFromSelectRef.current = true;
+    setCollageInitialKeys(Array.from(selectedKeys));
+    setCollageModalOpen(true);
+  }, [
+    activeCard,
+    batchBusy,
+    batchGeoSaving,
+    canUpload,
+    isOnline,
+    selectedKeys,
+  ]);
+
+  const handleCloseCollageModal = useCallback(() => {
+    collageOpenedFromSelectRef.current = false;
+    setCollageModalOpen(false);
+    setCollageInitialKeys([]);
+  }, []);
+
+  const handleCollageSaved = useCallback(
+    ({ previewKey, previewEtag, thumbnailUrl } = {}) => {
+      const normalizedKey = normalizePreviewKeyFull(previewKey);
+      const cardId = activeCard?.id;
+      const folderSnapshot = targetPathFromUrl;
+
+      if (cardId != null) {
+        setCards((prev) =>
+          prev.map((card) =>
+            card.id === cardId
+              ? {
+                  ...card,
+                  ...(normalizedKey ? { previewKey: normalizedKey } : {}),
+                  ...(previewEtag !== undefined ? { previewEtag } : {}),
+                  ...(thumbnailUrl ? { thumbnailUrl } : {}),
+                }
+              : card,
+          ),
+        );
+      }
+
+      invalidateGalleryFolderCache(folderSnapshot);
+
+      if (collageOpenedFromSelectRef.current) {
+        collageOpenedFromSelectRef.current = false;
+        setSelectedKeys(new Set());
+      }
+    },
+    [activeCard?.id, targetPathFromUrl],
+  );
+
+  const selectableItemsCount = useMemo(
+    () => galleryItems.filter((item) => !item.optimisticPending).length,
+    [galleryItems],
+  );
+  const hasSelection = selectedKeys.size > 0;
+  const cameFromEditList = location.state?.from === 'edit-list';
+
   const toolbarBusy =
     galleryLoading ||
     savingReorder ||
@@ -5934,6 +5867,7 @@ export default function GalleryEdit() {
                       onOpenFolder={(folderPath) =>
                         navigateWithGuard(
                           `/edit/${normalizeAlbumPath(folderPath)}`,
+                          { state: { from: 'edit-list' } },
                         )
                       }
                     />
@@ -5963,29 +5897,60 @@ export default function GalleryEdit() {
               <button
                 type="button"
                 className={styles.backBtn}
-                onClick={() => navigateWithGuard('/edit')}
-                aria-label={t('galleryEdit.allAlbums')}
-                title={t('galleryEdit.allAlbums')}
+                onClick={() =>
+                  navigateWithGuard(
+                    cameFromEditList || !canUpload
+                      ? '/edit'
+                      : `/${targetPathFromUrl}`,
+                  )
+                }
+                aria-label={
+                  cameFromEditList || !canUpload
+                    ? t('galleryEdit.allAlbumsBtn')
+                    : t('galleryEdit.backToAlbum')
+                }
+                title={
+                  cameFromEditList || !canUpload
+                    ? t('galleryEdit.allAlbumsBtn')
+                    : t('galleryEdit.backToAlbum')
+                }
               >
                 <ArrowLeft size={15} aria-hidden="true" />
                 <span className={styles.backBtnLabel}>
-                  {t('galleryEdit.allAlbums')}
+                  {cameFromEditList || !canUpload
+                    ? t('galleryEdit.allAlbumsBtn')
+                    : t('galleryEdit.backToAlbum')}
                 </span>
               </button>
             </div>
 
             <div className={styles.folderTopRight}>
-              {canUpload && (
+              {cameFromEditList ? (
+                canUpload && (
+                  <button
+                    type="button"
+                    className={`${styles.secondaryBtn} ${styles.iconCollapseBtn}`}
+                    onClick={() => navigateWithGuard(`/${targetPathFromUrl}`)}
+                    aria-label={t('galleryEdit.openAlbum')}
+                    title={t('galleryEdit.openAlbum')}
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                    <span className={styles.compactBtnLabel}>
+                      {t('galleryEdit.openAlbum')}
+                    </span>
+                  </button>
+                )
+              ) : (
                 <button
                   type="button"
                   className={`${styles.secondaryBtn} ${styles.iconCollapseBtn}`}
-                  onClick={() => navigateWithGuard(`/${targetPathFromUrl}`)}
-                  aria-label={t('galleryEdit.openInGalleryTitle')}
-                  title={t('galleryEdit.openInGalleryTitle')}
+                  onClick={() => navigateWithGuard('/edit')}
+                  aria-label={t('galleryEdit.allAlbumsBtn')}
+                  title={t('galleryEdit.allAlbumsBtn')}
                 >
-                  <ExternalLink size={14} aria-hidden="true" />
+                  <FolderCog size={14} aria-hidden="true" />
                   <span className={styles.compactBtnLabel}>
-                    {t('galleryEdit.openInGalleryTitle')}
+                    {t('galleryEdit.allAlbumsBtn')}
                   </span>
                 </button>
               )}
@@ -5994,24 +5959,59 @@ export default function GalleryEdit() {
           </div>
 
           <div className={styles.folderHeader}>
-            <div>
+            <div className={styles.folderHeaderInfo}>
               <h1>{activeCard?.title || targetPathFromUrl}</h1>
               <p className={styles.helpText}>
                 {t('galleryEdit.trashCardAlbum')}{' '}
                 <strong>{targetPathFromUrl}</strong>
               </p>
             </div>
-            {!activeCard && canUpload && (
+            {canUpload && activeCard ? (
               <button
                 type="button"
-                className={styles.primaryBtn}
-                onClick={handleCreateCardFromPath}
-                disabled={creatingCard}
+                className={`${styles.coverCollageTrigger} ${
+                  !activeCard.thumbnailUrl
+                    ? styles.coverCollageTriggerNoThumb
+                    : ''
+                }`}
+                onClick={handleOpenCollageModal}
+                disabled={
+                  !isOnline ||
+                  activeMediaItems.length < 1 ||
+                  savingReorder ||
+                  sortingByDate
+                }
+                aria-label={t('collage.currentCoverAria')}
+                title={t('collage.openBtn')}
               >
-                {creatingCard
-                  ? t('common.creating')
-                  : t('galleryEdit.createCardFromUrl')}
+                {activeCard.thumbnailUrl && (
+                  <img
+                    src={activeCard.thumbnailUrl}
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    className={styles.coverCollageThumb}
+                  />
+                )}
+                <LayoutGrid size={14} aria-hidden="true" />
+                <span className={styles.coverCollageTriggerLabel}>
+                  {t('collage.openBtn')}
+                </span>
               </button>
+            ) : (
+              !activeCard &&
+              canUpload && (
+                <button
+                  type="button"
+                  className={styles.primaryBtn}
+                  onClick={handleCreateCardFromPath}
+                  disabled={creatingCard}
+                >
+                  {creatingCard
+                    ? t('common.creating')
+                    : t('galleryEdit.createCardFromUrl')}
+                </button>
+              )
             )}
           </div>
 
@@ -6179,66 +6179,151 @@ export default function GalleryEdit() {
           </div>
 
           <div className={styles.reorderSection}>
-            <div className={styles.reorderHead}>
-              <h3>{t('galleryEdit.mediaAndOrderTitle')}</h3>
-              <div className={styles.reorderActions}>
-                <button
-                  type="button"
-                  className={`${styles.secondaryBtn} ${styles.reorderToolBtn} ${styles.selectPhotosBtn} ${selectMode ? styles.secondaryBtnActive : ''}`}
-                  onClick={handleToggleSelectMode}
-                  disabled={toolbarBusy || galleryItems.length === 0}
-                  aria-pressed={selectMode}
-                >
-                  <CheckSquare size={14} aria-hidden="true" />
-                  <span>
-                    {selectMode ? t('common.done') : t('edit.selectPhotosBtn')}
+            <div
+              className={`${styles.mediaStickyBar} ${hasSelection ? styles.mediaStickyBarSelecting : ''}`}
+              role={hasSelection ? 'region' : undefined}
+              aria-label={
+                hasSelection ? t('galleryEdit.batchRegionAria') : undefined
+              }
+            >
+              {hasSelection ? (
+                <div className={styles.batchBarLayout}>
+                  <span className={styles.batchBarCount}>
+                    {t('galleryEdit.selectedCount', {
+                      count: selectedKeys.size,
+                    })}
                   </span>
-                </button>
 
-                <button
-                  type="button"
-                  className={`${styles.secondaryBtn} ${styles.reorderToolBtn}`}
-                  onClick={handleSortByDate}
-                  disabled={toolbarBusy || galleryItems.length < 2}
-                  title={t('galleryEdit.sortByDateTitle')}
-                >
-                  <CalendarArrowUp size={14} aria-hidden="true" />
-                  <span>
-                    {sortingByDate
-                      ? t('galleryEdit.sortingByDate')
-                      : t('galleryEdit.sortByDate')}
-                  </span>
-                </button>
+                  <div className={styles.batchBarUtility}>
+                    {selectedKeys.size < selectableItemsCount && (
+                      <button
+                        type="button"
+                        className={`${styles.batchGhostBtn} ${styles.batchSelectAllBtn}`}
+                        onClick={handleSelectAll}
+                        disabled={batchBusy || batchGeoSaving}
+                      >
+                        {t('galleryEdit.batchSelectAllShort')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`${styles.secondaryBtn} ${styles.batchClearBtn}`}
+                      onClick={handleClearSelection}
+                      disabled={batchBusy || batchGeoSaving}
+                      aria-label={t('galleryEdit.clearSelection')}
+                      title={t('galleryEdit.clearSelection')}
+                    >
+                      <X size={15} aria-hidden="true" />
+                    </button>
+                  </div>
 
-                <button
-                  type="button"
-                  className={`${styles.secondaryBtn} ${styles.iconCollapseBtn} ${styles.reorderRefreshBtn}`}
-                  onClick={() => void loadGalleryItems()}
-                  disabled={toolbarBusy}
-                  aria-label={t('common.refresh')}
-                  title={t('common.refresh')}
-                >
-                  <RefreshCw size={14} aria-hidden="true" />
-                  <span className={styles.compactBtnLabel}>
-                    {t('common.refresh')}
-                  </span>
-                </button>
+                  <div className={styles.batchBarRight}>
+                    <button
+                      type="button"
+                      className={`${styles.secondaryBtn} ${styles.batchActionBtn} ${styles.batchGeoBtn}`}
+                      onClick={handleOpenBatchGeoModal}
+                      disabled={
+                        selectedKeys.size === 0 || batchBusy || batchGeoSaving
+                      }
+                    >
+                      <MapPin size={14} aria-hidden="true" />
+                      <span>{t('edit.batchGeoBtn')}</span>
+                    </button>
+                    {activeCard &&
+                      selectedKeys.size >= 1 &&
+                      selectedKeys.size <= 10 && (
+                        <button
+                          type="button"
+                          className={`${styles.secondaryBtn} ${styles.batchActionBtn} ${styles.batchCollageBtn}`}
+                          onClick={handleOpenBatchCollageModal}
+                          disabled={!isOnline || batchBusy || batchGeoSaving}
+                          title={t('collage.openBtn')}
+                        >
+                          <LayoutGrid size={14} aria-hidden="true" />
+                          <span>{t('collage.batchBtn')}</span>
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      className={`${styles.dangerBtn} ${styles.batchActionBtn} ${styles.batchDeleteBtn}`}
+                      onClick={handleBatchSoftDelete}
+                      disabled={
+                        selectedKeys.size === 0 || batchBusy || batchGeoSaving
+                      }
+                      title={t('galleryEdit.moveToTrash')}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      <span>{t('galleryEdit.batchToTrash')}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className={styles.reorderHead}>
+                  <div className={styles.reorderHeadMeta}>
+                    <div className={styles.reorderTitleRow}>
+                      <h3>{t('galleryEdit.mediaAndOrderTitle')}</h3>
+                      {galleryItems.length > 0 && (
+                        <span className={styles.mediaCountPill}>
+                          {formatNumber(galleryItems.length, lang)}
+                        </span>
+                      )}
+                    </div>
+                    {galleryItems.length > 0 && (
+                      <p className={styles.mediaInteractionHint}>
+                        {t('galleryEdit.mediaInteractionHint')}
+                      </p>
+                    )}
+                  </div>
 
-                {(reorderDirty || savingReorder) && (
-                  <button
-                    type="button"
-                    className={`${styles.primaryBtn} ${styles.reorderSaveBtn} ${reorderDirty ? styles.reorderSaveBtnDirty : ''}`}
-                    onClick={handleSaveReorder}
-                    disabled={
-                      toolbarBusy || galleryItems.length === 0 || !reorderDirty
-                    }
-                  >
-                    {savingReorder
-                      ? t('common.saving')
-                      : t('galleryEdit.saveOrder')}
-                  </button>
-                )}
-              </div>
+                  <div className={styles.reorderActions}>
+                    <button
+                      type="button"
+                      className={`${styles.secondaryBtn} ${styles.reorderToolBtn}`}
+                      onClick={handleSortByDate}
+                      disabled={toolbarBusy || galleryItems.length < 2}
+                      title={t('galleryEdit.sortByDateTitle')}
+                    >
+                      <CalendarArrowUp size={14} aria-hidden="true" />
+                      <span>
+                        {sortingByDate
+                          ? t('galleryEdit.sortingByDate')
+                          : t('galleryEdit.sortByDate')}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`${styles.secondaryBtn} ${styles.iconCollapseBtn} ${styles.reorderRefreshBtn}`}
+                      onClick={() => void loadGalleryItems()}
+                      disabled={toolbarBusy}
+                      aria-label={t('common.refresh')}
+                      title={t('common.refresh')}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      <span className={styles.compactBtnLabel}>
+                        {t('common.refresh')}
+                      </span>
+                    </button>
+
+                    {(reorderDirty || savingReorder) && (
+                      <button
+                        type="button"
+                        className={`${styles.primaryBtn} ${styles.reorderSaveBtn} ${reorderDirty ? styles.reorderSaveBtnDirty : ''}`}
+                        onClick={handleSaveReorder}
+                        disabled={
+                          toolbarBusy ||
+                          galleryItems.length === 0 ||
+                          !reorderDirty
+                        }
+                      >
+                        {savingReorder
+                          ? t('common.saving')
+                          : t('galleryEdit.saveOrder')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {isAdmin && canUpload && (
@@ -6303,74 +6388,7 @@ export default function GalleryEdit() {
               </div>
             )}
 
-            {selectMode && (
-              <div
-                className={styles.batchBar}
-                role="region"
-                aria-label={t('galleryEdit.batchRegionAria')}
-              >
-                <div className={styles.batchBarLeft}>
-                  <span className={styles.batchCount}>
-                    {t('galleryEdit.selectedCount', {
-                      count: selectedKeys.size,
-                    })}
-                  </span>
-                  {selectedKeys.size < galleryItems.length && (
-                    <button
-                      type="button"
-                      className={styles.batchGhostBtn}
-                      onClick={handleSelectAll}
-                      disabled={batchBusy || batchGeoSaving}
-                    >
-                      {t('galleryEdit.selectAll', {
-                        count: galleryItems.length,
-                      })}
-                    </button>
-                  )}
-                </div>
-
-                <div className={styles.batchBarRight}>
-                  <button
-                    type="button"
-                    className={`${styles.secondaryBtn} ${styles.batchGeoBtn}`}
-                    onClick={handleOpenBatchGeoModal}
-                    disabled={
-                      selectedKeys.size === 0 || batchBusy || batchGeoSaving
-                    }
-                  >
-                    <MapPin size={14} aria-hidden="true" />
-                    <span>{t('edit.batchGeoBtn')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${styles.dangerBtn} ${styles.batchDeleteBtn}`}
-                    onClick={handleBatchSoftDelete}
-                    disabled={
-                      selectedKeys.size === 0 || batchBusy || batchGeoSaving
-                    }
-                    title={t('galleryEdit.moveToTrash')}
-                  >
-                    <Trash2 size={14} aria-hidden="true" />
-                    <span>{t('common.delete')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${styles.secondaryBtn} ${styles.iconCollapseBtn} ${styles.batchClearBtn}`}
-                    onClick={handleClearSelection}
-                    disabled={batchBusy || batchGeoSaving}
-                    aria-label={t('common.cancel')}
-                    title={t('galleryEdit.clearSelection')}
-                  >
-                    <X size={14} aria-hidden="true" />
-                    <span className={styles.compactBtnLabel}>
-                      {t('common.cancel')}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {reorderDirty && !savingReorder && !selectMode && (
+            {reorderDirty && !savingReorder && !hasSelection && (
               <p className={styles.reorderHint}>
                 {t('galleryEdit.unsavedOrderHint')}
               </p>
@@ -6381,7 +6399,12 @@ export default function GalleryEdit() {
                 {t('galleryEdit.loadingFiles')}
               </div>
             ) : (
-              <DragDropProvider onDragEnd={handleDragEnd}>
+              <DragDropProvider
+                plugins={MEDIA_GRID_PLUGINS}
+                sensors={MEDIA_GRID_SENSORS}
+                onDragStart={handleMediaDragStart}
+                onDragEnd={handleDragEnd}
+              >
                 {galleryItems.length === 0 ? (
                   <div className={styles.reorderEmpty}>
                     {galleryPendingDeleteItems.length > 0
@@ -6390,46 +6413,26 @@ export default function GalleryEdit() {
                   </div>
                 ) : (
                   <div className={styles.reorderGrid}>
-                    {galleryItems.map((item, index) =>
-                      selectMode ? (
-                        <SelectablePreviewCard
-                          key={item.key}
-                          item={item}
-                          index={index}
-                          selected={selectedKeys.has(item.key)}
-                          disabled={
-                            savingReorder ||
-                            sortingByDate ||
-                            batchBusy ||
-                            batchGeoSaving ||
-                            mediaActionBusyKeys.size > 0
-                          }
-                          onToggleSelect={handleToggleSelectKey}
-                        />
-                      ) : (
-                        <SortablePreviewCard
-                          key={item.key}
-                          item={item}
-                          index={index}
-                          group="gallery-edit-order"
-                          isCover={
-                            Boolean(activeCoverKey) &&
-                            normalizePreviewKeyFull(item.key) === activeCoverKey
-                          }
-                          coverBusy={settingCoverKey === item.key}
-                          disabled={
-                            savingReorder ||
-                            sortingByDate ||
-                            batchBusy ||
-                            batchGeoSaving
-                          }
-                          actionBusy={mediaActionBusyKeys.has(item.key)}
-                          onSetCover={handleSetCover}
-                          onDelete={handleDeleteMediaItem}
-                          onOpenSingleGeo={handleOpenSingleGeoModal}
-                        />
-                      ),
-                    )}
+                    {galleryItems.map((item, index) => (
+                      <EditableMediaTile
+                        key={item.key}
+                        item={item}
+                        index={index}
+                        totalCount={galleryItems.length}
+                        group="gallery-edit-order"
+                        selected={selectedKeys.has(item.key)}
+                        disabled={
+                          savingReorder ||
+                          sortingByDate ||
+                          batchBusy ||
+                          batchGeoSaving ||
+                          mediaActionBusyKeys.size > 0
+                        }
+                        suppressClickUntilRef={suppressClickUntilRef}
+                        onToggleSelect={handleToggleSelectKey}
+                        onKeyboardMove={handleKeyboardMediaMove}
+                      />
+                    ))}
                   </div>
                 )}
 
@@ -6601,6 +6604,21 @@ export default function GalleryEdit() {
           </div>,
           document.body,
         )}
+
+      {collageModalOpen && (
+        <Suspense fallback={null}>
+          <LazyCoverCollageModal
+            open={collageModalOpen}
+            onClose={handleCloseCollageModal}
+            folderPath={targetPathFromUrl}
+            albumTitle={activeCard?.title || targetPathFromUrl}
+            items={activeMediaItems}
+            initialSelectedKeys={collageInitialKeys}
+            currentCoverKey={activeCoverKey}
+            onSaved={handleCollageSaved}
+          />
+        </Suspense>
+      )}
     </main>
   );
 }

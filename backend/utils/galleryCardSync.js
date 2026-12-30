@@ -11,13 +11,16 @@ import {
     touchCardLastUploadAt,
 } from './cardsStore.js';
 import { clearMediaIndex, clearPreviewCache } from './s3Cache.js';
+import { deleteFromS3, headObjectMeta } from './s3Client.js';
 import {
     parseNumericIndexFromBase,
     parseSoftDeleteBase,
 } from './deletionMarker.js';
 
 const PREVIEW_ROOT = 'preview/';
+const COVERS_ROOT = 'covers/';
 const IMAGE_FILE_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
+const CUSTOM_COVER_FILE_RE = /^[A-Za-z0-9_-]+\.webp$/;
 
 function isImageKey(key, prefixNoSlash, prefixWithSlash) {
     if (!key) {
@@ -41,9 +44,58 @@ export function normalizePreviewInput(rawPreviewKey) {
     if (!normalized) {
         return null;
     }
-    return normalized.startsWith(PREVIEW_ROOT)
-        ? normalized
-        : `${PREVIEW_ROOT}${normalized}`;
+    if (
+        normalized.startsWith(PREVIEW_ROOT) ||
+        normalized.startsWith(COVERS_ROOT)
+    ) {
+        return normalized;
+    }
+    return `${PREVIEW_ROOT}${normalized}`;
+}
+
+export function isCustomCoverKeyForFolder(rawKey, folderPath) {
+    const normalized = normalizePreviewInput(rawKey);
+    const parsedFolder = parseCardPath(folderPath);
+    if (!normalized || !parsedFolder) {
+        return false;
+    }
+    const prefix = `${COVERS_ROOT}${parsedFolder.path}/`;
+    if (!normalized.startsWith(prefix)) {
+        return false;
+    }
+    const relative = normalized.slice(prefix.length);
+    return CUSTOM_COVER_FILE_RE.test(relative);
+}
+
+function inferFolderPathFromStats(stats) {
+    if (stats?.folderPath) {
+        return parseCardPath(stats.folderPath)?.path || null;
+    }
+    const candidate =
+        stats?.firstImageKey ||
+        (stats?.activeKeyToEtag instanceof Map
+            ? stats.activeKeyToEtag.keys().next().value
+            : null);
+    if (typeof candidate !== 'string' || !candidate.startsWith(PREVIEW_ROOT)) {
+        return null;
+    }
+    const rest = candidate.slice(PREVIEW_ROOT.length);
+    const parts = rest.split('/').filter(Boolean);
+    if (parts.length < 3) {
+        return null;
+    }
+    return parseCardPath(`${parts[0]}/${parts[1]}`)?.path || null;
+}
+
+function isS3NotFoundError(err) {
+    if (!err) {
+        return false;
+    }
+    const code = String(err.Code || err.code || err.name || '');
+    const status = Number(
+        err.$metadata?.httpStatusCode ?? err.statusCode ?? err.status,
+    );
+    return code === 'NoSuchKey' || code === 'NotFound' || status === 404;
 }
 
 /** Число видимых (не удалённых) медиа, число видео, первый по номеру ключ и карта активных ETag. */
@@ -87,6 +139,7 @@ export function computeCardStats(folderPath, previewItems) {
     }
 
     return {
+        folderPath,
         imageCount,
         videoCount,
         firstImageKey,
@@ -97,6 +150,8 @@ export function computeCardStats(folderPath, previewItems) {
 
 /**
  * Подбирает валидную обложку карточки по актуальному списку активных preview.
+ * Пользовательский коллаж `covers/<folder>/<name>.webp` сохраняется, пока в альбоме
+ * есть хотя бы один активный файл (imageCount > 0).
  * Если текущая обложка удалена или переименована при reorder, переходит на
  * preferredPreviewKey или первый активный файл папки (либо null, если папка пуста).
  */
@@ -104,6 +159,7 @@ export function resolveActiveCardPreview(
     currentPreviewKey,
     preferredPreviewKey,
     stats,
+    options = {},
 ) {
     const activeMap =
         stats?.activeKeyToEtag instanceof Map
@@ -111,6 +167,24 @@ export function resolveActiveCardPreview(
             : new Map();
     const currentKey = normalizePreviewInput(currentPreviewKey);
     const preferred = normalizePreviewInput(preferredPreviewKey);
+    const imageCount = Number.isFinite(Number(stats?.imageCount))
+        ? Number(stats.imageCount)
+        : activeMap.size;
+    const resolvedFolderPath =
+        parseCardPath(options?.folderPath)?.path ||
+        inferFolderPathFromStats(stats);
+
+    if (
+        imageCount > 0 &&
+        currentKey &&
+        resolvedFolderPath &&
+        isCustomCoverKeyForFolder(currentKey, resolvedFolderPath)
+    ) {
+        return {
+            previewKey: currentKey,
+            previewEtag: normalizeEtag(options?.currentPreviewEtag) || null,
+        };
+    }
 
     if (currentKey && activeMap.has(currentKey)) {
         return {
@@ -118,6 +192,19 @@ export function resolveActiveCardPreview(
             previewEtag: activeMap.get(currentKey) || null,
         };
     }
+
+    if (
+        imageCount > 0 &&
+        preferred &&
+        resolvedFolderPath &&
+        isCustomCoverKeyForFolder(preferred, resolvedFolderPath)
+    ) {
+        return {
+            previewKey: preferred,
+            previewEtag: normalizeEtag(options?.preferredPreviewEtag) || null,
+        };
+    }
+
     if (preferred && activeMap.has(preferred)) {
         return {
             previewKey: preferred,
@@ -202,6 +289,9 @@ export async function syncCardByPath(
     const updatePreview = deps.updateCardPreviewKey || updateCardPreviewKey;
     const touchLastUpload = deps.touchCardLastUploadAt || touchCardLastUploadAt;
     const syncFields = deps.syncCardFields || syncCardFields;
+    const headObject = deps.headObjectMeta || headObjectMeta;
+    const deleteKey = deps.deleteFromS3 || deleteFromS3;
+    const forceRefresh = Boolean(options?.forceRefresh);
 
     let card = await loadCard(parsedPath.path);
     if (!card) {
@@ -224,12 +314,46 @@ export async function syncCardByPath(
         stats.imageCount !== current.imageCount ||
         stats.videoCount !== current.videoCount;
 
-    const { previewKey: nextPreviewKey, previewEtag: nextPreviewEtag } =
+    let { previewKey: nextPreviewKey, previewEtag: nextPreviewEtag } =
         resolveActiveCardPreview(
             current.previewKey,
             preferredPreviewKey,
             stats,
+            {
+                folderPath: current.path,
+                currentPreviewEtag: current.previewEtag,
+            },
         );
+
+    if (
+        forceRefresh &&
+        nextPreviewKey &&
+        isCustomCoverKeyForFolder(nextPreviewKey, current.path)
+    ) {
+        try {
+            const meta = await headObject(nextPreviewKey, {
+                silentNotFound: true,
+            });
+            if (meta && meta.exists === false) {
+                const fallback = resolveActiveCardPreview(null, null, stats, {
+                    folderPath: current.path,
+                });
+                nextPreviewKey = fallback.previewKey;
+                nextPreviewEtag = fallback.previewEtag;
+            } else if (meta && normalizeEtag(meta.etag)) {
+                nextPreviewEtag = normalizeEtag(meta.etag);
+            }
+        } catch (headErr) {
+            if (isS3NotFoundError(headErr)) {
+                const fallback = resolveActiveCardPreview(null, null, stats, {
+                    folderPath: current.path,
+                });
+                nextPreviewKey = fallback.previewKey;
+                nextPreviewEtag = fallback.previewEtag;
+            }
+            // При временной ошибке S3 (5xx/сеть) не сбрасываем кастомный коллаж.
+        }
+    }
 
     const currentNormalizedKey = normalizePreviewInput(current.previewKey);
     const currentNormalizedEtag = normalizeEtag(current.previewEtag);
@@ -237,6 +361,24 @@ export async function syncCardByPath(
         nextPreviewKey !== currentNormalizedKey ||
         nextPreviewEtag !== currentNormalizedEtag;
     const wantTouchLastUpload = Boolean(options?.touchLastUpload);
+    const orphanedCustomCoverKey =
+        stats.imageCount === 0 &&
+        !nextPreviewKey &&
+        currentNormalizedKey &&
+        isCustomCoverKeyForFolder(currentNormalizedKey, current.path)
+            ? currentNormalizedKey
+            : null;
+
+    const cleanupOrphanedCustomCover = () => {
+        if (!orphanedCustomCoverKey || typeof deleteKey !== 'function') {
+            return;
+        }
+        try {
+            Promise.resolve(deleteKey(orphanedCustomCoverKey)).catch(() => {});
+        } catch {
+            // best-effort S3 cleanup must never fail syncCardByPath
+        }
+    };
 
     if (!hasCustomPerStepUpdates) {
         if (countsChanged || previewChanged || wantTouchLastUpload) {
@@ -262,6 +404,7 @@ export async function syncCardByPath(
                     previewEtag: nextPreviewEtag,
                 };
             }
+            cleanupOrphanedCustomCover();
         }
         return current;
     }
@@ -292,6 +435,7 @@ export async function syncCardByPath(
                 previewEtag: nextPreviewEtag,
             };
         }
+        cleanupOrphanedCustomCover();
     }
 
     if (wantTouchLastUpload) {

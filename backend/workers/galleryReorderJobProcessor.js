@@ -349,6 +349,9 @@ export function resolveRemappedPreviewKey(
     folderPath,
     moves,
 ) {
+    if (sanitizeKey(currentPreviewKey).startsWith('covers/')) {
+        return null;
+    }
     const normalizedCurrent = normalizePreviewKeyForMatch(currentPreviewKey);
     if (!normalizedCurrent || !Array.isArray(moves) || moves.length === 0) {
         return null;

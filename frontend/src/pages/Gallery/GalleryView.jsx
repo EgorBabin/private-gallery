@@ -83,7 +83,6 @@ function preloadLightbox() {
 
 const API = '/api/gallery';
 const MAP_API = '/api/gallery/map';
-const SET_COVER_API = '/api/gallery/set-cover';
 const SOFT_DELETE_API = '/api/gallery/media-soft-delete';
 const UNDO_RESTORE_RETRY_DELAYS_MS = [400, 800, 1400, 2200];
 const PAGE_SIZE = 120;
@@ -2000,33 +1999,6 @@ export default function GalleryView() {
     handleOpenAlbumUpload,
   ]);
 
-  const handleSetCover = useCallback(
-    async (keyOrItem) => {
-      const previewKey =
-        typeof keyOrItem === 'string' ? keyOrItem : keyOrItem?.key;
-      if (!previewKey) return;
-      try {
-        const res = await csrfFetch(SET_COVER_API, {
-          method: 'POST',
-          body: JSON.stringify({
-            path: prefixKey,
-            previewKey,
-          }),
-        });
-        await parseApiResponse(res, t('galleryView.coverUpdateError'));
-        invalidateGalleryFolderCache(prefixKey);
-        notify({
-          status: 'success',
-          title: t('galleryView.coverUpdatedTitle'),
-          message: t('galleryView.coverUpdatedMessage'),
-        });
-      } catch (err) {
-        notifyError(err, t('galleryView.coverUpdateError'));
-      }
-    },
-    [csrfFetch, prefixKey, t],
-  );
-
   const sendRestoreWithRetry = useCallback(
     async (folderPath, deletedKey) => {
       let lastErr = null;
@@ -3049,7 +3021,6 @@ export default function GalleryView() {
             albumTitle={displayTitle}
             albumMap={albumMap}
             mapConfig={mapConfig}
-            onSetCover={handleSetCover}
             onSoftDelete={handleQuickSoftDelete}
             onOpenShareItem={handleOpenShareItem}
             onUpdateItemLocation={handleUpdateItemLocation}

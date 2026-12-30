@@ -28,7 +28,7 @@ const SHARE_TARGET_MAX_FILES = 150;
 const SHARE_TARGET_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const SHARE_TARGET_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024;
 
-const PREVIEW_KEY_RE = /^preview\/\d{1,4}\/[A-Za-z]+\/[^/?#\\]+$/;
+const PREVIEW_KEY_RE = /^(?:preview|covers)\/\d{1,4}\/[A-Za-z]+\/[^/?#\\]+$/;
 const ETAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const VALID_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;

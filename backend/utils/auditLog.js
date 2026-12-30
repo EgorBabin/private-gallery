@@ -26,7 +26,7 @@ export const AUDIT_CATEGORIES = [
 
 const AUTH_PATH_RE = /^\/api\/(?:google|telegram|yandex|logout)(?:\/|$)/;
 const ADMIN_PATH_RE =
-    /^\/api\/(?:users|admin|mobile|gallery\/(?:upload|upload-tokens|reorder|media-soft-delete|batch-soft-delete|set-cover|sort-by-date|shares|check-duplicates|server-health|cards-admin|reconcile|pending-deletions))(?:\/|$)/;
+    /^\/api\/(?:users|admin|mobile|gallery\/(?:upload|upload-tokens|reorder|media-soft-delete|batch-soft-delete|set-cover|cover-collage|sort-by-date|shares|check-duplicates|server-health|cards-admin|reconcile|pending-deletions))(?:\/|$)/;
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 

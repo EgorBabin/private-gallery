@@ -441,16 +441,33 @@ describe('Fix 3 [#517 #5, #6, #7, #17, #18] — GalleryEdit race guards, Set mut
     );
   });
 
-  it('aborts silent GET /previews & clears timers in all 5 media mutation handlers and protects galleryPendingDeleteItems when reorderDirty', () => {
+  it('aborts silent GET /previews & clears timers in all 4 unified media mutation handlers and protects galleryPendingDeleteItems when reorderDirty', () => {
     assert.match(
       src,
       /const cancelPendingGalleryLoads = useCallback\(\(\) => \{\s*galleryLoadAbortRef\.current\?\.abort\(\);\s*galleryLoadAbortRef\.current = null;\s*galleryLoadSeqRef\.current \+= 1;\s*clearSoftDeleteRefreshTimers\(\);\s*\}/,
     );
-    // All 5 mutation handlers call cancelPendingGalleryLoads()
+    // All 4 unified media mutation handlers (handleRestoreMediaItem, handleSubmitBatchGeo x2,
+    // handleUndoBatchSoftDelete, handleBatchSoftDelete) call cancelPendingGalleryLoads()
     const calls = src.match(/cancelPendingGalleryLoads\(\);/g) || [];
     assert.ok(
-      calls.length >= 6,
-      `Expected >= 6 cancelPendingGalleryLoads() calls across the 5 mutation handlers, found ${calls.length}`,
+      calls.length >= 5,
+      `Expected >= 5 cancelPendingGalleryLoads() calls across the 4 media mutation handlers, found ${calls.length}`,
+    );
+    assert.match(
+      src,
+      /const handleRestoreMediaItem = useCallback\([\s\S]*?cancelPendingGalleryLoads\(\);/,
+    );
+    assert.match(
+      src,
+      /const handleSubmitBatchGeo = useCallback\([\s\S]*?cancelPendingGalleryLoads\(\);[\s\S]*?cancelPendingGalleryLoads\(\);/,
+    );
+    assert.match(
+      src,
+      /const handleUndoBatchSoftDelete = useCallback\([\s\S]*?cancelPendingGalleryLoads\(\);/,
+    );
+    assert.match(
+      src,
+      /const handleBatchSoftDelete = async \(\) => \{[\s\S]*?cancelPendingGalleryLoads\(\);/,
     );
 
     // Silent loadGalleryItems never overwrites galleryPendingDeleteItems while reorderDirtyRef is true
@@ -493,7 +510,7 @@ describe('Fix 3 [#517 #5, #6, #7, #17, #18] — GalleryEdit race guards, Set mut
     // handleSubmitBatchGeo guards modal-close & selection reset with activeFolderPathRef.current === folderSnapshot
     assert.match(
       src,
-      /if \(activeFolderPathRef\.current === folderSnapshot\) \{\s*setBatchGeoModalOpen\(false\);\s*setBatchGeoPoint\(null\);\s*setSelectedKeys\(new Set\(\)\);\s*setSelectMode\(false\);\s*\}/,
+      /if \(activeFolderPathRef\.current === folderSnapshot\) \{\s*setBatchGeoModalOpen\(false\);\s*setBatchGeoPoint\(null\);\s*setSelectedKeys\(new Set\(\)\);\s*setSingleGeoTargetKey\(null\);\s*\}/,
     );
 
     // Folder switch resets savingReorder, sortingByDate, batchBusy, savingAlbumMap
@@ -502,10 +519,10 @@ describe('Fix 3 [#517 #5, #6, #7, #17, #18] — GalleryEdit race guards, Set mut
       /setSavingReorder\(false\);\s*setSortingByDate\(false\);\s*setBatchBusy\(false\);[\s\S]*?setBatchGeoSaving\(false\);[\s\S]*?setSavingAlbumMap\(false\);[\s\S]*?\}, \[targetPathFromUrl,/,
     );
 
-    // handleCreateCard checks isMountedRef.current before nav()
+    // handleCreateCard checks isMountedRef.current before nav() and tags edit-list origin state
     assert.match(
       src,
-      /await loadCards\(\);\s*if \(isMountedRef\.current\) \{\s*nav\(`\/edit\/\$\{createdPath\}`\);\s*\}/,
+      /await loadCards\(\);\s*if \(isMountedRef\.current\) \{\s*nav\(`\/edit\/\$\{createdPath\}`,\s*\{\s*state:\s*\{\s*from:\s*'edit-list'\s*\}\s*\}\);\s*\}/,
     );
   });
 });

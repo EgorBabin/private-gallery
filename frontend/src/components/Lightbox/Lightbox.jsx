@@ -24,7 +24,6 @@ import {
   MoreHorizontal,
   PenLine,
   Share2,
-  Star,
   Trash2,
   WifiOff,
   X,
@@ -1778,7 +1777,6 @@ export default function Lightbox({
   albumTitle = '',
   albumMap = null,
   mapConfig = null,
-  onSetCover,
   onSoftDelete,
   onOpenShareItem,
   onUpdateItemLocation,
@@ -3531,7 +3529,7 @@ export default function Lightbox({
   );
 
   const showEditActions = Boolean(
-    canEdit && !isShareMode && (onSetCover || onSoftDelete) && currentItem,
+    canEdit && !isShareMode && onSoftDelete && currentItem,
   );
 
   const handleToggleHd = useCallback(() => {
@@ -3864,13 +3862,6 @@ export default function Lightbox({
     setMenuOpen(false);
     triggerSameOriginDownload(downloadHref);
   }, [downloadHref]);
-
-  const handleActionSetCover = useCallback(() => {
-    if (!currentItem?.key) return;
-    setMenuOpen(false);
-    menuTriggerRef.current?.focus();
-    onSetCover?.(currentItem.key);
-  }, [currentItem, onSetCover]);
 
   const handleActionSoftDelete = useCallback(() => {
     if (!currentItem) return;
@@ -4367,20 +4358,6 @@ export default function Lightbox({
                       className={styles.actionMenuDivider}
                       role="separator"
                     />
-                    {onSetCover && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        tabIndex={-1}
-                        className={styles.actionMenuItem}
-                        onClick={handleActionSetCover}
-                      >
-                        <Star size={16} aria-hidden="true" />
-                        <span className={styles.actionMenuItemLabel}>
-                          {t('lightbox.setCover')}
-                        </span>
-                      </button>
-                    )}
                     {onSoftDelete && (
                       <button
                         type="button"

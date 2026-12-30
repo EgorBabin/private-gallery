@@ -10,6 +10,7 @@ import { Transform } from 'stream';
 import pool from '../db.js';
 import { ensureSchema } from '../utils/schema.js';
 import {
+    DERIVED_CACHE_CONTROL,
     uploadToS3,
     uploadFileToS3,
     uploadFileToS3Multipart,
@@ -49,7 +50,17 @@ import {
     normalizePreviewInput,
     computeCardStats,
     resolveActiveCardPreview,
+    isCustomCoverKeyForFolder,
 } from '../utils/galleryCardSync.js';
+import {
+    COLLAGE_BG_HEX,
+    COLLAGE_GAP_PX,
+    COLLAGE_LAYOUTS,
+    COLLAGE_MAX_ITEMS,
+    COLLAGE_MIN_ITEMS,
+    COLLAGE_RADIUS_PX,
+} from '../utils/collageLayout.js';
+import { generateCoverCollageBuffer } from '../utils/collageGenerator.js';
 import {
     getFolderPreviews,
     refreshFolderPreviews,
@@ -285,6 +296,11 @@ const ACTIVE_FOLDER_CONFLICT_JOB_TYPES = [
     'video-upload',
 ];
 const KEY_MUTATING_JOB_TYPES = ['gallery-reorder', 'gallery-reconcile'];
+const COVER_COLLAGE_CONFLICT_JOB_TYPES = [
+    'gallery-reorder',
+    'gallery-reconcile',
+    'gallery-soft-delete',
+];
 
 function buildResultErrorPayload(result) {
     const payload = { ...(result?.payload || {}) };
@@ -506,6 +522,28 @@ uploadRateLimiter.stop = () => {
     uploadPerIpCapRateLimiter.stop();
 };
 
+const COVER_COLLAGE_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const COVER_COLLAGE_RATE_LIMIT_MAX = 15;
+const COLLAGE_PREVIEW_FETCH_CONCURRENCY = 2;
+const COLLAGE_PREVIEW_MAX_BYTES = 512 * 1024; // 512 KiB per preview WebP
+const COLLAGE_FETCH_TIMEOUT_MS = 15_000;
+
+export function buildCoverCollageRateLimitKey(req) {
+    const uid = req?.session?.user?.id ?? req?.session?.userId ?? req?.user?.id;
+    if (uid !== undefined && uid !== null && String(uid).trim() !== '') {
+        return `cover-collage:user:${String(uid).trim()}`;
+    }
+    return `cover-collage:ip:${normalizeRateLimitKey(
+        req?.ip || req?.socket?.remoteAddress || 'unknown',
+    )}`;
+}
+
+const coverCollageRateLimiter = rateLimit({
+    windowMs: COVER_COLLAGE_RATE_LIMIT_WINDOW_MS,
+    max: COVER_COLLAGE_RATE_LIMIT_MAX,
+    keyGenerator: buildCoverCollageRateLimitKey,
+});
+
 const rawMaxConcurrentVideoUploads = Number(
     process.env.MAX_CONCURRENT_VIDEO_UPLOADS || 2,
 );
@@ -592,6 +630,43 @@ const photoGpsStripSemaphore = createAsyncSemaphore(
     MAX_CONCURRENT_PHOTO_GPS_STRIPS,
 );
 const coverSharpSemaphore = createAsyncSemaphore(1);
+const folderCollageLocks = new Map();
+
+function withFolderCollageLock(folderPath, fn) {
+    const lockKey = String(folderPath || '').toLowerCase();
+    const prev = folderCollageLocks.get(lockKey) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => fn());
+    const tail = run.catch(() => {});
+    folderCollageLocks.set(lockKey, tail);
+    tail.finally(() => {
+        if (folderCollageLocks.get(lockKey) === tail) {
+            folderCollageLocks.delete(lockKey);
+        }
+    });
+    return run;
+}
+
+function normalizeFolderPath(rawPath) {
+    return parseCardPath(rawPath)?.path || null;
+}
+
+function throwIfCoverCollageAborted(signal) {
+    if (signal?.aborted) {
+        const abortErr = new Error('Cover collage request aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+}
+
+function isFolderBusy(busyFolders, folderPath) {
+    if (!busyFolders || typeof busyFolders.has !== 'function') {
+        return false;
+    }
+    return (
+        busyFolders.has(folderPath) ||
+        busyFolders.has(String(folderPath).toLowerCase())
+    );
+}
 
 class VideoConcurrencyLimitError extends Error {
     constructor(message) {
@@ -1387,6 +1462,7 @@ sharp.concurrency(1);
 sharp.cache(false);
 
 const PREVIEW_ROOT = 'preview/';
+const COVERS_ROOT = 'covers/';
 const ORIGINAL_ROOT = 'original_photo/';
 const ORIGINAL_VIDEO_ROOT = 'original_video/';
 const SCREEN_DIRS = ['screen-1280', 'screen-1920', 'screen-2560'];
@@ -1401,7 +1477,7 @@ const REORDER_STATUS_KEY_RE =
 const RECONCILE_STATUS_KEY_RE =
     /^processing\/reconcile\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.json$/;
 const CARD_PREVIEW_KEY_RE =
-    /^preview\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.(?:webp|jpe?g|png|avif|gif)$/i;
+    /^(?:preview\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.(?:webp|jpe?g|png|avif|gif)|covers\/\d{1,4}\/[A-Za-z]+\/[A-Za-z0-9_-]+\.webp)$/i;
 const MAX_UPLOAD_STATUS_BATCH = 20;
 const CARDS_S3_CONCURRENCY = 4;
 const REORDER_S3_CONCURRENCY = 8;
@@ -2168,9 +2244,13 @@ export function isValidAlbumPreviewKeyForFolder(previewKey, folderPath) {
         return true;
     }
     const clean = String(previewKey).trim();
+    if (!clean || !isValidCardPreviewKey(clean)) {
+        return false;
+    }
+    if (clean.startsWith(`${COVERS_ROOT}${folderPath}/`)) {
+        return isCustomCoverKeyForFolder(clean, folderPath);
+    }
     if (
-        !clean ||
-        !isValidCardPreviewKey(clean) ||
         !clean.startsWith(`${PREVIEW_ROOT}${folderPath}/`) ||
         !parsePreviewBaseFromKey(clean, folderPath) ||
         isSoftDeletedPreviewKey(clean, folderPath)
@@ -2199,7 +2279,9 @@ router.get('/cards-admin', async (req, res) => {
                 const geoCount = Number(geoCounts.get(card.path)) || 0;
                 if (forceRefresh) {
                     try {
-                        const synced = await syncCardByPath(card.path);
+                        const synced = await syncCardByPath(card.path, null, {
+                            forceRefresh: true,
+                        });
                         if (!synced) {
                             return null;
                         }
@@ -2249,6 +2331,10 @@ router.get('/cards-admin', async (req, res) => {
                             previewKey,
                             null,
                             stats,
+                            {
+                                folderPath: card.path,
+                                currentPreviewEtag: previewEtag,
+                            },
                         );
                         previewKey = resolved.previewKey;
                         previewEtag = resolved.previewEtag;
@@ -2380,8 +2466,16 @@ router.post('/cards-admin', async (req, res) => {
             }),
         ]);
 
+        const shouldForceRefreshCover = Boolean(
+            typeof previewKey === 'string' &&
+                previewKey.startsWith(COVERS_ROOT),
+        );
         const synced =
-            (await syncCardByPath(created.path, previewKey)) || created;
+            (await (shouldForceRefreshCover
+                ? syncCardByPath(created.path, previewKey, {
+                      forceRefresh: true,
+                  })
+                : syncCardByPath(created.path, previewKey))) || created;
         const thumbnailUrl = await signPreviewUrl(synced.previewKey);
 
         sendSuccess(res, {
@@ -2499,6 +2593,7 @@ export async function handleUpdateCardAdmin(req, res, deps = {}) {
         deps.deletePendingPushQueueForFolder || deletePendingPushQueueForFolder;
     const resetPreviewCache = deps.clearPreviewCache || clearPreviewCache;
     const resetMediaIndex = deps.clearMediaIndex || clearMediaIndex;
+    const deleteKey = deps.deleteFromS3 || deleteFromS3;
     const syncCard = deps.syncCardByPath || syncCardByPath;
     const loadGeoCount = deps.getGeoCountForFolder || getGeoCountForFolder;
     const signPreview = deps.signPreviewUrl || signPreviewUrl;
@@ -2643,8 +2738,16 @@ export async function handleUpdateCardAdmin(req, res, deps = {}) {
             });
         }
 
+        const oldCoverKey = normalizePreviewInput(previousCard.previewKey);
+        const shouldDeleteOldCover =
+            Boolean(oldCoverKey) &&
+            isCustomCoverKeyForFolder(oldCoverKey, previousCard.path) &&
+            (updated.path !== previousCard.path ||
+                (patch.previewKey !== undefined &&
+                    patch.previewKey !== oldCoverKey));
+
         if (updated.path !== previousCard.path) {
-            const cleanupResults = await Promise.allSettled([
+            const cleanupTasks = [
                 customRevokeShares
                     ? customRevokeShares(previousCard.path)
                     : revokeShareLinksByFolder(previousCard.path),
@@ -2657,7 +2760,15 @@ export async function handleUpdateCardAdmin(req, res, deps = {}) {
                 deletePushQueue(previousCard.path),
                 resetPreviewCache(previousCard.path),
                 resetMediaIndex(previousCard.path),
-            ]);
+            ];
+            if (shouldDeleteOldCover) {
+                cleanupTasks.push(
+                    Promise.resolve()
+                        .then(() => deleteKey(oldCoverKey))
+                        .catch(() => {}),
+                );
+            }
+            const cleanupResults = await Promise.allSettled(cleanupTasks);
             for (const item of cleanupResults) {
                 if (item.status === 'rejected') {
                     console.error(
@@ -2668,10 +2779,22 @@ export async function handleUpdateCardAdmin(req, res, deps = {}) {
                     );
                 }
             }
+        } else if (shouldDeleteOldCover) {
+            await Promise.resolve()
+                .then(() => deleteKey(oldCoverKey))
+                .catch(() => {});
         }
 
+        const shouldForceRefreshCover = Boolean(
+            typeof patch.previewKey === 'string' &&
+                patch.previewKey.startsWith(COVERS_ROOT),
+        );
         const [syncedRaw, geoCount] = await Promise.all([
-            syncCard(updated.path, patch.previewKey),
+            shouldForceRefreshCover
+                ? syncCard(updated.path, patch.previewKey, {
+                      forceRefresh: true,
+                  })
+                : syncCard(updated.path, patch.previewKey),
             loadGeoCount(updated.path).catch(() => 0),
         ]);
         const synced = syncedRaw || updated;
@@ -2768,10 +2891,27 @@ export async function deletePendingPushQueueForFolder(folderPath, deps = {}) {
     return Number(rowCount) || 0;
 }
 
-router.delete('/cards-admin/:id', async (req, res) => {
+router.delete('/cards-admin/:id', (req, res) =>
+    handleDeleteCardAdmin(req, res),
+);
+
+export async function handleDeleteCardAdmin(req, res, deps = {}) {
+    const loadCardById = deps.getCardById || getCardById;
+    const customRevokeShares = deps.revokeShareLinksByFolder || null;
+    const revokeDrops = deps.revokeDropLinksByFolder || revokeDropLinksByFolder;
+    const abortSessions =
+        deps.abortActiveUploadSessionsForFolder ||
+        abortActiveUploadSessionsForFolder;
+    const deletePushQueue =
+        deps.deletePendingPushQueueForFolder || deletePendingPushQueueForFolder;
+    const resetPreviewCache = deps.clearPreviewCache || clearPreviewCache;
+    const resetMediaIndex = deps.clearMediaIndex || clearMediaIndex;
+    const deleteKey = deps.deleteFromS3 || deleteFromS3;
+    const recordAction = deps.logAction || logAction;
+
     try {
         res.set('Cache-Control', 'no-store');
-        const existingCard = await getCardById(req.params.id);
+        const existingCard = await loadCardById(req.params.id);
         if (!existingCard) {
             return sendError(res, {
                 httpStatus: 404,
@@ -2780,9 +2920,11 @@ router.delete('/cards-admin/:id', async (req, res) => {
                 payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
-        const busyFolders = await getFoldersWithActiveJobs(
-            ACTIVE_FOLDER_CONFLICT_JOB_TYPES,
-        );
+        const busyFolders = deps.getFoldersWithActiveJobs
+            ? await deps.getFoldersWithActiveJobs(
+                  ACTIVE_FOLDER_CONFLICT_JOB_TYPES,
+              )
+            : await getFoldersWithActiveJobs(ACTIVE_FOLDER_CONFLICT_JOB_TYPES);
         if (busyFolders.has(existingCard.path.toLowerCase())) {
             return sendError(res, {
                 httpStatus: 409,
@@ -2792,7 +2934,9 @@ router.delete('/cards-admin/:id', async (req, res) => {
                 payload: { code: 'FOLDER_BUSY' },
             });
         }
-        const deleted = await deleteCard(req.params.id);
+        const deleted = deps.deleteCard
+            ? await deps.deleteCard(req.params.id)
+            : await deleteCard(req.params.id);
         if (!deleted) {
             return sendError(res, {
                 httpStatus: 404,
@@ -2801,45 +2945,62 @@ router.delete('/cards-admin/:id', async (req, res) => {
                 payload: { code: 'ALBUM_NOT_FOUND' },
             });
         }
+        const rawDeletedPreviewKey =
+            deleted.previewKey !== undefined
+                ? deleted.previewKey
+                : existingCard.previewKey;
+        const oldCoverKey = normalizePreviewInput(rawDeletedPreviewKey);
+        const orphanedCoverKey =
+            oldCoverKey && isCustomCoverKeyForFolder(oldCoverKey, deleted.path)
+                ? oldCoverKey
+                : null;
         await Promise.all([
-            revokeShareLinksByFolder(deleted.path).catch((shareErr) => {
+            (customRevokeShares
+                ? customRevokeShares(deleted.path)
+                : revokeShareLinksByFolder(deleted.path)
+            ).catch((shareErr) => {
                 console.error(
                     'Failed to revoke shares on card delete',
                     deleted.path,
                     redactSecrets(shareErr?.message || shareErr),
                 );
             }),
-            revokeDropLinksByFolder(deleted.path).catch((dropErr) => {
+            revokeDrops(deleted.path).catch((dropErr) => {
                 console.error(
                     'Failed to revoke drops on card delete',
                     deleted.path,
                     redactSecrets(dropErr?.message || dropErr),
                 );
             }),
-            abortActiveUploadSessionsForFolder(deleted.path).catch(
-                (uploadErr) => {
-                    console.error(
-                        'Failed to abort active upload sessions on card delete',
-                        deleted.path,
-                        redactSecrets(uploadErr?.message || uploadErr),
-                    );
-                },
-            ),
-            deletePendingPushQueueForFolder(deleted.path).catch((pushErr) => {
+            abortSessions(deleted.path).catch((uploadErr) => {
+                console.error(
+                    'Failed to abort active upload sessions on card delete',
+                    deleted.path,
+                    redactSecrets(uploadErr?.message || uploadErr),
+                );
+            }),
+            deletePushQueue(deleted.path).catch((pushErr) => {
                 console.error(
                     'Failed to delete pending push queue on card delete',
                     deleted.path,
                     redactSecrets(pushErr?.message || pushErr),
                 );
             }),
-            clearPreviewCache(deleted.path).catch(() => {}),
-            clearMediaIndex(deleted.path).catch(() => {}),
+            resetPreviewCache(deleted.path).catch(() => {}),
+            resetMediaIndex(deleted.path).catch(() => {}),
+            ...(orphanedCoverKey
+                ? [
+                      Promise.resolve()
+                          .then(() => deleteKey(orphanedCoverKey))
+                          .catch(() => {}),
+                  ]
+                : []),
         ]);
         sendSuccess(res, {
             message: 'Карточка удалена',
             payload: { card: toCardResponse(deleted) },
         });
-        logAction(
+        recordAction(
             req,
             'Deleted card',
             `${deleted.path}
@@ -2859,7 +3020,7 @@ router.delete('/cards-admin/:id', async (req, res) => {
             message: 'Не удалось удалить карточку',
         });
     }
-});
+}
 
 router.get('/upload-config', async (req, res) => {
     void req;
@@ -8222,6 +8383,7 @@ export async function setAlbumCover({ rawPath, rawPreviewKey, deps = {} }) {
     const saveCover = deps.updateCardPreviewKey || updateCardPreviewKey;
     const invalidateCard =
         deps.invalidateCardExistsCache || invalidateCardExistsCache;
+    const deleteKey = deps.deleteFromS3 || deleteFromS3;
 
     const card = await getCard(folderPath);
     if (!card) {
@@ -8233,6 +8395,8 @@ export async function setAlbumCover({ rawPath, rawPreviewKey, deps = {} }) {
             message: 'Альбом не найден',
         };
     }
+
+    const oldCoverKey = normalizePreviewInput(card.previewKey);
 
     let previews = await loadPreviews(folderPath);
     let matched = (previews || []).find(
@@ -8257,18 +8421,26 @@ export async function setAlbumCover({ rawPath, rawPreviewKey, deps = {} }) {
     const previewEtag = normalizeEtag(matched.etag);
     await saveCover(card.id, previewKey, previewEtag);
     await invalidateCard(folderPath);
+    if (
+        oldCoverKey &&
+        oldCoverKey !== previewKey &&
+        isCustomCoverKeyForFolder(oldCoverKey, folderPath)
+    ) {
+        await Promise.resolve(deleteKey(oldCoverKey)).catch(() => {});
+    }
 
     return { ok: true, folderPath, previewKey, previewEtag };
 }
 
-// POST /api/gallery/set-cover
-router.post('/set-cover', async (req, res) => {
+export async function handleSetAlbumCover(req, res, deps = {}) {
     res.set('Cache-Control', 'no-store');
+    const recordAction = deps.logAction || logAction;
     try {
         const body = req.body || {};
         const result = await setAlbumCover({
             rawPath: body.path,
             rawPreviewKey: body.previewKey,
+            deps,
         });
         if (!result.ok) {
             return sendError(res, {
@@ -8279,7 +8451,7 @@ router.post('/set-cover', async (req, res) => {
             });
         }
 
-        logAction(
+        recordAction(
             req,
             'Обновлена обложка альбома',
             `${result.folderPath} → ${result.previewKey}`,
@@ -8287,7 +8459,10 @@ router.post('/set-cover', async (req, res) => {
         );
         return sendSuccess(res, {
             message: 'Обложка альбома обновлена',
-            payload: { previewKey: result.previewKey },
+            payload: {
+                previewKey: result.previewKey,
+                previewEtag: result.previewEtag,
+            },
         });
     } catch (err) {
         logRedactedError('set-cover route error:', err);
@@ -8296,7 +8471,551 @@ router.post('/set-cover', async (req, res) => {
             message: 'Не удалось обновить обложку альбома',
         });
     }
-});
+}
+
+// POST /api/gallery/set-cover
+router.post('/set-cover', (req, res) => handleSetAlbumCover(req, res));
+
+function parseCollageAllowlistParam(raw, allowedValues, defaultValue) {
+    if (raw === undefined || raw === null || raw === '') {
+        return { ok: true, value: defaultValue };
+    }
+    if (typeof raw !== 'string') {
+        return { ok: false, value: null };
+    }
+    const clean = raw.trim().toLowerCase();
+    if (!allowedValues.includes(clean)) {
+        return { ok: false, value: null };
+    }
+    return { ok: true, value: clean };
+}
+
+export async function createAlbumCoverCollage({
+    rawFolderPath,
+    keys,
+    layout,
+    gap,
+    radius,
+    background,
+    signal = null,
+    deps = {},
+}) {
+    const parsedFolder = parseCardPath(rawFolderPath);
+    if (!parsedFolder) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message:
+                'Некорректный folderPath. Используйте формат "year/category"',
+        };
+    }
+
+    const parsedLayout = parseCollageAllowlistParam(
+        layout,
+        COLLAGE_LAYOUTS,
+        'auto',
+    );
+    if (!parsedLayout.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный параметр layout',
+        };
+    }
+
+    const parsedGap = parseCollageAllowlistParam(
+        gap,
+        Object.keys(COLLAGE_GAP_PX),
+        'thin',
+    );
+    if (!parsedGap.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный параметр gap',
+        };
+    }
+
+    const parsedRadius = parseCollageAllowlistParam(
+        radius,
+        Object.keys(COLLAGE_RADIUS_PX),
+        'soft',
+    );
+    if (!parsedRadius.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный параметр radius',
+        };
+    }
+
+    const parsedBackground = parseCollageAllowlistParam(
+        background,
+        Object.keys(COLLAGE_BG_HEX),
+        'dark',
+    );
+    if (!parsedBackground.ok) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Некорректный параметр background',
+        };
+    }
+
+    if (!Array.isArray(keys)) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: 'Поле keys должно быть массивом',
+        };
+    }
+    if (keys.length < COLLAGE_MIN_ITEMS || keys.length > COLLAGE_MAX_ITEMS) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message: `Выберите от ${COLLAGE_MIN_ITEMS} до ${COLLAGE_MAX_ITEMS} изображений для коллажа`,
+        };
+    }
+
+    const folderPath = parsedFolder.path;
+    const expectedPrefix = `${PREVIEW_ROOT}${folderPath}/`;
+    const validatedKeys = [];
+    const seenKeys = new Set();
+
+    for (const rawKey of keys) {
+        if (typeof rawKey !== 'string') {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный ключ изображения в keys',
+            };
+        }
+        const trimmed = rawKey.trim();
+        if (!trimmed || hasUnsafeKeyChars(trimmed)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Некорректный ключ изображения в keys',
+            };
+        }
+        const normalizedKey = normalizePreviewInput(trimmed);
+        if (
+            !normalizedKey ||
+            !isValidCardPreviewKey(normalizedKey) ||
+            !normalizedKey.startsWith(expectedPrefix) ||
+            !parsePreviewBaseFromKey(normalizedKey, folderPath)
+        ) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    'Все выбранные изображения должны принадлежать альбому',
+            };
+        }
+        if (isSoftDeletedPreviewKey(normalizedKey, folderPath)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Нельзя использовать удалённый файл в коллаже обложки',
+            };
+        }
+        if (seenKeys.has(normalizedKey)) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message: 'Ключи изображений в коллаже не должны повторяться',
+            };
+        }
+        seenKeys.add(normalizedKey);
+        validatedKeys.push(normalizedKey);
+    }
+
+    const getCard = deps.getCardByPath || getCardByPath;
+    const getBusyFolders =
+        deps.getFoldersWithActiveJobs || getFoldersWithActiveJobs;
+    const loadPreviews = deps.getFolderPreviews || getFolderPreviews;
+    const reloadPreviews = deps.refreshFolderPreviews || refreshFolderPreviews;
+    const getBuffer = deps.getObjectBufferFromS3 || getObjectBufferFromS3;
+    const withSharpSlot = deps.withCoverSharpSlot || coverSharpSemaphore;
+    const withFolderLock = deps.withFolderCollageLock || withFolderCollageLock;
+    const buildCollage =
+        deps.generateCoverCollageBuffer || generateCoverCollageBuffer;
+    const putS3 = deps.uploadToS3 || uploadToS3;
+    const deleteKey = deps.deleteFromS3 || deleteFromS3;
+    const saveCover = deps.updateCardPreviewKey || updateCardPreviewKey;
+    const repairCard =
+        deps.syncCardByPath ||
+        (deps.updateCardPreviewKey ? null : syncCardByPath);
+    const invalidateCard =
+        deps.invalidateCardExistsCache || invalidateCardExistsCache;
+    const signStable = deps.getStableSignedUrl || getStableSignedUrl;
+    const previewMaxBytes =
+        Number.isSafeInteger(Number(deps.previewMaxBytes)) &&
+        Number(deps.previewMaxBytes) > 0
+            ? Number(deps.previewMaxBytes)
+            : COLLAGE_PREVIEW_MAX_BYTES;
+    const fetchTimeoutMs =
+        Number.isSafeInteger(Number(deps.fetchTimeoutMs)) &&
+        Number(deps.fetchTimeoutMs) > 0
+            ? Number(deps.fetchTimeoutMs)
+            : COLLAGE_FETCH_TIMEOUT_MS;
+
+    throwIfCoverCollageAborted(signal);
+
+    const card = await getCard(folderPath);
+    if (!card || normalizeFolderPath(card.path) !== folderPath) {
+        return {
+            ok: false,
+            httpStatus: 404,
+            status: 'warning',
+            code: 'ALBUM_NOT_FOUND',
+            message: 'Альбом не найден',
+        };
+    }
+
+    const busyFolders = await getBusyFolders(COVER_COLLAGE_CONFLICT_JOB_TYPES);
+    if (isFolderBusy(busyFolders, folderPath)) {
+        return {
+            ok: false,
+            httpStatus: 409,
+            status: 'warning',
+            code: 'FOLDER_BUSY',
+            message:
+                'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+        };
+    }
+
+    let previews = await loadPreviews(folderPath);
+    let activeKeySet = new Set(
+        (previews || [])
+            .map((item) => sanitizeS3Key(item?.key))
+            .filter(
+                (key) =>
+                    key &&
+                    key.startsWith(expectedPrefix) &&
+                    !isSoftDeletedPreviewKey(key, folderPath),
+            ),
+    );
+    let hasMissing = validatedKeys.some((key) => !activeKeySet.has(key));
+    if (hasMissing && typeof reloadPreviews === 'function') {
+        previews = await reloadPreviews(folderPath);
+        activeKeySet = new Set(
+            (previews || [])
+                .map((item) => sanitizeS3Key(item?.key))
+                .filter(
+                    (key) =>
+                        key &&
+                        key.startsWith(expectedPrefix) &&
+                        !isSoftDeletedPreviewKey(key, folderPath),
+                ),
+        );
+        hasMissing = validatedKeys.some((key) => !activeKeySet.has(key));
+    }
+    if (hasMissing) {
+        return {
+            ok: false,
+            httpStatus: 400,
+            status: 'warning',
+            message:
+                'Одно или несколько выбранных изображений не найдены в альбоме',
+        };
+    }
+
+    const fetchController = new AbortController();
+    const onExternalAbort = () => {
+        fetchController.abort();
+    };
+    if (signal) {
+        if (signal.aborted) {
+            fetchController.abort();
+        } else {
+            signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+    }
+    const fetchTimer = setTimeout(() => {
+        fetchController.abort();
+    }, fetchTimeoutMs);
+    if (typeof fetchTimer.unref === 'function') {
+        fetchTimer.unref();
+    }
+
+    let imageBuffers;
+    try {
+        imageBuffers = await mapWithConcurrency(
+            validatedKeys,
+            COLLAGE_PREVIEW_FETCH_CONCURRENCY,
+            async (key) => {
+                const buf = await getBuffer(key, {
+                    maxBytes: previewMaxBytes,
+                    signal: fetchController.signal,
+                });
+                if (!Buffer.isBuffer(buf) || buf.length === 0) {
+                    const emptyErr = new Error('Empty preview buffer');
+                    emptyErr.code = 'InvalidPreviewBuffer';
+                    throw emptyErr;
+                }
+                return buf;
+            },
+        );
+    } catch (fetchErr) {
+        if (fetchErr?.code === 'ObjectTooLarge') {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    'Одно из превью превышает допустимый размер для коллажа',
+            };
+        }
+        if (
+            fetchErr?.code === 'NoSuchKey' ||
+            fetchErr?.name === 'NoSuchKey' ||
+            fetchErr?.$metadata?.httpStatusCode === 404
+        ) {
+            return {
+                ok: false,
+                httpStatus: 400,
+                status: 'warning',
+                message:
+                    'Одно или несколько выбранных изображений не найдены в альбоме',
+            };
+        }
+        throw fetchErr;
+    } finally {
+        clearTimeout(fetchTimer);
+        if (signal) {
+            signal.removeEventListener('abort', onExternalAbort);
+        }
+    }
+
+    throwIfCoverCollageAborted(signal);
+
+    const collageBuffer = await withSharpSlot(
+        () =>
+            buildCollage({
+                imageBuffers,
+                layout: parsedLayout.value,
+                gap: parsedGap.value,
+                radius: parsedRadius.value,
+                background: parsedBackground.value,
+                maxSourceBytes: previewMaxBytes,
+            }),
+        signal,
+    );
+    throwIfCoverCollageAborted(signal);
+
+    const coverKey = `${COVERS_ROOT}${folderPath}/collage.webp`;
+    const commitResult = await withFolderLock(folderPath, async () => {
+        throwIfCoverCollageAborted(signal);
+
+        const freshCard = await getCard(folderPath);
+        if (
+            !freshCard ||
+            freshCard.id !== card.id ||
+            normalizeFolderPath(freshCard.path) !== folderPath
+        ) {
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                code: 'ALBUM_NOT_FOUND',
+                message: 'Альбом не найден',
+            };
+        }
+
+        const freshBusyFolders = await getBusyFolders(
+            COVER_COLLAGE_CONFLICT_JOB_TYPES,
+        );
+        if (isFolderBusy(freshBusyFolders, folderPath)) {
+            return {
+                ok: false,
+                httpStatus: 409,
+                status: 'warning',
+                code: 'FOLDER_BUSY',
+                message:
+                    'Для этого альбома уже выполняется другая операция. Дождитесь завершения.',
+            };
+        }
+
+        throwIfCoverCollageAborted(signal);
+
+        const putRes = await putS3(collageBuffer, coverKey, 'image/webp', {
+            cacheControl: DERIVED_CACHE_CONTROL,
+            signal,
+        });
+        const etag =
+            normalizeEtag(putRes?.ETag ?? putRes?.etag) ||
+            crypto
+                .createHash('sha256')
+                .update(collageBuffer)
+                .digest('hex')
+                .slice(0, 32);
+
+        const saved = await saveCover(freshCard.id, coverKey, etag);
+        const savedPath = saved ? normalizeFolderPath(saved.path) : null;
+        if (!saved || savedPath !== folderPath) {
+            await Promise.resolve()
+                .then(() => deleteKey(coverKey))
+                .catch(() => {});
+            await Promise.resolve()
+                .then(() => invalidateCard(folderPath))
+                .catch(() => {});
+            if (saved && savedPath && savedPath !== folderPath) {
+                if (typeof repairCard === 'function') {
+                    await Promise.resolve()
+                        .then(() => repairCard(savedPath))
+                        .catch(() => {});
+                }
+                await Promise.resolve()
+                    .then(() => invalidateCard(savedPath))
+                    .catch(() => {});
+                return {
+                    ok: false,
+                    httpStatus: 409,
+                    status: 'warning',
+                    code: 'ALBUM_PATH_CHANGED',
+                    message:
+                        'Путь альбома был изменён во время создания коллажа',
+                };
+            }
+            return {
+                ok: false,
+                httpStatus: 404,
+                status: 'warning',
+                code: 'ALBUM_NOT_FOUND',
+                message: 'Альбом не найден',
+            };
+        }
+
+        await invalidateCard(folderPath);
+        return {
+            ok: true,
+            previewKey: coverKey,
+            previewEtag: etag,
+        };
+    });
+
+    if (!commitResult.ok) {
+        return commitResult;
+    }
+
+    const thumbnailUrl = await signStable(
+        commitResult.previewKey,
+        commitResult.previewEtag,
+    );
+
+    return {
+        ok: true,
+        folderPath,
+        previewKey: commitResult.previewKey,
+        previewEtag: commitResult.previewEtag,
+        thumbnailUrl,
+        count: validatedKeys.length,
+        layout: parsedLayout.value,
+    };
+}
+
+export async function handleCreateCoverCollage(req, res, deps = {}) {
+    res.set('Cache-Control', 'no-store');
+    const recordAction = deps.logAction || logAction;
+    const reqController = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) {
+            reqController.abort();
+        }
+    };
+    if (typeof res?.on === 'function') {
+        res.on('close', onClose);
+    }
+
+    try {
+        const body = req.body || {};
+        const result = await createAlbumCoverCollage({
+            rawFolderPath: body.folderPath ?? body.path,
+            keys: body.keys,
+            layout: body.layout,
+            gap: body.gap,
+            radius: body.radius,
+            background: body.background,
+            signal: reqController.signal,
+            deps,
+        });
+        if (!result.ok) {
+            return sendError(res, {
+                httpStatus: result.httpStatus,
+                status: result.status,
+                message: result.message,
+                payload: buildResultErrorPayload(result),
+            });
+        }
+
+        recordAction(
+            req,
+            'Обновлён коллаж обложки',
+            `${result.folderPath} (${result.count} фото, ${result.layout})`,
+            {
+                meta: {
+                    folder: result.folderPath,
+                    count: result.count,
+                    layout: result.layout,
+                },
+            },
+        );
+        return sendSuccess(res, {
+            message: 'Коллаж обложки сохранён',
+            payload: {
+                previewKey: result.previewKey,
+                previewEtag: result.previewEtag,
+                thumbnailUrl: result.thumbnailUrl,
+            },
+        });
+    } catch (err) {
+        if (err?.name === 'AbortError' && reqController.signal.aborted) {
+            if (!res.headersSent && !res.writableEnded) {
+                return sendError(res, {
+                    httpStatus: 499,
+                    status: 'warning',
+                    message: 'Запрос отменён',
+                });
+            }
+            return undefined;
+        }
+        logRedactedError('cover-collage route error:', err);
+        if (!res.headersSent) {
+            return sendError(res, {
+                httpStatus: 500,
+                message: 'Не удалось создать коллаж обложки',
+            });
+        }
+        return undefined;
+    } finally {
+        if (typeof res?.off === 'function') {
+            res.off('close', onClose);
+        } else if (typeof res?.removeListener === 'function') {
+            res.removeListener('close', onClose);
+        }
+    }
+}
+
+// POST /api/gallery/cover-collage
+router.post(
+    '/cover-collage',
+    requireEditorOrAdmin,
+    coverCollageRateLimiter,
+    (req, res) => handleCreateCoverCollage(req, res),
+);
 
 export function orderPreviewsByDate(
     previewObjects,
@@ -10150,5 +10869,6 @@ export {
     notifyPart1Validation,
     waitForPart1Validation,
     uploadRateLimiter,
+    coverCollageRateLimiter,
 };
 export default router;
